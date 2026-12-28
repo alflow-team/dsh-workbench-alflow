@@ -194,6 +194,12 @@ export function launchNativeRestart(
  * DSH Desktop exposes restartHarness directly. DSH NEXT exposes its official
  * quit-and-relaunch flow through desktopNext.command({type:'restart-app'}).
  * `reload` is only a UI/plugin hot reload and does not replace the Host process.
+ *
+ * 两条桥都没有时按情况给出可执行的指引（均返回 retryable:false；状态栏的「重试自动重启」按钮仍由
+ * restartRequired 决定是否显示，本函数不控制它）：
+ * - 有 window.dshDesktop 但没有 restartHarness：DeepSeek Harness 0.3.0-rc.4 / 0.4.0-rc.1 这类
+ *   版本的 preload 只暴露 fileActions/browser/…/updates，整个 asar 都没有重启桥，只能 ⌘Q 完整退出重开；
+ * - 连 dshDesktop 都没有（非 Desktop 壳）：提示完整退出后重新打开。
  */
 export async function restartDshHarness(target?: DesktopBridge): Promise<RestartBridgeResult> {
   return restartDshHarnessWithTimeout(target, DSH_RESTART_TIMEOUT_MS)
@@ -255,7 +261,15 @@ export async function restartDshHarnessWithTimeout(
       }
       return { ok: true }
     }
-    return { ok: false, retryable: false, error: '当前 DSH 不支持自动重启，请手动重启。' }
+    if (bridge) {
+      // Desktop 壳在、桥不在：这个 Harness 版本根本没有 restartHarness，重试也不会有。
+      return {
+        ok: false,
+        retryable: false,
+        error: '当前 DSH Desktop 版本未提供重启桥（restartHarness），无法自动重启；请用 ⌘Q（Windows 用退出菜单）完整退出 DSH 后重新打开，已安装的更新会在重启后生效。',
+      }
+    }
+    return { ok: false, retryable: false, error: '当前 DSH 不支持自动重启，请完整退出后重新打开。' }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }

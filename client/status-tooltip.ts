@@ -1,9 +1,9 @@
 import type { Ticket } from '../src/domain/types'
 import type { TicketExecutionStatus } from '../src/host/stop-status'
 import { isUserGateTicket } from './api'
+import { sortSubtasks } from './subtask-list'
 
 const MAX_DETAIL_LENGTH = 180
-export const MAX_TOOLTIP_CHILDREN = 3
 
 const GENERIC_DETAILS = new Set([
   '执行中',
@@ -46,30 +46,10 @@ export function childStatusLabel(child: Ticket): string {
   return '进行中'
 }
 
-function childStatusRank(child: Ticket): number {
-  if (isUserGateTicket(child) || child.waitReason === 'waiting_human') return 0
-  if (child.waitReason === 'waiting_env' || child.env?.status === 'waiting' || child.env?.status === 'provisioning') return 1
-  if (child.waitReason === 'no_agent') return 2
-  if (child.status === 'done') return 4
-  if (child.status === 'cancelled') return 5
-  return 3
-}
-
 /**
- * 父任务 tooltip 列出每个子任务的完成情况；未完成项优先，已完成 / 已取消排在后面。
- * 超过上限时由调用方显示剩余数量，避免浮层无限增长。
+ * 父任务 tooltip 列出**全部**未归档子任务的完成情况（#85：不再截断成 3 条、不再返回剩余数量）。
+ * 未完成项优先，已完成 / 已取消排在后面；子任务多时由浮层内的滚动区域看全。
  */
-export function tooltipChildren(tickets: Ticket[], parentId: string): {
-  visible: Ticket[]
-  remaining: number
-} {
-  const children = tickets
-    .filter((ticket) => ticket.parentId === parentId && !ticket.archived)
-    .sort((left, right) => {
-      return childStatusRank(left) - childStatusRank(right) || left.number - right.number
-    })
-  return {
-    visible: children.slice(0, MAX_TOOLTIP_CHILDREN),
-    remaining: Math.max(0, children.length - MAX_TOOLTIP_CHILDREN),
-  }
+export function tooltipChildren(tickets: Ticket[], parentId: string): Ticket[] {
+  return sortSubtasks(tickets, parentId)
 }

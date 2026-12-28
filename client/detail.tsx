@@ -4,7 +4,9 @@
 // 节点轮次来自 ticket.nodeRounds：历史轮次 + 最新一轮，老票缺的轮次由 host 第一次打开时按活动流找回。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Activity, ExecutionRecord, InboxEvent, NodeRoundView, Project, RuntimeView, StopStatus, StopStatusKind, Ticket, TicketExecutionKind, TicketExecutionStatus, Transcript, TranscriptItem, WorkflowDef } from './api'
-import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LABEL, SYSTEM_LABEL, childBucket, childDeliveryLabel, childProgress, columnLabel, command, conversationToolLabel, executionDeviceLabel, gateTargets, isGateStep, isUserGateTicket, keyOutputItems, legalTargets, newestFirst, processStepItems, processStepSummary, remainingSteps, waitReasonOf } from './api'
+import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LABEL, SYSTEM_LABEL, childDeliveryLabel, childProgress, columnLabel, command, conversationToolLabel, executionDeviceLabel, gateTargets, isGateStep, isUserGateTicket, keyOutputItems, legalTargets, newestFirst, processStepItems, processStepSummary, remainingSteps, roundStatusColor, waitReasonOf } from './api'
+import { sortSubtasks, subtaskNodeLabel, subtaskRunBadge } from './subtask-list'
+import { EXEC_BADGE_STYLE } from './status-badge'
 import { SkipRemainingDialog } from './skip-dialog'
 import { EffectConfirmationPanel } from './runtime-banner'
 import { INBOX_BANNER_CLAMP, inboxBannerDetail, inboxBannerHeadline } from './inbox-labels'
@@ -98,6 +100,98 @@ function Section(props: { title: string; right?: React.ReactNode; children: Reac
       </div>
       {props.children}
     </section>
+  )
+}
+
+const SUBTASK_DONE_BADGE = { color: 'var(--af-ok)', bg: 'var(--af-ok-soft, rgba(31,157,85,.12))' }
+const SUBTASK_CANCELLED_BADGE = { color: 'var(--af-text-2)', bg: 'rgba(127,127,127,0.10)' }
+
+/** #85 任务详情：完整子任务列表（整体一个列表，默认展开，不按节点 / 状态分组）。 */
+export function SubtaskList(props: {
+  subtasks: Ticket[]
+  executionStatuses?: Record<string, TicketExecutionStatus>
+  onOpenTicket?: (id: string) => void
+}) {
+  const { subtasks, executionStatuses, onOpenTicket } = props
+  return (
+    <div data-testid="subtask-list" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+      {subtasks.map((child) => {
+        const node = subtaskNodeLabel(child)
+        const run = subtaskRunBadge(child, executionStatuses?.[child.id])
+        const runStyle = run
+          ? run.kind === 'done'
+            ? SUBTASK_DONE_BADGE
+            : run.kind === 'cancelled'
+              ? SUBTASK_CANCELLED_BADGE
+              : EXEC_BADGE_STYLE[run.kind]
+          : undefined
+        return (
+          <button
+            key={child.id}
+            type="button"
+            data-subtask-row={child.id}
+            disabled={!onOpenTicket}
+            onClick={onOpenTicket ? () => onOpenTicket(child.id) : undefined}
+            title={`打开子任务 #${child.number}`}
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'baseline',
+              gap: '3px 8px',
+              width: '100%',
+              boxSizing: 'border-box',
+              textAlign: 'left',
+              font: 'inherit',
+              fontSize: 12,
+              lineHeight: 1.5,
+              color: 'inherit',
+              background: 'var(--af-surface-2)',
+              border: '1px solid var(--af-border-soft)',
+              borderRadius: 8,
+              padding: '7px 10px',
+              cursor: onOpenTicket ? 'pointer' : 'default',
+            }}
+          >
+            <span
+              data-subtask-node-label={child.id}
+              title={`当前节点：${node}`}
+              style={{
+                flexShrink: 0,
+                whiteSpace: 'nowrap',
+                fontSize: 11,
+                lineHeight: 1.4,
+                padding: '0 6px',
+                borderRadius: 6,
+                border: '1px solid var(--af-border-soft)',
+                background: 'rgba(127,127,127,0.08)',
+                color: 'var(--af-text-2)',
+              }}
+            >
+              {node}
+            </span>
+            <span style={{ flexShrink: 0, opacity: 0.55 }}>#{child.number}</span>
+            <span style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{child.title}</span>
+            {run && runStyle && (
+              <span
+                style={{
+                  flexShrink: 0,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  lineHeight: 1.4,
+                  borderRadius: 999,
+                  padding: '1px 8px',
+                  whiteSpace: 'nowrap',
+                  color: runStyle.color,
+                  background: runStyle.bg,
+                }}
+              >
+                {run.label}
+              </span>
+            )}
+          </button>
+        )
+      })}
+    </div>
   )
 }
 
@@ -1191,17 +1285,62 @@ export function Detail(props: {
   const nonDefaultWorkflow = !!project?.defaultWorkflowId && ticket.workflowId !== project.defaultWorkflowId
   // M20 父子关系：父任务链接、子任务列表、完成进度。
   const parentTicket = ticket.parentId ? relatedTickets.find((t) => t.id === ticket.parentId) : undefined
-  const childTickets = relatedTickets.filter((t) => t.parentId === ticket.id && !t.archived)
+  // #85：全部未归档子任务（不受列表页搜索词过滤），与状态标签 hover 共用同一排序。
+  const childTickets = sortSubtasks(relatedTickets, ticket.id)
   const doneChildren = childTickets.filter((t) => t.status === 'done' || t.status === 'cancelled').length
   // #30：父任务子任务进度摘要（x/y 完成 · 分桶）与集成状态。
   const childrenProgress = childTickets.length ? childProgress(childTickets) : undefined
-  const childStatusText = (c: Ticket): string => {
-    const bucket = childBucket(c)
-    if (bucket === 'done') return childDeliveryLabel(c, ticket).replace(/^完成 · /, '')
-    if (c.waitReason === 'waiting_env' || c.env?.status === 'waiting' || c.env?.status === 'provisioning') return '等待环境'
-    if (c.waitReason === 'no_agent') return '待派发'
-    return c.status === 'blocked' ? (SYSTEM_LABEL[c.status] ?? CHILD_BUCKET_LABEL.blocked) : CHILD_BUCKET_LABEL[bucket]
-  }
+  // #85：详情里的子任务运行状态与列表页同源（tickets.executionStatuses）。打开详情后 panel 的
+  // 轮询会暂停，这里按子任务 ids 单独按同一 2s 节奏刷新；单次 op 最多 100 个 ids，多了分批。
+  const childStatusIdsKey = childTickets
+    .filter((c) => c.status !== 'done' && c.status !== 'cancelled')
+    .map((c) => c.id)
+    .join(',')
+  const [childExecutionStatuses, setChildExecutionStatuses] = useState<Record<string, TicketExecutionStatus>>({})
+  useEffect(() => {
+    if (!childStatusIdsKey) {
+      setChildExecutionStatuses((previous) => (Object.keys(previous).length ? {} : previous))
+      return
+    }
+    let alive = true
+    let busy = false
+    const ids = childStatusIdsKey.split(',')
+    const tick = async () => {
+      if (busy || document.hidden) return
+      busy = true
+      try {
+        const merged: Record<string, TicketExecutionStatus> = {}
+        let ok = true
+        for (let index = 0; index < ids.length; index += 100) {
+          const r = await command<Record<string, TicketExecutionStatus>>({
+            op: 'tickets.executionStatuses',
+            input: { ticketIds: ids.slice(index, index + 100) },
+          })
+          if (!alive) return
+          if (!r.ok || !r.result) {
+            ok = false
+            continue
+          }
+          Object.assign(merged, r.result)
+        }
+        if (alive && ok) {
+          setChildExecutionStatuses((previous) => (
+            JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged
+          ))
+        }
+      } catch {
+        // 下一轮再试
+      } finally {
+        busy = false
+      }
+    }
+    void tick()
+    const timer = setInterval(() => void tick(), 2000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [childStatusIdsKey])
   const integrationLine = (() => {
     const integration = ticket.integration
     if (!integration || !childTickets.length) return undefined
@@ -1617,32 +1756,24 @@ export function Detail(props: {
           )}
         </div>
         {childTickets.length > 0 && (
-          <div style={{ fontSize: 12, margin: '0 0 8px', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <span style={{ opacity: 0.55 }}>{childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}</span>
-            {openChildren.map((c) => (
-              <span
-                key={c.id}
-                onClick={() => onOpenTicket?.(c.id)}
-                style={{
-                  cursor: onOpenTicket ? 'pointer' : 'default',
-                  color: 'var(--af-accent)',
-                  border: '1px solid var(--af-border-soft)',
-                  borderRadius: 999,
-                  padding: '0 6px',
-                  whiteSpace: 'nowrap',
-                }}
-                title="打开子任务"
-              >
-                ↳ #{c.number}{' '}
-                {childStatusText(c)}
+          <Section
+            title="子任务"
+            right={
+              <span style={{ fontSize: 11, color: 'var(--af-text-2)' }}>
+                {childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}
               </span>
-            ))}
+            }
+          >
             {integrationLine && (
-              <span style={{ fontSize: 11, color: integrationLine.color, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }} title={integrationLine.detail ?? integrationLine.text}>
+              <div
+                style={{ fontSize: 11, color: integrationLine.color, marginBottom: 6, overflowWrap: 'anywhere' }}
+                title={integrationLine.detail ?? integrationLine.text}
+              >
                 {integrationLine.text}
-              </span>
+              </div>
             )}
-          </div>
+            <SubtaskList subtasks={childTickets} executionStatuses={childExecutionStatuses} onOpenTicket={onOpenTicket} />
+          </Section>
         )}
 
         <div className="af-detail-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 0, alignItems: 'start' }}>
@@ -1786,15 +1917,16 @@ export function Detail(props: {
                             : isStopped
                               ? '已停止'
                               : '已完成'
-                const statusColor = isStuck
-                  ? 'var(--af-danger)'
-                  : isSuperseded || isInterrupted || isStopped
-                    ? 'var(--af-warn)'
-                    : isRunning || isUnbound
-                      ? 'var(--af-accent)'
-                      : isRecordOnly
-                        ? 'var(--af-text-2)'
-                      : 'var(--af-ok)'
+                const statusColor = roundStatusColor({
+                  ticketStatus: ticket.status,
+                  isStuck,
+                  isSuperseded,
+                  isInterrupted,
+                  isStopped,
+                  isRunning,
+                  isUnbound,
+                  isRecordOnly,
+                })
                 const hidden = folded[key] === true
                 const when = row.at ? new Date(row.at).toLocaleTimeString() : ''
                 const usageText = usageLine(r.usage)
@@ -2040,25 +2172,7 @@ export function Detail(props: {
                   <div style={{ opacity: 0.5 }}>顶层任务</div>
                 )}
                 {childTickets.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <div style={{ opacity: 0.7 }}>{childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}</div>
-                    {integrationLine && (
-                      <div style={{ color: integrationLine.color }} title={integrationLine.detail ?? integrationLine.text}>
-                        {integrationLine.text}
-                      </div>
-                    )}
-                    {childTickets.map((c) => (
-                      <div
-                        key={c.id}
-                        onClick={() => onOpenTicket?.(c.id)}
-                        style={{ cursor: onOpenTicket ? 'pointer' : 'default', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        title="点击打开子任务"
-                      >
-                        ↳ #{c.number} {c.title} ·{' '}
-                        {childStatusText(c)}
-                      </div>
-                    ))}
-                  </div>
+                  <div style={{ opacity: 0.7 }}>{childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}</div>
                 )}
                 <div style={{ display: 'flex', gap: 4, marginTop: 2 }}>
                   <input

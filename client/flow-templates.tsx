@@ -1,9 +1,9 @@
 // 流程页的模板切换器、「新建模板」弹窗和「登记到项目 / 设为默认」勾选（#28）。
 // 纯函数（选项分组 / 新建导入体 / 登记入参）都在这里，界面只是它们的接线：
 // 命令入参不藏在组件里，单测直接测纯函数 + 静态渲染。
-import { useState, type CSSProperties } from 'react'
-import type { WorkflowDef } from '../src/domain/types'
-import { projectWorkflowIds } from './api'
+import { useEffect, useState, type CSSProperties } from 'react'
+import type { Ticket, WorkflowDef } from '../src/domain/types'
+import { command, projectWorkflowIds } from './api'
 
 /** 流程页用到的项目字段：默认流程 + 登记列表 + id（登记命令要 projectId）。 */
 export interface FlowTemplateScope {
@@ -392,6 +392,130 @@ export function NewTemplateDialog(props: {
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+
+/** #24 FR-14 / §6.1：项目设置「项目流程」区（勾选登记 / 设为默认 / 保存）。 */
+const BUNDLED_TEMPLATE_IDS = new Set(['software-dev-standard', 'simple-kanban'])
+
+export interface ProjectWorkflowsSectionProps {
+  project: { id: string; defaultWorkflowId?: string; workflowIds?: string[] }
+  workflows: WorkflowDef[]
+  tickets: Ticket[]
+  onChanged: () => Promise<void> | void
+  onNotice: (message: string) => void
+  onError: (message: string) => void
+}
+
+export function ProjectWorkflowsSection(props: ProjectWorkflowsSectionProps) {
+  const { project, workflows, tickets, onChanged, onNotice, onError } = props
+  const projectDefault = project.defaultWorkflowId ?? workflows[0]?.templateId ?? ''
+  const [selected, setSelected] = useState<string[]>(() => {
+    const ids = [...new Set([...(project.workflowIds ?? []), ...(projectDefault ? [projectDefault] : [])])]
+    return ids.filter((id) => workflows.some((w) => w.templateId === id))
+  })
+  const [defaultPick, setDefaultPick] = useState(projectDefault)
+  // L-4：main / 其它设备改了项目流程后，面板上的勾选与默认流程跟着项目数据刷新（不用切项目才更新）。
+  useEffect(() => {
+    const ids = [...new Set([...(project.workflowIds ?? []), ...(projectDefault ? [projectDefault] : [])])]
+      .filter((id) => workflows.some((w) => w.templateId === id))
+    setSelected(ids)
+    setDefaultPick(projectDefault)
+  }, [project.id, projectDefault, (project.workflowIds ?? []).join('|'), workflows.map((w) => w.templateId).join('|')])
+  const [saving, setSaving] = useState(false)
+  const inTransit = (id: string): number =>
+    tickets.filter((t) => !t.archived && t.workflowId === id && t.status !== 'done' && t.status !== 'cancelled').length
+  const ordered = [...workflows].sort((a, b) => {
+    const rank = (w: WorkflowDef): number => (w.templateId === defaultPick ? 0 : selected.includes(w.templateId) ? 1 : 2)
+    return rank(a) - rank(b)
+  })
+
+  const toggle = (id: string): void => {
+    if (id === defaultPick) return
+    if (selected.includes(id)) {
+      const n = inTransit(id)
+      if (n > 0 && !window.confirm(`有 ${n} 张在途票仍在该流程上，取消登记后它们不受影响，但新票不能再选这套流程。确定？`)) return
+      setSelected(selected.filter((x) => x !== id))
+      return
+    }
+    setSelected([...selected, id])
+  }
+
+  const chooseDefault = (id: string): void => {
+    setDefaultPick(id)
+    if (!selected.includes(id)) setSelected([...selected, id])
+  }
+
+  const save = async (): Promise<void> => {
+    const ids = [...new Set([...selected, defaultPick])].filter((id) => workflows.some((w) => w.templateId === id))
+    setSaving(true)
+    try {
+      const r = await command({
+        op: 'project.workflows',
+        input: { projectId: project.id, workflowIds: ids, ...(defaultPick ? { defaultWorkflowId: defaultPick } : {}), actor: 'user' },
+      })
+      if (!r.ok) {
+        onError(r.error?.message ?? '保存项目流程失败')
+        return
+      }
+      onNotice('已保存项目流程')
+      await onChanged()
+    } catch (error) {
+      onError((error as Error).message || '保存项目流程失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div data-testid="project-workflows" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <strong style={{ fontSize: 13 }}>项目流程</strong>
+        <span style={{ fontSize: 11, opacity: 0.55 }}>建票只能选登记过的流程；取消登记不影响已在该流程上的票</span>
+        <span style={{ flex: 1 }} />
+        <button type="button" style={plainBtn} disabled={saving} onClick={() => void save()}>
+          {saving ? '保存中…' : '保存'}
+        </button>
+      </div>
+      {ordered.length === 0 && (
+        <div style={{ fontSize: 12, opacity: 0.6 }}>还没有模板。用「更多 → 导入 workflow 模板…」创建。</div>
+      )}
+      {ordered.map((w) => {
+        const isDefault = w.templateId === defaultPick
+        const registered = selected.includes(w.templateId)
+        const builtin = w.builtin === true || BUNDLED_TEMPLATE_IDS.has(w.templateId)
+        const waiting = registered ? 0 : inTransit(w.templateId)
+        return (
+          <div key={w.templateId} style={{ border: '1px solid var(--af-border-soft)', borderRadius: 8, padding: '6px 9px', background: 'var(--af-surface-2)', fontSize: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={registered || isDefault}
+                  disabled={isDefault}
+                  aria-label={`登记 ${w.name}`}
+                  onChange={() => toggle(w.templateId)}
+                />
+                <span>{w.name}</span>
+                {isDefault && <span style={{ fontSize: 11, opacity: 0.65 }}>（默认）</span>}
+              </label>
+              <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11, opacity: 0.7 }}>{w.templateId}</span>
+              <span style={{ fontSize: 11, opacity: 0.7 }}>{w.steps.length} 节点</span>
+              {builtin && <span style={{ fontSize: 11, opacity: 0.75 }}>内置</span>}
+              {!isDefault && (
+                <button type="button" style={plainBtn} onClick={() => chooseDefault(w.templateId)}>
+                  设为默认
+                </button>
+              )}
+            </div>
+            {waiting > 0 && (
+              <div style={{ fontSize: 11, opacity: 0.65, marginTop: 3 }}>{waiting} 张在途票在此流程上</div>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

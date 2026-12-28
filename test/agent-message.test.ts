@@ -204,12 +204,12 @@ describe('幂等、上限与 actor（AC64）', () => {
     expect(anon.inbox.nodeId).toBeUndefined()
     await service.markInboxRead('all')
 
-    await service.bindSession(ticketId, 'main-s')
+    await service.bindSession(ticketId, 'main-s', { hostAuthorized: true })
     const main = await notify({ title: '主线', message: 'b' }, 'main-s')
     expect(main.inbox.actor).toBe('main')
     await service.markInboxRead('all')
 
-    await service.setMainSession(projectId, 'proj-main')
+    await service.setMainSession(projectId, 'proj-main', { hostAuthorized: true })
     expect((await notify({ title: '项目主线', message: 'c' }, 'proj-main')).inbox.actor).toBe('main')
     await service.markInboxRead('all')
 

@@ -79,9 +79,10 @@ describe('执行模式由 Agent 显式选择', () => {
   })
 
   it('宿主队列保留 Agent 显式选择的模式和目标，后续 worker 可按原选择派发', async () => {
+    // #41 B2：只能对票当前节点入队（这里是 req-review）；对别的节点会被 node_not_current 拒绝。
     const queued = await service.queueDispatch({
       ticketId,
-      nodeId: 'ui-design',
+      nodeId: 'req-review',
       orchestratorSessionId: 'main-1',
       actor: 'main',
       execMode: 'goal',

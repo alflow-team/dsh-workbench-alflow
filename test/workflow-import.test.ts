@@ -62,7 +62,7 @@ beforeEach(async () => {
   // 工具层调用方归属（M-S2）：main-1 得是某个项目的 main 会话，否则 alflow_import_workflow 按
   // workflow_caller_not_orchestrator 拒绝（工具层测试走的是真实归属校验）。
   const project = await service.createProject({ name: 'P0', defaultWorkflowId: 't-a' })
-  await service.setMainSession(project.id, 'main-1')
+  await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -82,7 +82,7 @@ describe('导入覆盖保护（M-1）', () => {
     expect(stored.revision).toBeUndefined()
   })
 
-  it('显式 overwrite → revision +1、message 写明 revision 变化、写项目级活动；已有票的快照不动', async () => {
+  it('显式 overwrite → revision +1、message 写明 revision 变化、写项目级活动；在途票快照刷新', async () => {
     const projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-a' })).id
     const ticket = await service.createTicket({ projectId, title: '旧票' })
 
@@ -96,7 +96,7 @@ describe('导入覆盖保护（M-1）', () => {
       },
       { overwrite: true },
     )
-    expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2 })
+    expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2, refreshed: 1, needsMapping: [] })
     expect(overwritten.message).toContain('覆盖了模板 t-a（revision 1 → 2）')
 
     const stored = await workflowOf('t-a')
@@ -106,8 +106,8 @@ describe('导入覆盖保护（M-1）', () => {
     expect(state.activities.some((a) => (
       a.projectId === projectId && a.type === 'workflow' && a.text.includes('流程模板导入覆盖：t-a（revision 1 → 2）')
     ))).toBe(true)
-    // 已建好的票仍用旧快照。
-    expect(state.tickets.find((t) => t.id === ticket.id)!.workflowSteps.map((s) => s.id)).toEqual(['spec', 'ship'])
+    // #24 FR-2：覆盖导入按 editWorkflow 同口径刷新未归档在途票的流程快照。
+    expect(state.tickets.find((t) => t.id === ticket.id)!.workflowSteps.map((s) => s.id)).toEqual(['spec', 'ship', 'verify'])
 
     // 再覆盖一次：revision 继续 +1；输入里的 revision / builtin 不认。
     const again = await service.importWorkflow(

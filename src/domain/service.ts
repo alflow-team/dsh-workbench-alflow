@@ -40,6 +40,7 @@ import {
   type WorkbenchSettings,
   type WorkflowDef,
   type WorkflowStepDef,
+  type NodeChildAdoptionOutcome,
   type NodeSessionRef,
   type NodeRound,
   type ExecutionRecord,
@@ -65,15 +66,23 @@ import {
   type ReleaseRollbackTarget,
   type ProjectRepositoryBinding,
   type TicketIntegration,
+  type TicketReleaseVerification,
+  type PersistCheckHint,
 } from './types'
 import { isFinalStatus, isSystemState, KEEP_CURRENT } from './system-states'
+import { markRoundSuperseded, settleSupersededRound } from './rounds'
+import { normalizeReleaseVerification } from './release-verification'
+import { PERSIST_CHECK_AFTER_MS, type PersistCheckTask } from './persist-check'
 import { findStartStep, findStep, incomingEdges, outgoingEdges, snapshotWorkflow, stepIdOf, validateWorkflow, type ValidationResult } from './workflow'
 import { checkImportedWorkflow } from './workflow-import'
 import { autoLayout } from './workflow-layout'
 import { applyTransition, checkTransition, describeTransition, legalTargets, remainingSteps, resolveAssignee, type TransitionCheck, type TransitionRequest } from './transition'
 import {
+  AUDIT_CONTROL_CHARS,
   declaredCompletionModes,
+  foldAuditText,
   isAwaitingRelease,
+  isReleaseTicket,
   normalizeCompletionModes,
   normalizeVersion,
   pickReleasedMode,
@@ -82,6 +91,7 @@ import {
   type CompletionInput,
   type ReleaseRecordInput,
 } from './completion'
+import { BUNDLED_WORKFLOW_IDS, WORKFLOW_LIBRARY_LIMITS, jsonBytes as workflowJsonBytes } from './workflow-spec'
 import { ACTIVITY_PER_TICKET, INBOX_MAX, type JsonStore } from '../store/json-store'
 import {
   ensureWorktree,
@@ -115,7 +125,7 @@ import { ensureSharedCache, runSetup, writeEnvFile, type SetupResult } from '../
 import type { SecretStore } from '../store/secrets'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { applyWorkflowOperations, removedStepIds, stepIds, WorkflowEditError, type WorkflowOperation } from './workflow-edit'
 import type { ProjectTypeDef, RoleDef, RoleModelConfig, RoleRegistry } from '../roles/registry'
 import { buildLaunch, type LaunchSpec } from './launch'
@@ -208,6 +218,10 @@ function integrationConflictReason(
   const binding = repositoryId ? project?.repositories?.find((item) => item.id === repositoryId) : undefined
   const repo = repositoryId ? `${binding?.name ?? repositoryId} 仓库 ` : ''
   const concludeArgs = repositoryId ? `concludeMerge=true, repositoryId=${repositoryId}` : 'concludeMerge=true'
+  if (conflict.aborted) {
+    // #43 QA-2：本次 merge 已 abort、主干不变，还没有可供 concludeMerge 的留置 merge——真实恢复路径是等宿主重新集成并留置。
+    return `子任务 #${conflict.number} 分支并入父任务${repo}分支冲突（${conflict.files.join(', ') || conflict.branch}），本次合并已中止、主干不变。宿主下次自动推进时会重新集成并留置冲突；留置后在父任务${repo ? repo.trim() + ' ' : ''}worktree 改好文件，用 alflow_commit_worktree(${concludeArgs}) 收尾。若想先处理别的，可对父任务打回后再合并。`
+  }
   return `集成冲突：子任务 #${conflict.number} 分支 ${conflict.branch} 并入父任务${repo}失败（${conflict.files.join(', ') || conflict.branch}）；请在父任务上派开发解决后用 alflow_commit_worktree(${concludeArgs}) 收尾`
 }
 
@@ -219,6 +233,8 @@ const FALLBACK_GIT_IDENTITY = {
   GIT_COMMITTER_EMAIL: 'alflow@local',
 } as const
 
+/** #43 S1-R1：收尾时逐个冲突文件检查冲突标记的读取上限；超过视为无法完整检查，fail closed 拒绝。 */
+export const CONFLICT_FILE_READ_LIMIT = 1024 * 1024
 /** M3：兜底路径集成预览部署失败后的自动重试间隔；worker 周期是 5 秒，没有退避会每 5 秒重建一次（含构建命令）。 */
 const PARENT_PREVIEW_RETRY_MINUTES = 5
 const PARENT_PREVIEW_RETRY_MS = PARENT_PREVIEW_RETRY_MINUTES * 60_000
@@ -625,10 +641,15 @@ export const ORCHESTRATION_PROTOCOL = [
 ] as const
 
 export class ServiceError extends Error {
+  /**
+   * #43 QA-1：结构化附加字段（可选）。工具层 toError 把它的顶层字段透传到 error（如拒绝子任务合并时附 parentTicketId / parentTicketNumber / number），
+   * 与 alflow_record_release 失败条目的形状一致；没有 details 的错误输出不变。
+   */
   constructor(
     message: string,
     readonly status = 400,
     readonly code = 'bad_request',
+    readonly details?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ServiceError'
@@ -640,12 +661,14 @@ export class ServiceError extends Error {
  * ① 该项目的 main 会话；② 绑定了该项目某张票的编排会话（ticket.sessionId）。
  * 解析不出会话 id → unidentified；别的项目的 main / 绑在别的项目票上的会话 → mismatch。
  */
-export type CallerScope = 'release' | 'workflow' | 'automation'
+export type CallerScope = 'release' | 'workflow' | 'automation' | 'ticket'
 
 const CALLER_CODES: Record<CallerScope, { unidentified: string; mismatch: string }> = {
   release: { unidentified: 'release_caller_unidentified', mismatch: 'release_caller_project_mismatch' },
   workflow: { unidentified: 'workflow_caller_unidentified', mismatch: 'workflow_caller_project_mismatch' },
   automation: { unidentified: 'automation_caller_unidentified', mismatch: 'automation_caller_project_mismatch' },
+  // 建票（阻断-1，代码审查 r4）：调用方必须是目标项目的 main 或绑定了目标项目票的编排会话。
+  ticket: { unidentified: 'ticket_caller_unidentified', mismatch: 'ticket_caller_project_mismatch' },
 }
 
 /** 模板导入是全局资产、没有目标项目：调用方至少得是某个项目的 main 或某张票的编排会话。 */
@@ -660,6 +683,39 @@ const shortSessionId = (sessionId: string): string => sessionId.slice(0, 8)
 /** 活动文本里的来源后缀：「（由项目 main 会话 3f9a1c2e 发起）」；label 总是以会话短 id 结尾。 */
 function originSuffix(label: string | undefined): string {
   return label ? `（由${label} 发起）` : ''
+}
+
+/** 票上保留的发布记录历史条数（#24 FR-10.1，最新在前，超出丢最旧）。 */
+const RELEASE_RECORDS_MAX = 20
+
+/** 发布记录的身份：同版本 + 同发版票 = 同一条（#24 FR-10.2 幂等判定）。 */
+function sameReleaseRecord(
+  a: Pick<NonNullable<Ticket['releaseRecord']>, 'version' | 'releaseTicketId'> | undefined,
+  b: Pick<NonNullable<Ticket['releaseRecord']>, 'version' | 'releaseTicketId'> | undefined,
+): boolean {
+  return !!a && !!b && a.version === b.version && (a.releaseTicketId ?? '') === (b.releaseTicketId ?? '')
+}
+
+/** 完成方式的身份：modeId / version / releaseTicketId 全相同（at 不参与，重写时 at 会变）。 */
+function sameCompletionRecord(
+  a: NonNullable<Ticket['completion']> | undefined,
+  b: NonNullable<Ticket['completion']> | undefined,
+): boolean {
+  return !!a && !!b
+    && a.modeId === b.modeId
+    && (a.version ?? '') === (b.version ?? '')
+    && (a.releaseTicketId ?? '') === (b.releaseTicketId ?? '')
+}
+
+/** 写入发布记录时保留历史：新记录在前，旧 releaseRecord 补进历史，最多 20 条。 */
+function pushReleaseRecordHistory(current: Ticket, record: NonNullable<Ticket['releaseRecord']>): NonNullable<Ticket['releaseRecords']> {
+  const history = current.releaseRecords ?? (current.releaseRecord ? [current.releaseRecord] : [])
+  return [record, ...history].slice(0, RELEASE_RECORDS_MAX)
+}
+
+/** 审计文本里拼进来的 reason：折叠成单行（#24 FR-7.3；moveTicket.reason 是 main 亲笔多行文本，不在这里处理）。 */
+function singleLineReason(reason: string | undefined, max = 500): string {
+  return foldAuditText(String(reason ?? '')).slice(0, max)
 }
 
 const MAIN_OVERRIDE_MIN_CHARS = 4
@@ -987,6 +1043,8 @@ function assertNotSubtaskForMerge(state: Store, ticket: Ticket): void {
     `子任务 #${ticket.number} 不单独合并，请在父任务 #${parent?.number ?? ticket.parentId} 上调用 alflow_merge（子任务分支会先并入父任务分支，再一起合入主干）。`,
     422,
     'subtask_merge_via_parent',
+    // #43 QA-1：PRD 约定——拒绝时附父任务 id / 编号（PRD 写的 number = 被拒绝子任务的编号，与 record_release 条目同形）。
+    { parentTicketId: ticket.parentId, parentTicketNumber: parent?.number, number: ticket.number },
   )
 }
 
@@ -1088,7 +1146,66 @@ export interface QueueDispatchResult {
   }
 }
 
+/** #72：alflow_record_deploy 成功后的自动推进结果（只在 release-flow 的 production-deploy 节点出现）。 */
+export interface DeployAutoAdvanceInfo {
+  fromNodeId: string
+  toNodeId: string
+  moved: boolean
+  /** production-smoke 的派发工作项（tester，宿主持久工作项）。 */
+  dispatch?: {
+    nodeId: string
+    role?: string
+    itemId?: string
+    dedupeKey?: string
+    kind?: string
+    state?: string
+    availableAt?: number
+  }
+  /** 自动派发没有被宿主 worker 拾取（跨设备 / #41 B2）时，main 可代签的路径。 */
+  hint?: string
+  /** 已记 deploy，但自动流转 / 派发没成功时的说明（record_deploy 本身仍成功）。 */
+  warning?: string
+  /** 旧快照的 host 发布器门禁用已通过的用户发布授权重试过（mainOverride 留痕）。 */
+  overrideUsed?: boolean
+}
+
+export interface RecordDeployOptions {
+  rev?: string
+  artifactMd5?: string
+  environment?: string
+  mainOverrideReason?: string
+  /** #72：调用方（main）会话 id；票没有编排会话时用它补上，派发工作项才知道派给谁。 */
+  actorSessionId?: string
+}
+
+export interface RecordDeployOutcome {
+  ticket: Ticket
+  autoAdvance?: DeployAutoAdvanceInfo
+}
+
+/** #72：自动派发没被拾取（跨设备，#41 B2）时 main 的代签路径。正文里必须写清 onBehalfOf.round + attestation。 */
+const DEPLOY_AUTO_ADVANCE_FALLBACK_HINT =
+  '宿主 worker 会在下一个周期拾取 production-smoke 派发项并启动 tester。若 5 秒后 alflow_orchestration_snapshot 仍无该轮次（跨设备不拾取，#41 B2），main 可代签：' +
+  '有 production-smoke 轮次时调 alflow_record_node_result({ticketId, nodeId:"production-smoke", round, status:"completed", verdict:"pass", summary:"<正式环境版本与关键路径验证>", onBehalfOf:{round}, attestation:"<≥20 字代签依据：公网版本 / 产物 hash / 关键路径验证>"})；' +
+  '没有轮次就先 alflow_dispatch({ticketId, nodeId:"production-smoke", force:true}) 重排后再代签。'
+
 /** 工作项是否仍「活着」：pending / leased / waiting_user 会被 worker 领取或等待人工；done / failed 已结束。 */
+/**
+ * #40 F4：该节点在本次进入（startedAt ≥ enteredAt）内、比 `current` 更早且已结算的轮次（finishedAt 且 resultStatus）。
+ * 不区分 settled / main-attested / superseded：有结果就不该因为最新一轮中断 / 无结果而悄悄重跑。
+ */
+export function settledEarlierRoundThisVisit(
+  ticket: Ticket,
+  nodeId: string,
+  current: NodeSessionRef,
+  enteredAt: number,
+): NodeSessionRef | undefined {
+  const history: NodeSessionRef[] = (ticket.nodeHistory ?? []).filter((r) => r.nodeId === nodeId)
+  return [...history, ...(ticket.nodeSessions?.[nodeId] ? [ticket.nodeSessions[nodeId]!] : [])]
+    .filter((r) => r.round < current.round && r.startedAt >= enteredAt && !!r.finishedAt && !!r.resultStatus)
+    .sort((a, b) => b.round - a.round)[0]
+}
+
 export function isActiveObligation(item: Pick<WorkObligation, 'state'>): boolean {
   return item.state === 'pending' || item.state === 'leased' || item.state === 'waiting_user'
 }
@@ -1205,6 +1322,12 @@ export class WorkbenchService {
   private interruptNodeSession?: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown
   /** 同一张票的合并撤销 / 正式发布回滚都是不可并发的宿主副作用。 */
   private recoveryInFlight = new Set<string>()
+  /** #43 R6-1：本机设备 id 解析器（host 用 sync identity 注入）；不落盘。未注入 / 返回 undefined → 不过滤（单机语义）。 */
+  private localDeviceIdResolver?: () => string | undefined | Promise<string | undefined>
+  /** #24 FR-3.1：内置保护的依据 = 随包模板 id 集合 ∪ store 的 builtin 标记；同步里内置标记只增不减。 */
+  private builtinTemplateIds = new Set<string>(BUNDLED_WORKFLOW_IDS)
+  /** #24 FR-3.3：set_builtin(false) 一次性放行（本次运行内有效，重启后 seed 会按随包 id 重新保护）。 */
+  private builtinProtectionReleased = new Set<string>()
 
   constructor(
     private readonly store: JsonStore,
@@ -1243,6 +1366,146 @@ export class WorkbenchService {
   /** 注入「中断被取代轮次」的平台能力；不注入时只标记、不中断。 */
   setInterruptNodeSession(fn: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown): void {
     this.interruptNodeSession = fn
+  }
+
+  /** #102 · C：持久化回读调度器（宿主注入；未注入则只返回 persistCheck 提示，不排定时器）。 */
+  private persistCheckScheduler?: (task: PersistCheckTask) => void
+  setPersistCheckScheduler(scheduler: (task: PersistCheckTask) => void): void {
+    this.persistCheckScheduler = scheduler
+  }
+  /** #102 · C：record_deploy 成功后触发发版事实对账（宿主注入；未注入则不发网络请求）。 */
+  private releaseDeployReconciler?: (ticketId: string) => void
+  setReleaseDeployReconciler(fn: (ticketId: string) => void): void {
+    this.releaseDeployReconciler = fn
+  }
+
+  /** #102 · C：持久化回读调度入口（宿主的 scheduler 已注入时才排定时器）。 */
+  private schedulePersistCheck(hint: PersistCheckHint, replay: () => Promise<unknown>): void {
+    if (!this.persistCheckScheduler) return
+    try {
+      this.persistCheckScheduler({ hint, replay })
+    } catch (error) {
+      console.warn(`[alflow-workbench] persistCheck 调度失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** #102 · C：持久化回读不一致 → 活动流记 persist_lost warning（随后宿主重放本方写入）。 */
+  async recordPersistLost(hint: PersistCheckHint, actualStatus: string | undefined): Promise<void> {
+    await this.store.update((state) => {
+      const current = state.tickets.find((t) => t.id === hint.ticketId)
+      if (!current) return
+      this.pushActivity(state, {
+        ticketId: hint.ticketId,
+        type: 'comment',
+        actor: 'host',
+        text: `persist_lost warning：持久化回读不一致（期望状态 ${hint.expectedStatus}，读到 ${actualStatus ?? '（票不存在）'}）；重放本方写入。`,
+      })
+    })
+  }
+
+  /** #102 审查 M1：回读到的状态既不是 expected 也不是 fromStatus → 票已被更新的合法流转推进，只记 info，不重放。 */
+  async recordPersistSuperseded(hint: PersistCheckHint, actualStatus: string | undefined): Promise<void> {
+    await this.store.update((state) => {
+      const current = state.tickets.find((t) => t.id === hint.ticketId)
+      if (!current) return
+      this.pushActivity(state, {
+        ticketId: hint.ticketId,
+        type: 'comment',
+        actor: 'host',
+        text:
+          `persist_superseded info：持久化回读时票已被更新的流转推进（原状态 ${hint.fromStatus ?? '未知'} → 期望 ${hint.expectedStatus}，` +
+          `读到 ${actualStatus ?? '（票不存在）'}）；不重放、不告警。`,
+      })
+    })
+  }
+
+  /**
+   * #102 · C：写发版事实对账结果（只读校验；不一致只写 mismatch + warning，不拒绝任何写入）。
+   * 相同结果重复写入幂等（不刷 updatedAt、不重复写 warning 活动）。
+   * #102 审查 B1：默认是**合并语义**（未传的字段保留 before，兼容「补 autoRecordedAt / 错误文案」这类部分更新）；
+   * 一次完整对账结果传 `options.replaceOutcome=true`：结果字段整体替换（旧 mismatch / matchedAt 不残留），
+   * 仅保留一次性的 autoRecordedAt 守卫（已经自动回写过就不再丢）。
+   */
+  async recordReleaseVerification(
+    ticketId: string,
+    input: TicketReleaseVerification,
+    options: { replaceOutcome?: boolean } = {},
+  ): Promise<Ticket> {
+    let ticket!: Ticket
+    await this.store.update((state) => {
+      const current = this.getTicket(state, ticketId)
+      const normalized = normalizeReleaseVerification(input)
+      if (!normalized) { ticket = current; return }
+      const before = current.releaseVerification
+      const next: TicketReleaseVerification = options.replaceOutcome
+        ? { ...normalized }
+        : { ...(before ?? {}), ...normalized }
+      // 已经自动回写过的一次性守卫不能因为「完整结果里没带 autoRecordedAt」而丢（B1 根因）。
+      if (options.replaceOutcome && before?.autoRecordedAt !== undefined && next.autoRecordedAt === undefined) {
+        next.autoRecordedAt = before.autoRecordedAt
+      }
+      // 自动回写成功即清掉上一次的失败告警。
+      if (next.autoRecordedAt !== undefined) delete next.autoRecordError
+      // 同一期望 / 观测版本的 matchedAt 稳定（不随每轮对账刷新）。
+      if (next.matchedAt !== undefined && before?.matchedAt !== undefined
+        && before.expectedVersion === next.expectedVersion
+        && before.observedVersion === next.observedVersion) {
+        next.matchedAt = before.matchedAt
+      }
+      if (next.checkedAt === undefined) next.checkedAt = this.now()
+      const same = !!before
+        && before.mismatch === next.mismatch
+        && before.expectedVersion === next.expectedVersion
+        && before.observedVersion === next.observedVersion
+        && before.observedSha === next.observedSha
+        && before.matchedAt === next.matchedAt
+        && before.source === next.source
+        && before.detail === next.detail
+        && before.docsOnly === next.docsOnly
+        && before.autoRecordedAt === next.autoRecordedAt
+        && before.autoRecordError === next.autoRecordError
+      if (same) { ticket = current; return }
+      current.releaseVerification = next
+      current.updatedAt = this.now()
+      const newlyMismatch = next.mismatch === true && (
+        before?.mismatch !== true
+        || before.expectedVersion !== next.expectedVersion
+        || before.observedVersion !== next.observedVersion
+        || before.observedSha !== next.observedSha
+      )
+      if (newlyMismatch) {
+        this.pushActivity(state, {
+          ticketId,
+          type: 'comment',
+          actor: 'host',
+          text:
+            `⚠ 发版对账 warning (mismatch)：期望版本 ${next.expectedVersion ?? '（未知）'}，` +
+            `公网观测 ${next.observedVersion ?? '（无）'}` +
+            `${next.observedSha ? `（sha256 ${next.observedSha.slice(0, 16)}…）` : ''}；` +
+            `不一致，不回写成员票，等下一轮对账。${next.detail ? ` ${next.detail}` : ''}`,
+        })
+      }
+      ticket = current
+    })
+    return ticket
+  }
+
+  /**
+   * #43 R6-1：注入本机设备 id 解析器。父任务自动推进（advanceParentIfReady）入口按 parent.executionDeviceId 过滤：
+   * 执行设备不是本机时不集成、不推进——recordResult / commitWorktree / setTicketParent 触发的 child-close 与 worker / migration 显式过滤走同一道门。
+   */
+  setLocalDeviceId(resolver: () => string | undefined | Promise<string | undefined>): void {
+    this.localDeviceIdResolver = resolver
+  }
+
+  private async resolveLocalDeviceId(): Promise<string | undefined> {
+    if (!this.localDeviceIdResolver) return undefined
+    try {
+      return (await this.localDeviceIdResolver()) || undefined
+    } catch (error) {
+      console.warn(`[alflow-workbench] 读取本机设备身份失败，父任务自动推进不按执行设备过滤：${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
   }
 
 
@@ -1655,6 +1918,9 @@ export class WorkbenchService {
     /** 项目登记过的流程模板 id；defaultWorkflowId 始终隐含在内。 */
     workflowIds?: string[]
   }): Promise<Project> {
+    if (AUDIT_CONTROL_CHARS.test(String(input.name ?? ''))) {
+      throw new ServiceError('项目名不能包含换行或控制字符。', 422, 'invalid_project_name')
+    }
     const name = String(input.name ?? '').trim().slice(0, 200)
     if (!name) throw new ServiceError('项目名不能为空。')
     const base = input.baseBranch?.trim() || undefined
@@ -1716,6 +1982,9 @@ export class WorkbenchService {
     await this.store.update((state) => {
       const current = state.projects.find((p) => p.id === input.id)
       if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+      if (typeof input.name === 'string' && AUDIT_CONTROL_CHARS.test(input.name)) {
+        throw new ServiceError('项目名不能包含换行或控制字符。', 422, 'invalid_project_name')
+      }
       if (input.name?.trim()) current.name = input.name.trim().slice(0, 200)
       if (input.repoPath !== undefined) current.repoPath = input.repoPath || undefined
       if (input.gitRemoteUrl !== undefined) current.gitRemoteUrl = input.gitRemoteUrl.trim() || undefined
@@ -2423,38 +2692,84 @@ export class WorkbenchService {
   }
 
   /**
+   * 模板库上限（#24 FR-4）：模板数 ≤ 100 且 全部模板紧凑 JSON 字节和 ≤ 2 MiB；导入与编辑两条写路径都校验。
+   * 覆盖 / 编辑按净增量计算：编辑后超限且比编辑前更大才拒绝（历史超限的模板不锁死）。超限 → workflow_too_large（413）。
+   */
+  private assertWorkflowLibraryWithinLimit(state: Store, candidate: WorkflowDef, replacingId?: string): void {
+    const beforeCount = state.workflows.length
+    const beforeBytes = state.workflows.reduce((total, item) => total + workflowJsonBytes(item), 0)
+    const others = replacingId
+      ? state.workflows.filter((item) => item.templateId !== replacingId)
+      : state.workflows
+    const afterCount = others.length + 1
+    const afterBytes = others.reduce((total, item) => total + workflowJsonBytes(item), 0) + workflowJsonBytes(candidate)
+    const countBad = afterCount > WORKFLOW_LIBRARY_LIMITS.maxCount && afterCount > beforeCount
+    const bytesBad = afterBytes > WORKFLOW_LIBRARY_LIMITS.maxBytes && afterBytes > beforeBytes
+    if (!countBad && !bytesBad) return
+    const mb = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+    throw new ServiceError(
+      `模板库已达上限：当前 ${beforeCount} 个 / ${mb(beforeBytes)}，加入后 ${afterCount} 个 / ${mb(afterBytes)}` +
+        `（上限 ${WORKFLOW_LIBRARY_LIMITS.maxCount} 个 / 2 MiB）。目前没有删除单个模板的入口：` +
+        '可用 alflow_edit_workflow 精简模板，或用快照恢复（store.restore）回到之前的版本。',
+      413,
+      'workflow_too_large',
+    )
+  }
+
+  /** 这个模板此刻是否受内置保护：随包 id 集合 ∪ store.builtin，减去本次运行内 set_builtin(false) 放行的。 */
+  private workflowBuiltinProtected(templateId: string, existing: WorkflowDef | undefined): boolean {
+    if (this.builtinProtectionReleased.has(templateId)) return false
+    return existing?.builtin === true || this.builtinTemplateIds.has(templateId)
+  }
+
+  /**
    * 导入模板（唯一新建入口）。先过导入边界（类型 / 文本上限 / 规模上限），再过图校验；不合规直接拒绝、不落盘。
    * - templateId 已存在且没显式传 overwrite → workflow_exists（409）。
-   * - 内置模板（builtin）一律禁止覆盖 → workflow_builtin_protected（409）；要改内置模板用 editWorkflow。
-   * - 覆盖时 revision +1，并在登记了该模板的项目上写一条 workflow 活动；已建好的票仍用旧快照。
+   * - 内置模板（随包 id 集合 ∪ store.builtin）一律禁止覆盖 → workflow_builtin_protected（409）；要改内置模板用 editWorkflow。
+   * - 覆盖时 revision +1，并在登记了该模板的项目上写一条 workflow 活动；
+   *   #24 FR-2：覆盖 = 整体替换模板，并按 editWorkflow 同口径刷新未归档在途票快照 / 标 needsMapping（进返回值）。
+   * - #24 FR-4：模板数与模板库总量（紧凑 JSON ≤ 2 MiB）超限 → workflow_too_large（413），不落盘。
    */
   async importWorkflow(
     def: WorkflowDef,
     options: { overwrite?: boolean; actorSessionId?: string } = {},
-  ): Promise<ValidationResult & { templateId: string; overwritten: boolean; revision?: number; message: string }> {
+  ): Promise<ValidationResult & {
+    templateId: string
+    overwritten: boolean
+    revision?: number
+    message: string
+    ignoredTopLevelFields: string[]
+    needsMapping: string[]
+    refreshed: number
+  }> {
     const checked = checkImportedWorkflow(def)
     if (!checked.ok) {
       throw new ServiceError(checked.message, checked.code === 'workflow_too_large' ? 413 : 422, checked.code)
     }
-    const normalized = checked.def
+    // 与外层入参解耦：导入的定义（尤其 steps / edges）不能和调用方对象共享引用，否则后续编辑会反写调用方常量。
+    const normalized = structuredClone(checked.def)
+    const ignoredTopLevelFields = checked.ignoredTopLevelFields ?? []
     const result = validateWorkflow(normalized)
     if (!result.ok) throw new ServiceError(`模板不合法：${result.errors.join('；')}`, 422, 'invalid_workflow')
     const templateId = normalized.templateId || randomUUID()
     let overwritten = false
     let revision: number | undefined
     let message = ''
+    let needsMapping: string[] = []
+    let refreshed = 0
     if (options.actorSessionId) await this.assertActorRoundActive(options.actorSessionId)
     await this.store.update((state) => {
       // M-S2：调用方至少得是某个项目的 main 或某张票的编排会话；先判归属，再判撞 id / 内置保护。
       const origin = options.actorSessionId ? this.orchestratorOriginInState(state, options.actorSessionId) : undefined
       const index = state.workflows.findIndex((w) => w.templateId === templateId)
       if (index < 0) {
+        this.assertWorkflowLibraryWithinLimit(state, { ...normalized, templateId })
         state.workflows.push({ ...normalized, templateId })
         message = `已导入模板「${normalized.name}」（${templateId}）`
         return
       }
       const existing = state.workflows[index]!
-      if (existing.builtin === true) {
+      if (this.workflowBuiltinProtected(templateId, existing)) {
         throw new ServiceError(
           `内置模板「${existing.name}」（${templateId}）不允许导入覆盖；请换一个 templateId，或用 alflow_edit_workflow 显式编辑。`,
           409,
@@ -2463,17 +2778,28 @@ export class WorkbenchService {
       }
       if (options.overwrite !== true) {
         throw new ServiceError(
-          `模板 ${templateId} 已存在（${existing.name}），导入不会覆盖已有模板；确认要整体覆盖请显式传 overwrite: true。`,
+          `已存在同 id 的模板「${existing.name}」（${templateId}）。请换一个 templateId；确实要整体覆盖时，让 main 用 alflow_import_workflow(overwrite: true)。内置模板不能覆盖。`,
           409,
           'workflow_exists',
         )
       }
       const from = existing.revision ?? 1
       const to = from + 1
-      state.workflows[index] = { ...normalized, templateId, revision: to }
+      const nextWorkflow: WorkflowDef = { ...normalized, templateId, revision: to }
+      this.assertWorkflowLibraryWithinLimit(state, nextWorkflow, templateId)
+      state.workflows[index] = nextWorkflow
       overwritten = true
       revision = to
       message = `覆盖了模板 ${templateId}（revision ${from} → ${to}）`
+      const beforeUnmapped = new Set(state.tickets.filter((t) => t.needsMapping).map((t) => t.id))
+      refreshed = this.refreshWorkflowSnapshots(
+        state,
+        nextWorkflow,
+        `流程模板导入覆盖：${templateId}（revision ${from} → ${to}）`,
+      )
+      needsMapping = state.tickets
+        .filter((t) => t.workflowId === templateId && t.needsMapping === true && !beforeUnmapped.has(t.id))
+        .map((t) => t.id)
       const projectIds = state.projects
         .filter((p) => !p.archived && (p.defaultWorkflowId === templateId || p.workflowIds?.includes(templateId)))
         .map((p) => p.id)
@@ -2482,11 +2808,22 @@ export class WorkbenchService {
         ...(origin ? { originLabel: origin } : {}),
       })
     })
-    return { ...result, templateId, overwritten, ...(revision === undefined ? {} : { revision }), message }
+    return {
+      ...result,
+      templateId,
+      overwritten,
+      ...(revision === undefined ? {} : { revision }),
+      message,
+      ignoredTopLevelFields,
+      needsMapping,
+      refreshed,
+    }
   }
 
   /** 把内置模板（随包发布的 JSON）灌进 store，幂等。 */
   async seedBuiltinTemplates(builtins: WorkflowDef[]): Promise<number> {
+    // #24 FR-3.1：随包模板 id 集合是内置保护依据（版本偏差下远端把 builtin 标记冲掉也仍然保护）。
+    for (const def of builtins) if (def?.templateId) this.builtinTemplateIds.add(def.templateId)
     let seeded = 0
     await this.store.update((state) => {
       this.migrateWorkflowSystemActivities(state)
@@ -2503,10 +2840,11 @@ export class WorkbenchService {
         }
         const existing = state.workflows[index]!
         // 补标：老档里的内置模板没有 builtin 标记，启动时按随包模板的 id 补上（导入覆盖保护的依据）。
-        if (existing.builtin !== true) existing.builtin = true
+        // 本次运行内 set_builtin(false) 放行过的模板不补（重启后是新的 service 实例，会重新保护）。
+        if (existing.builtin !== true && !this.builtinProtectionReleased.has(def.templateId)) existing.builtin = true
         // 内置模板升级：只有未被用户改过（revision <= 1）才覆盖；同时刷新活跃票的流程快照，
         // 否则老票还带着旧的边，能绕过新加的用户验收节点。
-        if ((existing.revision ?? 1) <= 1 && existing.version !== def.version) {
+        if ((existing.revision ?? 1) <= 1 && existing.version !== def.version && !this.builtinProtectionReleased.has(def.templateId)) {
           state.workflows[index] = { ...def, revision: (existing.revision ?? 1) + 1, builtin: true }
           this.refreshWorkflowSnapshots(
             state,
@@ -2631,13 +2969,19 @@ export class WorkbenchService {
         t.workflowVersion !== workflow.version
         || JSON.stringify(t.workflowSteps) !== JSON.stringify(nextSteps)
         || JSON.stringify(t.workflowEdges) !== JSON.stringify(nextEdges)
+      // R2-M2：只改 kind（同 version / steps / edges）的覆盖导入也要刷新票上的发版标记缓存。
+      // 授权判定本身走 isReleaseTicket(票, 当前模板)，这里只是把快照缓存对齐。
+      const releaseFlagChanged = (workflow.kind === 'release') !== (t.releaseTicket === true)
       const becameUnmapped = missingStatus && !t.needsMapping
-      if (!changedSnapshot && !becameUnmapped) continue
+      if (!changedSnapshot && !becameUnmapped && !releaseFlagChanged) continue
       if (Object.keys(oldLabels).length) t.legacyStepLabels = { ...t.legacyStepLabels, ...oldLabels }
-      if (changedSnapshot) {
+      if (changedSnapshot || releaseFlagChanged) {
         t.workflowSteps = nextSteps
         t.workflowEdges = nextEdges
         t.workflowVersion = workflow.version
+        // L-S6：发版票身份与流程快照一起刷新（流程显式 kind='release' 才置位）。
+        if (workflow.kind === 'release') t.releaseTicket = true
+        else delete t.releaseTicket
       }
       if (becameUnmapped) {
         t.needsMapping = true
@@ -3388,19 +3732,32 @@ export class WorkbenchService {
   /**
    * 编辑 workflow（唯一入口）：整批原子应用、revision+1、引用保护、旧票待映射。
    * 默认拒绝删除有票停在其上的节点（产品文档 SEC-WF-1）；force=true 时放行并标 needsMapping（01 §11）。
+   * SR-M2（#23）：工具层必传 actorSessionId；模板必须登记在调用方所属的某个未归档项目里，
+   * 否则 workflow_caller_project_mismatch，整批不写。宿主面板命令（workflow.edit）同样带 actorSessionId
+   * （来自界面当前会话，服务端仍按同一归属规则校验）；只有服务层直调才允许不传。
    */
   async editWorkflow(
     templateId: string,
     operations: WorkflowOperation[],
-    options: { force?: boolean } = {},
-  ): Promise<{ workflow: WorkflowDef; applied: number; needsMapping: string[] }> {
+    options: { force?: boolean; actor?: string; actorSessionId?: string } = {},
+  ): Promise<{ workflow: WorkflowDef; applied: number; needsMapping: string[]; message?: string }> {
+    if (options.actorSessionId) await this.assertActorRoundActive(options.actorSessionId)
     let workflow!: WorkflowDef
     let applied = 0
+    let editMessage: string | undefined
     const needsMapping: string[] = []
     await this.store.update((state) => {
       const index = state.workflows.findIndex((w) => w.templateId === templateId)
       if (index < 0) throw new ServiceError(`流程模板不存在：${templateId}`, 404, 'workflow_not_found')
       const current = state.workflows[index]!
+      const editor = options.actorSessionId
+        ? this.workflowTemplateEditorInState(state, templateId, options.actorSessionId)
+        : undefined
+      // #24 FR-3.3：set_builtin 只能解除，且只能对当前受保护的模板用。
+      const hasSetBuiltin = operations.some((op) => op && typeof op === 'object' && (op as { op?: unknown }).op === 'set_builtin')
+      if (hasSetBuiltin && !this.workflowBuiltinProtected(templateId, current)) {
+        throw new ServiceError(`模板 ${templateId} 当前不是内置模板，不能解除内置保护。`, 422, 'not_builtin')
+      }
 
       // 引用保护：被删节点上有未归档的票停着 → 默认 409。
       const removed = new Set(removedStepIds(operations))
@@ -3422,9 +3779,29 @@ export class WorkbenchService {
         if (error instanceof WorkflowEditError) throw new ServiceError(error.message, error.status, error.code)
         throw error
       }
+      // #24 FR-4.2：编辑后的模板库总量 / 数量也要在上限内（按净增量判定，见 helper）。
+      this.assertWorkflowLibraryWithinLimit(state, next, templateId)
       state.workflows[index] = next
       workflow = next
       applied = operations.length
+      if (hasSetBuiltin) {
+        // 一次性放行：清 builtin、本次运行内不再按随包 id 保护；重启后 seed 会按随包 id 补标。
+        delete next.builtin
+        this.builtinProtectionReleased.add(templateId)
+        const projectIds = state.projects
+          .filter((p) => !p.archived && (p.defaultWorkflowId === templateId || p.workflowIds?.includes(templateId)))
+          .map((p) => p.id)
+        this.recordWorkflowSystemActivity(
+          state,
+          projectIds,
+          `解除内置保护：${templateId}（本次运行内允许 import(overwrite) 覆盖）`,
+          {
+            ...(options.actorSessionId ? { actorSessionId: options.actorSessionId } : {}),
+            ...(editor ? { originLabel: editor.origin } : {}),
+          },
+        )
+        editMessage = `已解除内置保护：${templateId}（本次运行内允许 import(overwrite) 覆盖；重启后会按随包模板 id 重新保护）`
+      }
 
       // 同步未归档、未终态票的流程快照：
       // - 当前节点被删 → 标待映射；
@@ -3450,6 +3827,8 @@ export class WorkbenchService {
           const newRole = findStep(next.steps, t.status)?.assigneeRole
           t.workflowSteps = structuredClone(next.steps)
           t.workflowEdges = structuredClone(next.edges)
+          if (next.kind === 'release') t.releaseTicket = true
+          else delete t.releaseTicket
           if (newRole && newRole !== oldRole && (!t.assigneeRole || t.assigneeRole === oldRole)) {
             const prevRole = t.assigneeRole
             t.assigneeRole = newRole
@@ -3465,8 +3844,45 @@ export class WorkbenchService {
           t.updatedAt = this.now()
         }
       }
+      // SR-M2：编辑全局模板写一条项目级活动并记调用来源（原实现只有逐票 comment，没有来源）。
+      if (editor) {
+        this.pushActivity(state, {
+          projectId: editor.projectId,
+          type: 'workflow',
+          actor: options.actor || 'main',
+          text: `编辑流程模板「${next.name}」：${applied} 条操作${originSuffix(editor.origin)}`,
+          ...(options.actorSessionId ? { actorSessionId: options.actorSessionId } : {}),
+        })
+      }
     })
-    return { workflow, applied, needsMapping }
+    return { workflow, applied, needsMapping, ...(editMessage ? { message: editMessage } : {}) }
+  }
+
+  /**
+   * SR-M2（#23）：流程模板是全局资产，没有单一项目归属；编辑权限按「模板登记在调用方所属的未归档项目」判定。
+   * 调用方必须是该项目的 main 会话，或绑定了该项目某张未归档票的编排会话；
+   * 不在任何登记了该模板的未归档项目中 → workflow_caller_project_mismatch。
+   */
+  private workflowTemplateEditorInState(
+    state: Store,
+    templateId: string,
+    actorSessionId: string,
+  ): { origin: string; projectId: string } {
+    for (const project of state.projects) {
+      if (project.archived || !isWorkflowRegistered(project, templateId)) continue
+      if (project.mainSessionId === actorSessionId) {
+        return { origin: `项目 main 会话 ${shortSessionId(actorSessionId)}`, projectId: project.id }
+      }
+      const bound = state.tickets.find(
+        (t) => !t.archived && t.projectId === project.id && t.sessionId === actorSessionId,
+      )
+      if (bound) return { origin: `绑定在 #${bound.number} 的会话 ${shortSessionId(actorSessionId)}`, projectId: project.id }
+    }
+    throw new ServiceError(
+      '只有登记了该流程模板的项目的 main 会话，或绑定了该项目某张任务的编排会话可以编辑这个模板。',
+      403,
+      CALLER_CODES.workflow.mismatch,
+    )
   }
 
   /** 待映射的票：映射到新节点并采用新模板快照。 */
@@ -3480,6 +3896,8 @@ export class WorkbenchService {
       const from = current.status
       current.workflowSteps = structuredClone(wf.steps)
       current.workflowEdges = structuredClone(wf.edges)
+      if (wf.kind === 'release') current.releaseTicket = true
+      else delete current.releaseTicket
       current.status = to
       current.needsMapping = false
       current.version += 1
@@ -3606,6 +4024,9 @@ export class WorkbenchService {
       const modes = normalizeCompletionModes(target.completionModes)
       if (modes.length) current.workflowCompletionModes = modes
       else delete current.workflowCompletionModes
+      // L-S6：发版票身份跟着流程快照走（迁入 kind='release' 的流程 → 发版票；迁出则去掉标记）。
+      if (target.kind === 'release') current.releaseTicket = true
+      else delete current.releaseTicket
       current.needsMapping = false
       current.version += 1
       current.updatedAt = at
@@ -3807,6 +4228,8 @@ export class WorkbenchService {
           const modes = normalizeCompletionModes(fallback.completionModes)
           if (modes.length) t.workflowCompletionModes = modes
           else delete t.workflowCompletionModes
+          if (fallback.kind === 'release') t.releaseTicket = true
+          else delete t.releaseTicket
           let mapping = false
           if (!fallbackIds.has(t.status) && !isSystemState(t.status)) {
             t.needsMapping = true
@@ -3975,6 +4398,25 @@ export class WorkbenchService {
     await this.store.update((state) => {
       const project = state.projects.find((p) => p.id === input.projectId)
       if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+      // 阻断-1（代码审查 r4）：createTicket 是除 bindSession / bindCreator 之外第三条写 ticket.sessionId 的路径。
+      // 调用方会话已属于别的项目（别的项目 main，或绑定了别的项目的票——含归档）→ 拒绝，不在本项目建票；
+      // 否则建完就凭 ticket.sessionId 取得「绑定了该项目某张票的编排会话」归属。
+      // 不引入同项目「一个会话一张票」规则：已绑本项目票的会话仍可在本项目继续建票。
+      // 阻断-1（代码审查 r6）：一个会话同时是两个项目的 main 是常规状态（面板切换项目会 claimMain），
+      // 只有「占用别的项目 **且** 不属于本项目」才是跨项目越权——正向归属与 callerOriginInState 同口径。
+      if (input.creatorSessionId) {
+        const belongsHere = this.callerBelongsToProjectInState(state, input.projectId, input.creatorSessionId)
+        const occupiedElsewhere =
+          state.projects.some((p) => p.id !== input.projectId && p.mainSessionId === input.creatorSessionId) ||
+          state.tickets.some((t) => t.projectId !== input.projectId && t.sessionId === input.creatorSessionId)
+        if (occupiedElsewhere && !belongsHere) {
+          throw new ServiceError(
+            '当前会话已经属于另一个项目（项目 main 或绑定了该项目的票），不能跨项目建票。',
+            403,
+            'ticket_caller_project_mismatch',
+          )
+        }
+      }
       // 一个会话对应一个任务：票由项目当前 main 会话（用户正在对话的那个会话）建出来，编排会话就是它。
       // PTC 子调用拿不到调用方 session，只能用项目 main；面板会在会话切换时把它登记成 main。
       if (input.creatorSessionId) {
@@ -4033,6 +4475,8 @@ export class WorkbenchService {
       ticket.workflowEdges = snapshot.edges
       // 完成方式声明随快照冻结：模板之后改声明不影响已建好的票。
       if (snapshot.completionModes.length) ticket.workflowCompletionModes = snapshot.completionModes
+      // L-S6：发版票身份随流程快照冻结——只认流程的显式 kind='release'（不按发版节点推断）。
+      if (workflow.kind === 'release') ticket.releaseTicket = true
       // 子任务继承父任务的流程快照（父任务用哪套流程、后来项目换了默认流程，子任务都跟父任务）。
       if (parent?.workflowSteps?.length) {
         ticket.workflowId = parent.workflowId
@@ -4046,6 +4490,9 @@ export class WorkbenchService {
           // 老父票没有声明快照：回落校验时按当前模板的声明算，不写空快照。
           delete ticket.workflowCompletionModes
         }
+        // 发版票身份也随父任务的快照走（子任务不单独发版，但这里保持标记与快照一致）。
+        if (parent.releaseTicket === true) ticket.releaseTicket = true
+        else delete ticket.releaseTicket
       }
       // 入口节点按最终快照算：子任务继承父任务流程时，入口也跟着父任务的流程走。
       const entry = findStartStep(ticket.workflowSteps, ticket.workflowEdges)
@@ -4193,7 +4640,7 @@ export class WorkbenchService {
   }
 
   /** 唯一的迁移入口。 */
-  async moveTicket(request: TransitionRequest): Promise<{ ticket: Ticket; activity: Activity }> {
+  async moveTicket(request: TransitionRequest): Promise<{ ticket: Ticket; activity: Activity; persistCheck?: PersistCheckHint }> {
     const mainOverrideReason = normalizeMainOverrideReason(request.actor, request.mainOverrideReason)
     // #30 安全审查 S2：hostPolicy 只属于宿主自动流转（closeSubtask / advanceParentIfReady，actor 恒为 host）。
     // 非 host actor 携带它一律拒绝——工具 / 命令层今天不透传，这里兜底，免得 main / 子代理借它越过用户验收与预览门禁
@@ -4452,9 +4899,12 @@ export class WorkbenchService {
     let ticket!: Ticket
     let activity!: Activity
     let check!: TransitionCheck
+    // #102 审查 M1：persistCheck 需要知道迁移前的状态，才能区分「写入丢失」与「已被合法流转推进」。
+    let fromStatus: string | undefined
 
     await this.store.update((state) => {
       const current = this.getTicket(state, request.ticketId)
+      fromStatus = current.status
       // M28：gate 流转没显式传 verdict 时，取这个节点最近一次 record_result 的判定，省得 main 手工重传。
       const gateStep = findStep(current.workflowSteps, current.status)
       const recorded = gateStep?.gate === true && request.verdict === undefined ? current.nodeSessions?.[current.status]?.verdict : undefined
@@ -4512,6 +4962,9 @@ export class WorkbenchService {
         if (!completionCheck.ok) throw new ServiceError(completionCheck.message, 422, completionCheck.code)
         completionToWrite = completionCheck.record
       }
+      // #24 FR-10.2：与票上现有记录完全相同的写入幂等跳过（不改字段、不写那条活动）。
+      if (completionToWrite && sameCompletionRecord(current.completion, completionToWrite)) completionToWrite = undefined
+      if (releaseRecordToWrite && sameReleaseRecord(current.releaseRecord, releaseRecordToWrite)) releaseRecordToWrite = undefined
       // M20 完成门禁：还有未归档、非终态的子任务时，父任务不能进 done / cancelled。
       if (isFinalStatus(request.to)) {
         const children = state.tickets.filter((t) => t.parentId === current.id && !t.archived && !isFinalStatus(t.status))
@@ -4530,7 +4983,10 @@ export class WorkbenchService {
       const sourceStep = findStep(current.workflowSteps, current.status)
       // 关键节点：没有独立执行并留下 verdict/结果，不能离开；也不允许被 skipRemaining 带走。
       if (sourceStep?.critical) {
-        const missingExecution = !sourceRef || !sourceRef.finishedAt
+        // #102 审查 B2：superseded 轮次补了 finishedAt 后，不能把「被取代且没有结果」当成已执行
+        //（supersededAt 存在且无 resultStatus / verdict = 没执行过），否则 critical_node_not_completed 被静默放开。
+        const supersededWithoutResult = !!sourceRef?.supersededAt && !sourceRef.resultStatus && !sourceRef.verdict
+        const missingExecution = !sourceRef || !sourceRef.finishedAt || supersededWithoutResult
         const needVerdict = sourceStep.gate || sourceStep.evidence === 'review' || sourceStep.evidence === 'qa'
         const missingVerdict = needVerdict && !sourceRef?.verdict
         // #30 父任务自动推进：子任务全部完成后从任意前置节点（含关键节点）推进，放行事实写进活动。
@@ -4574,8 +5030,7 @@ export class WorkbenchService {
         }
         if (mainOverrideReason) allowOverride('node_round_open')
         const at = this.now()
-        sourceRef.supersededAt = at
-        sourceRef.state = 'superseded'
+        markRoundSuperseded(sourceRef, at)
         sourceRef.summary = sourceRef.summary || request.skipReason || request.reason || mainOverrideReason || '轮次被取代'
         resolveRoundInbox(state, current.id, current.status, sourceRef.round)
         if (sourceRef.sessionId) supersededToInterrupt.push({ sessionId: sourceRef.sessionId, nodeId: current.status, round: sourceRef.round })
@@ -4593,8 +5048,7 @@ export class WorkbenchService {
         for (const [nodeId, ref] of Object.entries(current.nodeSessions ?? {})) {
           if (nodeId === current.status) continue
           if (ref.finishedAt || ref.interruptedAt || ref.supersededAt) continue
-          ref.supersededAt = at
-          ref.state = 'superseded'
+          markRoundSuperseded(ref, at)
           ref.summary = ref.summary || '任务已结束，轮次被取代'
           resolveRoundInbox(state, current.id, nodeId, ref.round)
           if (ref.sessionId) supersededToInterrupt.push({ sessionId: ref.sessionId, nodeId, round: ref.round })
@@ -4614,7 +5068,11 @@ export class WorkbenchService {
       const rejectMove = outgoingEdges(current.status, current.workflowEdges).find((e) => e.to === request.to)?.kind === 'reject'
       const moved = applyTransition(current, effective, this.now())
       const movedTargetStep = findStep(moved.workflowSteps, request.to)
-      if (releaseRecordToWrite) moved.releaseRecord = releaseRecordToWrite
+      if (releaseRecordToWrite) {
+        moved.releaseRecord = releaseRecordToWrite
+        // #24 FR-10.1：保留发布记录历史（最新在前，最多 20 条；旧 releaseRecord 补进历史）。
+        moved.releaseRecords = pushReleaseRecordHistory(current, releaseRecordToWrite)
+      }
       if (completionToWrite) moved.completion = completionToWrite
       if (acceptanceToWrite) moved.acceptance = acceptanceToWrite
       if (releaseApprovalToWrite) {
@@ -4637,6 +5095,8 @@ export class WorkbenchService {
             : Object.values(moved.nodeSessions ?? {}).some((ref) => !ref.finishedAt && !ref.interruptedAt && !ref.supersededAt)
               ? 'running'
               : 'idle'
+      // #102 · B（PRD D3 a）：进入终态时清掉本机缓存的远端执行状态（running / waiting 残留）。
+      if (isFinalStatus(moved.status)) delete moved.remoteExecutionStatus
       // M31：离开节点 = 这一轮中断链结束，清掉自动续跑标记（下次访问该节点是新的「一次」）。
       const movedSourceRef = moved.nodeSessions?.[current.status]
       if (movedSourceRef) {
@@ -4801,7 +5261,17 @@ export class WorkbenchService {
 
     void check
     await this.interruptSupersededSessions(supersededToInterrupt, ticket.id)
-    return { ticket, activity }
+    // #102 · C：持久化回读提示（仅提示，不阻塞返回；宿主 30s 后只读回读一次）。
+    const persistCheck: PersistCheckHint = {
+      afterMs: PERSIST_CHECK_AFTER_MS,
+      ticketId: ticket.id,
+      expectedStatus: ticket.status,
+      ...(fromStatus !== undefined ? { fromStatus } : {}),
+    }
+    const replayRequest = { ...request }
+    delete replayRequest.expectedVersion
+    this.schedulePersistCheck(persistCheck, () => this.moveTicket(replayRequest))
+    return { ticket, activity, persistCheck }
   }
 
   /**
@@ -4816,9 +5286,9 @@ export class WorkbenchService {
     /** 发版回写传入：活动里记调用方会话与来源（M-S2）。其它调用方不传。 */
     actorSessionId?: string
     originLabel?: string
-  }): Promise<{ ticket: Ticket; activity: Activity }> {
+  }): Promise<{ ticket: Ticket; activity?: Activity }> {
     let ticket!: Ticket
-    let activity!: Activity
+    let activity: Activity | undefined
     await this.store.update((state) => {
       const current = this.getTicket(state, input.ticketId)
       if (current.archived) throw new ServiceError('任务已归档，不能写完成方式。', 422, 'ticket_archived')
@@ -4829,17 +5299,23 @@ export class WorkbenchService {
         { now: this.now(), requireDone: true, releaseTicketExists: (id) => state.tickets.some((t) => t.id === id) },
       )
       if (!check.ok) throw new ServiceError(check.message, 422, check.code)
+      // #24 FR-10.2：与票上现有 completion 的 modeId / version / releaseTicketId 全相同 → 幂等跳过（不改票、不 bump、不写活动）。
+      if (sameCompletionRecord(current.completion, check.record)) {
+        ticket = current
+        return
+      }
       const index = state.tickets.findIndex((t) => t.id === current.id)
       const next: Ticket = { ...current, completion: check.record, version: current.version + 1, updatedAt: this.now() }
       state.tickets[index] = next
       const releaseTicket = check.record.releaseTicketId
         ? state.tickets.find((t) => t.id === check.record.releaseTicketId)
         : undefined
+      const reason = singleLineReason(input.reason)
       activity = this.pushActivity(state, {
         ticketId: current.id,
         type: 'comment',
         actor: input.actor || 'main',
-        text: `完成方式：${describeCompletion(check.record)}${releaseTicket ? `（发版票 #${releaseTicket.number}）` : ''}${input.reason?.trim() ? `；${input.reason.trim().slice(0, 500)}` : ''}${originSuffix(input.originLabel)}`,
+        text: `完成方式：${describeCompletion(check.record)}${releaseTicket ? `（发版票 #${releaseTicket.number}）` : ''}${reason ? `；${reason}` : ''}${originSuffix(input.originLabel)}`,
         ...(input.actorSessionId ? { actorSessionId: input.actorSessionId } : {}),
       })
       ticket = next
@@ -4850,6 +5326,7 @@ export class WorkbenchService {
   /**
    * 给已经 done 的票补写 / 改写发布记录（版本号 + 发版票 id + 时间）。
    * 发布记录是票上的通用字段：流程没声明完成方式也能写。
+   * #24 FR-10：releaseRecord 是最新一条，releaseRecords 保留历史（最新在前 ≤ 20）；同版本 + 同发版票幂等跳过。
    */
   async setTicketReleaseRecord(input: {
     ticketId: string
@@ -4859,9 +5336,9 @@ export class WorkbenchService {
     /** 发版回写传入：活动里记调用方会话与来源（M-S2）。其它调用方不传。 */
     actorSessionId?: string
     originLabel?: string
-  }): Promise<{ ticket: Ticket; activity: Activity }> {
+  }): Promise<{ ticket: Ticket; activity?: Activity }> {
     let ticket!: Ticket
-    let activity!: Activity
+    let activity: Activity | undefined
     await this.store.update((state) => {
       const current = this.getTicket(state, input.ticketId)
       if (current.archived) throw new ServiceError('任务已归档，不能写发布记录。', 422, 'ticket_archived')
@@ -4873,17 +5350,29 @@ export class WorkbenchService {
         releaseTicketExists: (id) => state.tickets.some((t) => t.id === id),
       })
       if (!check.ok) throw new ServiceError(check.message, 422, check.code)
+      // #24 FR-10.2：同版本 + 同发版票 → 幂等跳过（不改票、不 bump、不写活动）。
+      if (sameReleaseRecord(current.releaseRecord, check.record)) {
+        ticket = current
+        return
+      }
       const index = state.tickets.findIndex((t) => t.id === current.id)
-      const next: Ticket = { ...current, releaseRecord: check.record, version: current.version + 1, updatedAt: this.now() }
+      const next: Ticket = {
+        ...current,
+        releaseRecord: check.record,
+        releaseRecords: pushReleaseRecordHistory(current, check.record),
+        version: current.version + 1,
+        updatedAt: this.now(),
+      }
       state.tickets[index] = next
       const releaseTicket = check.record.releaseTicketId
         ? state.tickets.find((t) => t.id === check.record.releaseTicketId)
         : undefined
+      const reason = singleLineReason(input.reason)
       activity = this.pushActivity(state, {
         ticketId: current.id,
         type: 'comment',
         actor: input.actor || 'main',
-        text: `发布记录：版本 ${check.record.version}${releaseTicket ? `（发版票 #${releaseTicket.number}）` : ''}${input.reason?.trim() ? `；${input.reason.trim().slice(0, 500)}` : ''}${originSuffix(input.originLabel)}`,
+        text: `发布记录：版本 ${check.record.version}${releaseTicket ? `（发版票 #${releaseTicket.number}）` : ''}${reason ? `；${reason}` : ''}${originSuffix(input.originLabel)}`,
         ...(input.actorSessionId ? { actorSessionId: input.actorSessionId } : {}),
       })
       ticket = next
@@ -4918,10 +5407,16 @@ export class WorkbenchService {
     releaseTicketId: string
     releaseTicketNumber: number
     version: string
-    updated: Array<{ ticketId: string; number: number; moved: boolean; status: string; completionWritten: boolean; modeId?: string }>
+    updated: Array<{ ticketId: string; number: number; moved: boolean; status: string; completionWritten: boolean; modeId?: string; unchanged?: true }>
     failed: Array<{ ticketId: string; number?: number; code: string; message: string; parentTicketId?: string }>
     /** #30：随父任务级联拿到发布记录的子任务。 */
     cascaded: Array<{ ticketId: string; number: number; parentId: string; completionWritten: boolean }>
+    /** #24 M-2：级联失败不再只 console.warn，随结果返回（再调一次可幂等补齐）。 */
+    cascadedFailed?: Array<{ ticketId: string; number: number; parentId: string; code: string; message: string }>
+    /** #72：发版票自身尚未 done 时仍允许回写成员票，但必须明确给出警告（warnings[]）。 */
+    warnings?: string[]
+    /** #102 · C：持久化回读提示（仅提示，不阻塞返回）。 */
+    persistCheck?: PersistCheckHint
   }> {
     const versionCheck = normalizeVersion(String(input.version ?? ''))
     if (!versionCheck.ok) throw new ServiceError(versionCheck.message, 422, 'invalid_version')
@@ -4932,19 +5427,36 @@ export class WorkbenchService {
     const actor = input.actor || 'main'
     if (input.actorSessionId) await this.assertActorRoundActive(input.actorSessionId)
     const { state } = await this.store.snapshot()
+    const statusBefore = new Map(state.tickets.map((t) => [t.id, t.status]))
     const releaseTicket = state.tickets.find((t) => t.id === input.releaseTicketId)
     if (!releaseTicket) throw new ServiceError(`发版票不存在：${input.releaseTicketId}`, 404, 'release_ticket_not_found')
+    // L-S6：发版票身份——只认票上的显式发版标记（由 workflow.kind === 'release' 的快照写入）。
+    // 不能按「流程里有待发版 / 发布审批节点」推断：req-flow / software-dev-standard 都带这种节点。
+    // S-10：发版票身份读时派生——按票冻结的 workflowId 查本机当前模板的 kind，票上的 releaseTicket 只是缓存。
+    if (!isReleaseTicket(releaseTicket, state.workflows)) {
+      throw new ServiceError(
+        `票 #${releaseTicket.number} 不是发版票：它不是用发版流程（kind='release'）建出来的票。`,
+        422,
+        'release_ticket_not_release_flow',
+      )
+    }
     // M-S2：调用方必须是发版票所在项目的 main 会话，或绑定了该项目某张票的编排会话；不满足就整体拒绝，不写任何东西。
     const origin = input.actorSessionId
       ? this.callerOriginInState(state, releaseTicket.projectId, input.actorSessionId, 'release')
       : undefined
+    // #72：发版票自身还没 done 就回写成员票（当前允许）——必须给出警告，不能悄悄写完。
+    const warnings: string[] = []
+    if (releaseTicket.status !== 'done') {
+      warnings.push(`发版票 #${releaseTicket.number} 尚未 done（当前节点 ${releaseTicket.status}）：发版流程还没走完，请先完成正式环境验证并把发版票迁到 done，再回写成员票。`)
+    }
     const attribution = input.actorSessionId
       ? { actorSessionId: input.actorSessionId, originLabel: origin }
       : {}
 
-    const updated: Array<{ ticketId: string; number: number; moved: boolean; status: string; completionWritten: boolean; modeId?: string }> = []
+    const updated: Array<{ ticketId: string; number: number; moved: boolean; status: string; completionWritten: boolean; modeId?: string; unchanged?: true }> = []
     const failed: Array<{ ticketId: string; number?: number; code: string; message: string; parentTicketId?: string }> = []
     const cascaded: Array<{ ticketId: string; number: number; parentId: string; completionWritten: boolean }> = []
+    const cascadedFailed: Array<{ ticketId: string; number: number; parentId: string; code: string; message: string }> = []
     for (const ticketId of ticketIds) {
       const { state: fresh } = await this.store.snapshot()
       const member = fresh.tickets.find((t) => t.id === ticketId)
@@ -5012,16 +5524,88 @@ export class WorkbenchService {
       const reason = `发版回写：随发版票 #${releaseTicket.number} 上线（版本 ${version}）`
       try {
         if (member.status === 'done') {
-          await this.setTicketReleaseRecord({ ticketId, releaseRecord, actor, reason, ...attribution })
-          if (completion) await this.setTicketCompletion({ ticketId, completion, actor, reason, ...attribution })
-          await this.cascadeReleaseToChildren({ parentId: ticketId, parentNumber: member.number, version, releaseTicketId: releaseTicket.id, modeId: explicit, actor, attribution, cascaded })
+          // #24 FR-9.1：done 成员票的发布记录 + 完成方式合并成一次 store.update（事务内重读 + 版本 + 解析）；
+          // 任一校验失败整体不落盘、failed 记该票，别的票不受影响。
+          // #24 FR-10.2：同版本 + 同发版票 / 同完成方式 → 幂等跳过（不改票、不 bump、不写活动）。
+          let unchanged = false
+          await this.store.update((draft) => {
+            const current = draft.tickets.find((t) => t.id === ticketId)
+            if (!current) throw new ServiceError('成员票不存在。', 404, 'ticket_not_found')
+            if (current.archived) throw new ServiceError('成员票已归档，不写发布记录。', 422, 'ticket_archived')
+            if (current.status !== 'done') {
+              throw new ServiceError('成员票已被其它操作修改，请重试。', 409, 'version_conflict')
+            }
+            if (current.version !== member.version) {
+              throw new ServiceError('成员票已被其它操作修改，请重试。', 409, 'version_conflict')
+            }
+            const wf = draft.workflows.find((w) => w.templateId === current.workflowId)
+            const releaseCheck = resolveReleaseRecord(releaseRecord, {
+              now: this.now(),
+              releaseTicketExists: (id) => draft.tickets.some((t) => t.id === id),
+            })
+            if (!releaseCheck.ok) throw new ServiceError(releaseCheck.message, 422, releaseCheck.code)
+            const completionCheck = completion
+              ? resolveCompletion(current, wf, completion, {
+                  now: this.now(),
+                  releaseTicketExists: (id) => draft.tickets.some((t) => t.id === id),
+                })
+              : undefined
+            if (completionCheck && !completionCheck.ok) {
+              throw new ServiceError(completionCheck.message, 422, completionCheck.code)
+            }
+            const sameRelease = sameReleaseRecord(current.releaseRecord, releaseCheck.record)
+            const sameCompletion = !completionCheck || sameCompletionRecord(current.completion, completionCheck.record)
+            if (sameRelease && sameCompletion) {
+              unchanged = true
+              return
+            }
+            const next: Ticket = {
+              ...current,
+              ...(!sameRelease
+                ? { releaseRecord: releaseCheck.record, releaseRecords: pushReleaseRecordHistory(current, releaseCheck.record) }
+                : {}),
+              ...(completionCheck && !sameCompletion ? { completion: completionCheck.record } : {}),
+              version: current.version + 1,
+              updatedAt: this.now(),
+            }
+            const index = draft.tickets.findIndex((t) => t.id === current.id)
+            draft.tickets[index] = next
+            const actorAttribution = attribution.actorSessionId ? { actorSessionId: attribution.actorSessionId } : {}
+            if (!sameRelease) {
+              const rt = releaseCheck.record.releaseTicketId
+                ? draft.tickets.find((t) => t.id === releaseCheck.record.releaseTicketId)
+                : undefined
+              this.pushActivity(draft, {
+                ticketId: current.id,
+                type: 'comment',
+                actor,
+                text: `发布记录：版本 ${releaseCheck.record.version}${rt ? `（发版票 #${rt.number}）` : ''}；${reason}${originSuffix(attribution.originLabel)}`,
+                ...actorAttribution,
+              })
+            }
+            if (completionCheck && !sameCompletion) {
+              const rt = completionCheck.record.releaseTicketId
+                ? draft.tickets.find((t) => t.id === completionCheck.record.releaseTicketId)
+                : undefined
+              this.pushActivity(draft, {
+                ticketId: current.id,
+                type: 'comment',
+                actor,
+                text: `完成方式：${describeCompletion(completionCheck.record)}${rt ? `（发版票 #${rt.number}）` : ''}；${reason}${originSuffix(attribution.originLabel)}`,
+                ...actorAttribution,
+              })
+            }
+          })
+          // #24 M-2：幂等 unchanged 也要补级联——上次级联失败（或新出现 done 子任务）时，重跑才能补齐子任务的发布记录。
+          await this.cascadeReleaseToChildren({ parentId: ticketId, parentNumber: member.number, version, releaseTicketId: releaseTicket.id, modeId: explicit, actor, attribution, cascaded, cascadedFailed })
           updated.push({
             ticketId,
             number: member.number,
             moved: false,
             status: 'done',
-            completionWritten: !!completion,
+            completionWritten: unchanged ? false : !!completion,
             ...(modeId ? { modeId } : {}),
+            ...(unchanged ? { unchanged: true as const } : {}),
           })
           continue
         }
@@ -5045,8 +5629,10 @@ export class WorkbenchService {
           releaseRecord,
           ...(completion ? { completion } : {}),
           ...attribution,
+          // #24 FR-9.2：用本轮预检快照的版本号做乐观锁，并发下已被移走的票不会写发布记录。
+          expectedVersion: member.version,
         })
-        await this.cascadeReleaseToChildren({ parentId: ticketId, parentNumber: member.number, version, releaseTicketId: releaseTicket.id, modeId: explicit, actor, attribution, cascaded })
+        await this.cascadeReleaseToChildren({ parentId: ticketId, parentNumber: member.number, version, releaseTicketId: releaseTicket.id, modeId: explicit, actor, attribution, cascaded, cascadedFailed })
         updated.push({
           ticketId,
           number: member.number,
@@ -5061,7 +5647,9 @@ export class WorkbenchService {
           ticketId,
           number: member.number,
           code,
-          message: error instanceof Error ? error.message : String(error),
+          message: code === 'version_conflict'
+            ? '成员票已被其它操作修改，请重试。'
+            : error instanceof Error ? error.message : String(error),
         })
       }
     }
@@ -5069,13 +5657,31 @@ export class WorkbenchService {
     const done = updated.map((item) => `#${item.number}`).join(' ')
     const skipped = failed.map((item) => (item.number ? `#${item.number}` : item.ticketId)).join(' ')
     const cascadedNote = cascaded.length ? `；级联子任务 ${cascaded.length} 张（${cascaded.map((item) => `#${item.number}`).join(' ')}）` : ''
+    const cascadedFailedNote = cascadedFailed.length ? `；级联失败 ${cascadedFailed.length} 张（${cascadedFailed.map((item) => `#${item.number}`).join(' ')}）` : ''
+    const unchangedCount = updated.filter((item) => item.unchanged === true).length
+    const unchangedNote = unchangedCount ? `；其中 ${unchangedCount} 张已是相同版本，未重复写入` : ''
     await this.comment(
       releaseTicket.id,
-      `发版回写：版本 ${version}；已写发布记录 ${updated.length} 张${done ? `（${done}）` : ''}${cascadedNote}${failed.length ? `；未处理 ${failed.length} 张（${skipped}）` : ''}`,
-      actor,
+      `发版回写：版本 ${version}；已处理 ${updated.length} 张${done ? `（${done}）` : ''}${unchangedNote}${cascadedNote}${cascadedFailedNote}${failed.length ? `；未处理 ${failed.length} 张（${skipped}）` : ''}${warnings.length ? `；⚠ ${warnings[0]}` : ''}`,      actor,
       input.actorSessionId,
       attribution,
     )
+    // #102 · C：持久化回读提示（仅提示，不阻塞返回）。回读不一致时宿主重放本次 record_release。
+    const persistTarget = updated.find((item) => item.unchanged !== true) ?? updated[0]
+    const persistFromStatus = persistTarget ? statusBefore.get(persistTarget.ticketId) : undefined
+    const persistCheck: PersistCheckHint | undefined = persistTarget
+      ? {
+          afterMs: PERSIST_CHECK_AFTER_MS,
+          ticketId: persistTarget.ticketId,
+          expectedStatus: persistTarget.status,
+          ...(persistFromStatus !== undefined ? { fromStatus: persistFromStatus } : {}),
+        }
+      : undefined
+    if (persistCheck) {
+      const replayInput = { ...input }
+      delete replayInput.actorSessionId
+      this.schedulePersistCheck(persistCheck, () => this.recordReleaseCompletion(replayInput))
+    }
     return {
       releaseTicketId: releaseTicket.id,
       releaseTicketNumber: releaseTicket.number,
@@ -5083,6 +5689,9 @@ export class WorkbenchService {
       updated,
       failed,
       cascaded,
+      ...(cascadedFailed.length ? { cascadedFailed } : {}),
+      ...(warnings.length ? { warnings } : {}),
+      ...(persistCheck ? { persistCheck } : {}),
     }
   }
 
@@ -5096,6 +5705,7 @@ export class WorkbenchService {
     actor: string
     attribution: { actorSessionId?: string; originLabel?: string }
     cascaded: Array<{ ticketId: string; number: number; parentId: string; completionWritten: boolean }>
+    cascadedFailed: Array<{ ticketId: string; number: number; parentId: string; code: string; message: string }>
   }): Promise<void> {
     const { state } = await this.store.snapshot()
     const children = unarchivedChildren(state.tickets, input.parentId).filter((child) => child.status === 'done')
@@ -5109,12 +5719,20 @@ export class WorkbenchService {
         ? { modeId, version: input.version, releaseTicketId: input.releaseTicketId }
         : undefined
       try {
-        await this.setTicketReleaseRecord({ ticketId: child.id, releaseRecord, actor: input.actor, reason, ...input.attribution })
-        if (completion) await this.setTicketCompletion({ ticketId: child.id, completion, actor: input.actor, reason, ...input.attribution })
-        await this.comment(child.id, reason, input.actor, input.attribution.actorSessionId, input.attribution)
+        const wroteRecord = await this.setTicketReleaseRecord({ ticketId: child.id, releaseRecord, actor: input.actor, reason, ...input.attribution })
+        const wroteCompletion = completion
+          ? await this.setTicketCompletion({ ticketId: child.id, completion, actor: input.actor, reason, ...input.attribution })
+          : undefined
+        // 幂等重跑：两步都跳过时不再追加 comment 活动（#24 FR-10.2）。
+        if (wroteRecord.activity || wroteCompletion?.activity) {
+          await this.comment(child.id, reason, input.actor, input.attribution.actorSessionId, input.attribution)
+        }
         input.cascaded.push({ ticketId: child.id, number: child.number, parentId: input.parentId, completionWritten: !!completion })
       } catch (error) {
-        console.warn(`[alflow-workbench] 发版级联子任务失败：#${child.number}：${error instanceof Error ? error.message : String(error)}`)
+        const code = error instanceof ServiceError ? error.code : 'release_cascade_failed'
+        const message = error instanceof Error ? error.message : String(error)
+        input.cascadedFailed.push({ ticketId: child.id, number: child.number, parentId: input.parentId, code, message })
+        console.warn(`[alflow-workbench] 发版级联子任务失败：#${child.number}：${message}`)
       }
     }
   }
@@ -5224,12 +5842,49 @@ export class WorkbenchService {
     }
     // 上一轮留置的冲突还在等 concludeMerge：不重复 merge（除非调用方要求 abort 重来）。
     // 本机没有冲突所在的仓库时同样保持 conflict：登记的子分支 / 文件留给有仓库的设备收尾，不能被改写成 deferred / integrated。
-    if (parent0.integration?.status === 'conflict' && !abortOnConflict) {
+    // #43 QA-2：merge 阶段一 abort 后登记的冲突（aborted=true）没有留置 merge，不能在这里被当成「等 concludeMerge」保持——
+    // 本机有冲突所在仓库且没有进行中的 merge 时放行重新 merge 并留置；本机没有仓库（N3）/ 已经重新留置（有 MERGE_HEAD）时同样保持。
+    if (parent0.integration?.status === 'conflict') {
       const conflictRepo = repos.find((repo) => repo.id === (parent0.integration?.conflict?.repositoryId ?? 'primary'))
       // N3：守卫看 git 是否可用，而不是目录在不在——linked worktree 的目录还在、主仓库（gitdir）不在本机时目录检查通过但 git 不可用，
       // 一旦落到下面的脏检查就会被改写成 deferred，登记的冲突就丢了。
       const usable = conflictRepo ? await runGit(conflictRepo.worktree.path, ['rev-parse', 'HEAD']).then(() => true).catch(() => false) : false
-      if (!usable || await mergeHeadOf(conflictRepo!.worktree.path)) return { status: 'conflict', ticket: await latest() }
+      const held = usable && !!conflictRepo && !!(await mergeHeadOf(conflictRepo.worktree.path))
+      if (!abortOnConflict && (!usable || held || !parent0.integration.conflict?.aborted)) return { status: 'conflict', ticket: await latest() }
+      // #43 低-1：留置冲突中（冲突仓库有 MERGE_HEAD）再调 alflow_merge（abortOnConflict=true）：不能落到脏检查——
+      // 冲突文件会把它改写成 deferred，之后 concludeMerge 报 no_integration_conflict，用户解决后再合并还会被 merge --abort 丢掉解决。
+      // 这里按留置冲突直接返回，登记与留置 merge 原样保留，等 concludeMerge 收尾。
+      if (abortOnConflict && held) return { status: 'conflict', ticket: await latest() }
+    }
+    if (abortOnConflict) {
+      // #43 低-1 恢复：旧版本已把登记覆盖成 deferred / 清掉，但父任务 worktree 仍留置着某个子分支的 merge（有 MERGE_HEAD）——
+      // 同样不 abort，按 MERGE_HEAD 反查子任务恢复 conflict 登记，让 concludeMerge 能接上。
+      for (const repo of repos) {
+        const mergeHead = await mergeHeadOf(repo.worktree.path).catch(() => undefined)
+        if (!mergeHead) continue
+        let heldBranch: string | undefined
+        let heldChild: Ticket | undefined
+        for (const child of doneChildren) {
+          const childWorktree = repo.primary ? child.worktree : child.repositoryWorktrees?.[repo.id]
+          if (!childWorktree?.branch) continue
+          const head = await runGit(repo.repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${childWorktree.branch}`]).catch(() => '')
+          if (head && head === mergeHead) {
+            heldChild = child
+            heldBranch = childWorktree.branch
+            break
+          }
+        }
+        if (!heldChild || !heldBranch) continue
+        const files = conflictedFiles(await runGit(repo.worktree.path, ['status', '--porcelain', '-z']).catch(() => ''))
+        const ticket = await writeIntegration({
+          status: 'conflict',
+          merged: (parent0.integration?.merged ?? []).map((m) => ({ ...m })),
+          skipped: (parent0.integration?.skipped ?? []).map((s) => ({ ...s })),
+          conflict: { ticketId: heldChild.id, number: heldChild.number, branch: heldBranch, files: files.slice(0, 50), at: this.now(), repositoryId: repo.id },
+          deferredReason: undefined,
+        })
+        return { status: 'conflict', ticket }
+      }
     }
     // 前置（M1）：父任务每个仓库的 worktree 必须在本机且 git 可用，已跟踪文件无改动（未跟踪文件如 setup 标记不影响）。
     for (const repo of repos) {
@@ -5314,8 +5969,20 @@ export class WorkbenchService {
           const conflict = { ticketId: child.id, number: child.number, branch: childWorktree.branch, files: files.slice(0, 50), at: this.now(), repositoryId: repo.id }
           if (abortOnConflict) {
             await runGit(repo.worktree.path, ['merge', '--abort']).catch(() => undefined)
+            // #43 QA-2：abort 后仍登记 conflict（aborted=true）+ error 活动 + decision 工作项，并给出真实恢复路径：
+            // 此时没有留置 merge，concludeMerge 会被 no_integration_conflict 拒绝；宿主下次自动推进会重新集成并留置，之后才能收尾。
+            const ticket = await writeIntegration({ status: 'conflict', merged, skipped, conflict: { ...conflict, aborted: true }, deferredReason: undefined })
+            await this.store.update((s) => {
+              this.pushActivity(s, {
+                ticketId: parentId,
+                type: 'error',
+                actor: 'host',
+                text: `合并中止：子任务 #${child.number} 分支并入父任务分支冲突${repoSuffix}，本次合并已中止、主干不变${files.length ? `；冲突文件：${files.join(', ')}` : `；${message.slice(0, 300)}`}。冲突已登记，宿主会重新集成并留置；留置后在父任务${repoDisplayName(project, repo.id)} worktree 解决并用 alflow_commit_worktree(concludeMerge=true${repo.primary ? '' : `, repositoryId=${repo.id}`}) 收尾。`,
+              })
+            })
+            await this.pushIntegrationDecision(parentId)
             throw new ServiceError(
-              `子任务 #${child.number} 分支并入父任务分支冲突${repoSuffix}，本次合并中止、主干不变：${(files.length ? files.join(', ') : message).slice(0, 500)}。请先在父任务上解决集成冲突（alflow_commit_worktree concludeMerge=true 收尾）。`,
+              `子任务 #${child.number} 分支并入父任务分支冲突${repoSuffix}，本次合并中止、主干不变：${(files.length ? files.join(', ') : message).slice(0, 500)}。冲突已登记，宿主会重新集成并留置；留置后在父任务 worktree 解决并用 alflow_commit_worktree(concludeMerge=true${repo.primary ? '' : `, repositoryId=${repo.id}`}) 收尾。`,
               409,
               'integration_conflict',
             )
@@ -5349,13 +6016,25 @@ export class WorkbenchService {
     if (!integration || (integration.status !== 'conflict' && integration.status !== 'deferred')) return
     const conflict = integration.conflict
     const dedupeKey = `decision:${parent.id}:${parent.status}:integration:${integration.status}${conflict ? `:${conflict.at}` : ''}`
+    // #43 低-3：同一父任务旧的 integration decision 项（上一轮 aborted / 旧留置 / deferred）文案已过期——推新项时一并结算，只剩一条活跃。
+    const staleDecisions = (state.obligations ?? []).filter(
+      (item) => item.ticketId === parent.id && item.kind === 'decision' && item.dedupeKey !== dedupeKey
+        && isActiveObligation(item) && item.dedupeKey.startsWith(`decision:${parent.id}:${parent.status}:integration:`),
+    )
     // 已有活跃（pending / leased / waiting_user）的同键决策项就不再写盘，worker 周期重算不会每 5 秒落一次盘。
-    if ((state.obligations ?? []).some((item) => item.dedupeKey === dedupeKey && isActiveObligation(item))) return
+    if (!staleDecisions.length && (state.obligations ?? []).some((item) => item.dedupeKey === dedupeKey && isActiveObligation(item))) return
     const project = state.projects.find((p) => p.id === parent.projectId)
     const reason = integration.status === 'conflict' && conflict
       ? integrationConflictReason(project, conflict)
       : integration.deferredReason || '父任务 worktree 有未提交改动，子任务分支无法并入；提交或丢弃后自动继续'
     await this.store.update((s) => {
+      const now = this.now()
+      for (const stale of staleDecisions) {
+        const index = (s.obligations ?? []).findIndex((item) => item.id === stale.id)
+        if (index < 0) continue
+        const rest = s.obligations![index]!
+        s.obligations![index] = { ...rest, state: 'done', completedAt: now, updatedAt: now, closedReason: 'superseded' }
+      }
       pushWorkObligation(s, {
         ticket: this.getTicket(s, parentId),
         kind: 'decision',
@@ -5382,6 +6061,9 @@ export class WorkbenchService {
     const children = unarchivedChildren(state.tickets, parentId)
     const nope = (reason: string, ticket: Ticket = parent, target?: string) => ({ ok: false as const, reason, ticket, ...(target ? { target } : {}) })
     if (parent.archived || isFinalStatus(parent.status)) return nope('parent_finished')
+    // #43 R6-1：父任务在别的设备上执行 → 本机（可能有陈旧 worktree 副本）不集成、不推进、不写工作项。
+    const localDeviceId = await this.resolveLocalDeviceId()
+    if (localDeviceId && parent.executionDeviceId && parent.executionDeviceId !== localDeviceId) return nope('not_execution_device')
     // 已在交付阶段（用户验收 / 合并 / 待发版…）就不动，只刷新进度。
     if (parentInDelivery(parent)) return nope('parent_in_delivery')
     if (!children.length) return nope('no_children')
@@ -5541,11 +6223,27 @@ export class WorkbenchService {
     let advanced = 0
     for (const parent of state.tickets) {
       if (evaluated >= limit) break
-      if (parent.archived || isFinalStatus(parent.status) || parentInDelivery(parent)) continue
+      if (parent.archived || isFinalStatus(parent.status)) continue
       if (options.localDeviceId && parent.executionDeviceId && parent.executionDeviceId !== options.localDeviceId) continue
+      if (parentInDelivery(parent)) {
+        // #43 QA-2：alflow_merge 阶段一冲突 abort 只发生在交付节点（合并），登记的 aborted 冲突没有留置 merge、无法 concludeMerge——
+        // 这里重新集成并留置（仓库不可用 / 已留置时 integrateChildren 保持登记），不计入限额（无变化时不写盘）。
+        if (parent.integration?.status === 'conflict' && parent.integration.conflict?.aborted) {
+          const reintegrated = await this.integrateChildren(parent.id).catch((error) => {
+            console.warn(`[alflow-workbench] 重新集成中止的合并冲突失败：#${parent.number}：${error instanceof Error ? error.message : String(error)}`)
+            return undefined
+          })
+          // #43 低-3：重新留置 / 推迟后刷新 decision 项（结算文案过期的 aborted 项）；仍是 aborted（仓库不可用 / 已留置）时不写盘。
+          if (reintegrated && reintegrated.status !== 'integrated' && !reintegrated.ticket.integration?.conflict?.aborted) {
+            await this.pushIntegrationDecision(parent.id)
+          }
+        }
+        continue
+      }
       const children = unarchivedChildren(state.tickets, parent.id)
       if (!children.length || !allChildrenFinal(children)) continue
-      if (parent.integration?.status === 'conflict') continue
+      // 留置冲突等 concludeMerge，跳过；aborted 冲突（无留置 merge）放行重新集成并留置。
+      if (parent.integration?.status === 'conflict' && !parent.integration.conflict?.aborted) continue
       const retryAt = parent.integration?.previewRetryAt ?? 0
       const envActive = parent.env?.status === 'active'
       // M3：兜底路径预览失败后的退避期内不评估；预览已就绪（人工 alflow_deploy_preview / env_ready）时立即重试。
@@ -5667,8 +6365,12 @@ export class WorkbenchService {
     const mergeHead = (await mergeHeadOf(cwd)) ?? ''
     const conflictHead = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${conflict.branch}`]).catch(() => '')
     if (!mergeHead || !conflictHead || mergeHead !== conflictHead) {
+      // #43 QA-2：merge 阶段一 abort 登记的冲突（aborted）没有留置 merge——说清楚要等宿主重新集成并留置，而不是笼统的「重新集成」。
+      const abortedHint = conflict.aborted
+        ? `上次合并已中止、主干不变，还没有留置的 merge；宿主下次自动推进会重新集成并留置，之后再收尾。`
+        : '请先在父任务上重新集成。'
       throw new ServiceError(
-        `${repositoryLabel} worktree 没有指向子任务 #${conflict.number} 分支（${conflict.branch}）的进行中 merge，不能按收尾提交；请先在父任务上重新集成。`,
+        `${repositoryLabel} worktree 没有指向子任务 #${conflict.number} 分支（${conflict.branch}）的进行中 merge，不能按收尾提交；${abortedHint}`,
         409,
         'integration_merge_head_mismatch',
       )
@@ -5690,9 +6392,38 @@ export class WorkbenchService {
     const deleted = new Set(changes.filter((entry) => entry.status === 'D').map((entry) => entry.path))
     const withMarkers: string[] = []
     for (const file of normalizeWorktreePaths(cwd, conflict.files)) {
-      const text = await readFile(join(cwd, file), 'utf8').then((value) => value, () => undefined)
-      if (text === undefined) {
+      // #43 S1-R1 读取侧：先 lstat（不跟随符号链接）——目录 / 符号链接 / FIFO 等非常规文件没有可检查的文本内容，按「仍有标记」拒绝（fail closed）；
+      // 已登记删除（git rm）的路径没有内容可提交，放行。
+      const info = await lstat(join(cwd, file)).then((value) => value, () => undefined)
+      if (!info) {
         if (!deleted.has(file)) withMarkers.push(file)
+        continue
+      }
+      if (!info.isFile()) {
+        if (!deleted.has(file)) withMarkers.push(`${file}（非常规文件，未检查）`)
+        continue
+      }
+      // 常规文件：用句柄取 size 并只读前 1 MiB + 1 字节；超过上限视为无法完整检查，同样拒绝（fail closed）。
+      const handle = await open(join(cwd, file), 'r').then((value) => value, () => undefined)
+      if (!handle) {
+        if (!deleted.has(file)) withMarkers.push(file)
+        continue
+      }
+      let text: string | undefined
+      try {
+        const size = (await handle.stat()).size
+        if (size > CONFLICT_FILE_READ_LIMIT) {
+          if (!deleted.has(file)) withMarkers.push(`${file}（超过 1 MiB，未检查）`)
+          continue
+        }
+        const buffer = Buffer.alloc(Math.min(size, CONFLICT_FILE_READ_LIMIT) + 1)
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+        text = bytesRead > CONFLICT_FILE_READ_LIMIT ? undefined : buffer.subarray(0, bytesRead).toString('utf8')
+      } finally {
+        await handle.close()
+      }
+      if (text === undefined) {
+        if (!deleted.has(file)) withMarkers.push(`${file}（超过 1 MiB，未检查）`)
         continue
       }
       if (CONFLICT_MARKER.test(text)) withMarkers.push(file)
@@ -5783,8 +6514,7 @@ export class WorkbenchService {
       const ref = current.nodeSessions?.[nodeId]
       if (ref && !ref.supersededAt) {
         if (ref.sessionId && !ref.finishedAt) interrupted = { sessionId: ref.sessionId, nodeId, round: ref.round }
-        ref.supersededAt = this.now()
-        ref.state = 'superseded'
+        markRoundSuperseded(ref, this.now())
         ref.summary = ref.summary
           ? `${ref.summary}\n\n[用户操作] 当前轮已被取代，等待 main 选择执行模式后重新派发。`
           : '用户要求重新派发；等待 main 选择执行模式'
@@ -6082,7 +6812,10 @@ export class WorkbenchService {
     sessionId?: string,
     attribution: { actorSessionId?: string; originLabel?: string } = {},
   ): Promise<Activity> {
-    const body = `${String(text ?? '').trim().slice(0, 4000)}${originSuffix(attribution.originLabel)}`.slice(0, 4000)
+    // #24 FR-8：先按 4000 − 后缀长度 截正文，再拼来源后缀，保证总长 ≤ 4000 且后缀完整。
+    const suffix = originSuffix(attribution.originLabel)
+    const rawBody = String(text ?? '').trim()
+    const body = `${rawBody.slice(0, Math.max(0, 4000 - suffix.length))}${suffix}`
     if (!body) throw new ServiceError('评论不能为空。')
     // 审查 F2：归档 / 已取代轮次的会话不能再往活动流里写评论。
     await this.assertActorRoundActive(sessionId)
@@ -6529,11 +7262,31 @@ export class WorkbenchService {
     return ticket
   }
 
-  /** 记录编排会话 id（M4 用：dispatch 时调用）。 */
-  async bindSession(ticketId: string, sessionId: string): Promise<Ticket> {
+  /**
+   * 记录编排会话 id（M4 用：dispatch 时调用）。
+   *
+   * R3-2：绑票必须校验「项目归属」与「原绑定」，冲突拒绝（不写任何东西）：
+   * - 会话已经是别的项目的 main / 绑在别的项目的票上 → claim_ticket_project_mismatch；
+   * - 票已经绑给了另一个编排会话 → ticket_already_bound（项目 main 例外：它是本项目的协调者）；
+   * - 同一会话已经绑定了同项目的另一张票（项目 main 可持有多张票）→ session_already_bound。
+   * 只有宿主（面板 session.bind 命令，用户显式改绑）传 hostAuthorized 才能越过原绑定冲突；
+   * 项目归属校验对宿主也生效。这样别的项目的编排会话不能靠 claim 任意一张票混进本项目的
+   * 「绑定了该项目某张票」归属分支。
+   */
+  async bindSession(
+    ticketId: string,
+    sessionId: string,
+    options: { hostAuthorized?: boolean } = {},
+  ): Promise<Ticket> {
+    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
     let ticket!: Ticket
     await this.store.update((state) => {
       const current = this.getTicket(state, ticketId)
+      if (current.sessionId === sessionId) {
+        ticket = current
+        return
+      }
+      this.assertSessionBindable(state, current, sessionId, options)
       current.sessionId = sessionId
       current.updatedAt = this.now()
       ticket = current
@@ -6541,8 +7294,75 @@ export class WorkbenchService {
     return ticket
   }
 
-  /** 把某个会话登记为项目的 main 会话（项目协调者）。 */
-  async setMainSession(projectId: string, sessionId: string): Promise<Project> {
+  /**
+   * R3-2 / B2：绑票校验（bindSession 与面板 ticket.bindCreator 共用同一套）。
+   * - 已记录在 nodeSessions / nodeHistory 的节点子代理会话 → subagent_session
+   * - 会话已属于别的项目（项目 main 或绑了别的项目的票，**含归档**）→ claim_ticket_project_mismatch
+   * - 非宿主显式授权、非本项目 main：票已绑别的会话 → ticket_already_bound；同项目已绑另一张票 → session_already_bound
+   */
+  private assertSessionBindable(
+    state: Store,
+    current: Ticket,
+    sessionId: string,
+    options: { hostAuthorized?: boolean } = {},
+  ): void {
+    // 已记录在 nodeSessions / nodeHistory 的节点子代理会话不是编排会话。
+    const isChild = state.tickets.some((t) =>
+      [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
+    )
+    if (isChild) throw new ServiceError('这是节点子代理的会话，不能绑定为编排会话。', 422, 'subagent_session')
+
+    const project = state.projects.find((p) => p.id === current.projectId)
+    // B2（安全审查 r1）：占用判定不排除归档项目 / 归档票——只在归档项目里当过 main 或绑过票的会话
+    // 仍算有「原归属」，不能再到别的项目 claim 未绑定票（否则可借归档项目绕过跨项目归属校验）。
+    const mainOfOther = state.projects.find((p) => p.id !== current.projectId && p.mainSessionId === sessionId)
+    const boundElsewhere = state.tickets.find(
+      (t) => t.id !== current.id && t.projectId !== current.projectId && t.sessionId === sessionId,
+    )
+    if (mainOfOther || boundElsewhere) {
+      throw new ServiceError(
+        '当前会话已经属于另一个项目（项目 main 或绑定了该项目的票），不能跨项目绑定本项目的票。',
+        403,
+        'claim_ticket_project_mismatch',
+      )
+    }
+    const isProjectMain = project?.mainSessionId === sessionId
+    if (!options.hostAuthorized && !isProjectMain) {
+      // 原绑定冲突：票已经绑给了另一个编排会话 → 不能自助抢占。
+      if (current.sessionId) {
+        throw new ServiceError(
+          '这张票已经绑定了另一个编排会话，不能自助改绑；由用户在工作台面板显式改绑。',
+          409,
+          'ticket_already_bound',
+        )
+      }
+      // 一个会话一个任务：非项目 main 的会话已经绑了同项目的另一张票。
+      // 低-1（代码审查 r4）：同项目占用同样不排除归档票——与跨项目判定（上面 boundElsewhere）口径一致。
+      const boundSameProject = state.tickets.find(
+        (t) => t.id !== current.id && t.projectId === current.projectId && t.sessionId === sessionId,
+      )
+      if (boundSameProject) {
+        throw new ServiceError(
+          `当前会话已经绑定了 #${boundSameProject.number}，一个会话只对应一张任务。`,
+          409,
+          'session_already_bound',
+        )
+      }
+    }
+  }
+
+  /**
+   * 把某个会话登记为项目的 main 会话（项目协调者）。
+   *
+   * M-S1：默认只接受「当前已经是这个项目的 main 会话」（幂等）；把新会话登记为 main
+   * 必须由宿主显式授权（面板的 session.claimMain 命令传 hostAuthorized: true）。
+   * 这样 store 里没有记录的派发中子代理 / 嵌套子代理无法用 alflow_claim_main 自封 main。
+   */
+  async setMainSession(
+    projectId: string,
+    sessionId: string,
+    options: { hostAuthorized?: boolean } = {},
+  ): Promise<Project> {
     if (!sessionId) throw new ServiceError('sessionId 不能为空。')
     let project!: Project
     await this.store.update((state) => {
@@ -6553,6 +7373,18 @@ export class WorkbenchService {
         [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
       )
       if (isChild) throw new ServiceError('这是节点子代理的会话，不能登记为项目 main。', 422, 'subagent_session')
+      // 已经是这个项目的 main → 幂等成功（不需要宿主再授权）。
+      if (current.mainSessionId === sessionId) {
+        project = current
+        return
+      }
+      if (!options.hostAuthorized) {
+        throw new ServiceError(
+          '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记。',
+          403,
+          'main_session_unauthorized',
+        )
+      }
       current.mainSessionId = sessionId
       project = current
     })
@@ -6901,8 +7733,22 @@ export class WorkbenchService {
     ticketId: string,
     summary: string,
     actor = 'main',
-    options: { rev?: string; artifactMd5?: string; environment?: string; mainOverrideReason?: string } = {},
+    options: RecordDeployOptions = {},
   ): Promise<Ticket> {
+    return (await this.recordDeployWithOutcome(ticketId, summary, actor, options)).ticket
+  }
+
+  /**
+   * #72：与 recordDeploy 相同，但附带 autoAdvance —— 记录成功后是否自动把 release-flow 的
+   * production-deploy 推进到 production-smoke、是否生成了 tester 派发项。
+   * recordDeploy 保持返回 Ticket 的旧签名；工具层用本方法拿到完整回执。
+   */
+  async recordDeployWithOutcome(
+    ticketId: string,
+    summary: string,
+    actor = 'main',
+    options: RecordDeployOptions = {},
+  ): Promise<RecordDeployOutcome> {
     const text = String(summary ?? '').trim().slice(0, 4000)
     if (!text) throw new ServiceError('上线记录需要一段说明。', 422, 'empty_deploy_summary')
     const mainOverrideReason = normalizeMainOverrideReason(actor, options.mainOverrideReason)
@@ -6918,7 +7764,9 @@ export class WorkbenchService {
     const deployStep = deployTicket.workflowSteps.find((s) => s.critical && s.evidence === 'deploy')
     if (deployStep) {
       const ref = deployTicket.nodeSessions?.[stepIdOf(deployStep)]
-      if (!ref?.finishedAt) {
+      // #102 审查 B2：superseded 且没有结果 = 关键部署节点没有执行过（补 finishedAt 不能把它当成已执行）。
+      const deployNodeExecuted = !!ref?.finishedAt && !(ref.supersededAt && !ref.resultStatus)
+      if (!deployNodeExecuted) {
         if (!allowOverride('deploy_node_required')) {
           throw new ServiceError(
             `票还有关键部署节点「${deployStep.title || stepIdOf(deployStep)}」未执行；main 如已按用户要求完成真实部署并掌握证据，可填写 overrideReason 直接记录。`,
@@ -6982,7 +7830,132 @@ export class WorkbenchService {
       })
       ticket = current
     })
-    return ticket
+    // #72：release-flow 的 production-deploy 记完部署就自动推进到 production-smoke 并派发 tester。
+    // 其它流程 / 节点（以及非 production-deploy 的 record_deploy）行为不变：不产生 autoAdvance 回执。
+    if (ticket.workflowId === 'release-flow' && ticket.status === 'production-deploy') {
+      const autoAdvance = await this.autoAdvanceAfterReleaseDeploy(ticketId, resolved, options.actorSessionId)
+      this.triggerReleaseDeployReconcile(ticketId)
+      return { ticket: autoAdvance.ticket, autoAdvance: autoAdvance.info }
+    }
+    this.triggerReleaseDeployReconcile(ticketId)
+    return { ticket }
+  }
+
+  /** #102 · C：record_deploy 成功后触发发版事实对账（宿主注入）。失败只告警，不影响 deploy 记录。 */
+  private triggerReleaseDeployReconcile(ticketId: string): void {
+    if (!this.releaseDeployReconciler) return
+    try {
+      this.releaseDeployReconciler(ticketId)
+    } catch (error) {
+      console.warn(`[alflow-workbench] record_deploy 后触发发版对账失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * #72：record_deploy 成功后 release-flow 的引擎层自动推进。
+   * - 只匹配 release-flow 的 production-deploy（其它流程 / 节点不碰）；
+   * - 沿用 release-approval 已通过的发布授权，不再要求 main 传 overrideReason；
+   * - 自动 move 后必须留下 production-smoke 的 tester 派发工作项（即使 autoDispatch=false 也要）；
+   * - 失败不吞 deploy 记录：deploy 已落盘，自动推进失败只放进 autoAdvance.warning。
+   */
+  private async autoAdvanceAfterReleaseDeploy(
+    ticketId: string,
+    rev: string,
+    actorSessionId?: string,
+  ): Promise<{ ticket: Ticket; info: DeployAutoAdvanceInfo }> {
+    const fromNodeId = 'production-deploy'
+    const toNodeId = 'production-smoke'
+    const base = { fromNodeId, toNodeId, moved: false }
+    const snapshot = await this.store.snapshot()
+    let before = this.getTicket(snapshot.state, ticketId)
+    // 票没有编排会话时，把刚调用 record_deploy 的 main 会话补上：moveTicket 的 destination
+    // 派发项与 worker 的 startNodeSubagent 都要靠 ticket.sessionId。
+    if (!before.sessionId && actorSessionId) {
+      await this.store.update((state) => {
+        const current = this.getTicket(state, ticketId)
+        // 中-1（代码审查 r6）：只有调用方属于本票项目（项目 main / 绑本项目未归档票）才补写；
+        // 别的项目 main 不能借 record_deploy 把 ticket.sessionId 改成自己。
+        if (!current.sessionId && this.callerBelongsToProjectInState(state, current.projectId, actorSessionId)) {
+          current.sessionId = actorSessionId
+        }
+      })
+      before = this.getTicket((await this.store.snapshot()).state, ticketId)
+    }
+    const edge = outgoingEdges(before.status, before.workflowEdges).find((e) => e.to === toNodeId && e.kind !== 'reject')
+    if (!edge) {
+      return { ticket: before, info: { ...base, warning: `release-flow 的 ${fromNodeId} 没有到 ${toNodeId} 的正向边，未自动推进。` } }
+    }
+    const sourceStep = findStep(before.workflowSteps, before.status)
+    const destinationStep = findStep(before.workflowSteps, toNodeId)
+    // 沿用已有授权：能走到 production-deploy 的票已经过 release-approval；record_deploy 成功 = 上线完成。
+    // 正常 release-flow v2 的 production-smoke 是普通正向边，直接 move；旧快照若还带 host 发布器门禁
+    // （requiresReleaseApproval / requiresReleaseLive / requiresReleasePlan 等），失败后沿用已通过的
+    // 用户发布授权重试一次（mainOverride 留痕），不要求调用方再填 overrideReason。
+    const autoBypass = ['release_approval_required', 'release_plan_missing', 'release_not_live', 'critical_node_not_completed', 'critical_node_verdict_missing']
+    const reason = `alflow_record_deploy 成功（rev=${rev.slice(0, 12)}）：自动推进 ${fromNodeId} → ${toNodeId}，并派发 tester`
+    const verdict = sourceStep?.gate === true ? ('pass' as const) : undefined
+    const authorizationRetry = `沿用已通过的用户发版授权（release-approval）：alflow_record_deploy 已成功记录实际部署 rev=${rev.slice(0, 12)}，引擎层自动推进 ${fromNodeId} → ${toNodeId}，不要求调用方再填 overrideReason。`
+    let movedTicket!: Ticket
+    let autoOverrideReason: string | undefined
+    try {
+      movedTicket = (await this.moveTicket({
+        ticketId, to: toNodeId, actor: 'host', reason,
+        ...(verdict ? { verdict } : {}),
+      })).ticket
+    } catch (firstError) {
+      const code = firstError instanceof ServiceError ? firstError.code : ''
+      if (code && autoBypass.includes(code)) {
+        try {
+          movedTicket = (await this.moveTicket({
+            ticketId, to: toNodeId, actor: 'main', reason,
+            ...(verdict ? { verdict } : {}),
+            mainOverrideReason: authorizationRetry,
+          })).ticket
+          autoOverrideReason = authorizationRetry
+        } catch (retryError) {
+          return { ticket: this.getTicket((await this.store.snapshot()).state, ticketId), info: { ...base, warning: `自动流转 ${fromNodeId} → ${toNodeId} 失败：${retryError instanceof Error ? retryError.message : String(retryError)}` } }
+        }
+      } else {
+        return { ticket: this.getTicket((await this.store.snapshot()).state, ticketId), info: { ...base, warning: `自动流转 ${fromNodeId} → ${toNodeId} 失败：${firstError instanceof Error ? firstError.message : String(firstError)}` } }
+      }
+    }
+    // 确保 production-smoke 的 tester 派发项存在。moveTicket 在 autoDispatch=false / 未配编排会话 /
+    // 风险节点时不会建 dispatch 项；release-flow 的票常以 autoDispatch=false 建票，必须显式补。
+    let item = await this.findActiveDeployDispatch(ticketId, toNodeId)
+    if (!item) {
+      try {
+        await this.queueDispatch({
+          ticketId, nodeId: toNodeId, actor: 'host',
+          ...(movedTicket.sessionId ? { orchestratorSessionId: movedTicket.sessionId } : {}),
+        })
+      } catch (error) {
+        const warning = `已自动流转到 ${toNodeId}，但派发项排队失败：${error instanceof Error ? error.message : String(error)}`
+        return { ticket: this.getTicket((await this.store.snapshot()).state, ticketId), info: { ...base, moved: true, warning, hint: DEPLOY_AUTO_ADVANCE_FALLBACK_HINT } }
+      }
+      item = await this.findActiveDeployDispatch(ticketId, toNodeId)
+    }
+    try {
+      await this.markAutoAdvanced(ticketId, { fromNodeId, toNodeId, at: this.now(), deadlineAt: this.now() + AUTO_ADVANCE_DISPATCH_TIMEOUT_MS })
+    } catch { /* 展示标记只是兼容信息；标记失败不影响已完成的流转 / 派发 */ }
+    const latest = this.getTicket((await this.store.snapshot()).state, ticketId)
+    const info: DeployAutoAdvanceInfo = {
+      ...base,
+      moved: true,
+      ...(autoOverrideReason ? { overrideUsed: true } : {}),
+      ...(item
+        ? { dispatch: { nodeId: toNodeId, ...(destinationStep?.assigneeRole ? { role: destinationStep.assigneeRole } : {}), itemId: item.id, dedupeKey: item.dedupeKey, kind: item.kind, state: item.state, availableAt: item.availableAt } }
+        : { warning: `已自动流转到 ${toNodeId}，但没有找到 production-smoke 的派发项（可能需要 main 手动 alflow_dispatch）。` }),
+      hint: DEPLOY_AUTO_ADVANCE_FALLBACK_HINT,
+    }
+    return { ticket: latest, info }
+  }
+
+  private async findActiveDeployDispatch(ticketId: string, nodeId: string): Promise<WorkObligation | undefined> {
+    const { state } = await this.store.snapshot()
+    return (state.obligations ?? []).find((entry) =>
+      entry.ticketId === ticketId && entry.nodeId === nodeId
+      && (entry.kind === 'dispatch' || entry.kind === 'recover')
+      && isActiveObligation(entry))
   }
 
   /** 记录某个节点的子代理引用（M4 用）。 */
@@ -7063,8 +8036,7 @@ export class WorkbenchService {
       }
       const text = String(note ?? '').trim().slice(0, 4000) || '会话已停止，未回写结果（手动标记结束）'
       ref.finishedAt = this.now()
-      ref.supersededAt = ref.finishedAt
-      ref.state = 'superseded'
+      markRoundSuperseded(ref, ref.finishedAt)
       delete ref.stuckAt
       delete ref.stuckReason
       ref.summary = text
@@ -7340,7 +8312,9 @@ export class WorkbenchService {
         continue
       }
       const hasResult = refIsCurrent && !!ref && this.roundHasResult(resultActivities.get(ticket.id), nodeId, ref)
-      const category: RecoveryCategory = ref?.finishedAt && refIsCurrent && !hasResult ? 'writeback' : 'advance'
+      // #102：superseded 轮次补齐 finishedAt 后仍是「被取代、无结果」——不能归为待回写（writeback），按待推进提示派发下一轮。
+      const supersededCurrent = refIsCurrent && !!ref?.supersededAt
+      const category: RecoveryCategory = ref?.finishedAt && refIsCurrent && !hasResult && !supersededCurrent ? 'writeback' : 'advance'
       const suggestion =
         category === 'writeback'
           ? '这一轮已经结束但没回写：先看上一轮产出，alflow_record_result 回写，再按流程流转'
@@ -7394,6 +8368,17 @@ export class WorkbenchService {
       if (isFinalStatus(ticket.status)) throw new ServiceError('任务已处于终态，不能派发。', 422, 'final_status')
       const step = findStep(ticket.workflowSteps, input.nodeId)
       if (!step) throw new ServiceError(`节点不存在：${input.nodeId}`, 404, 'node_not_found')
+      // #41 B2：宿主 worker 只执行「票当前节点」的工作项；对别的节点入队会返回 queued 却永不执行。
+      // 入口直接拒绝，不入队、不关闭已有派发项（force 同样）。
+      if (ticket.status !== input.nodeId) {
+        throw new ServiceError(
+          `任务当前停在节点 ${ticket.status}，不能派发节点 ${input.nodeId}。`
+          + `要重做该节点，先用 alflow_move_ticket 打回（to=${input.nodeId}，overrideReason 写明原因），再 dispatch；`
+          + '只是补充要求请用 alflow_reply_ticket(target=ticket)。',
+          422,
+          'node_not_current',
+        )
+      }
       if (
         input.execMode === 'goal'
         && !input.execObjective?.trim()
@@ -7537,7 +8522,27 @@ export class WorkbenchService {
         const ticket = byTicket.get(item.ticketId)
         if (!ticket || ticket.archived || isFinalStatus(ticket.status) || archivedProjects.has(ticket.projectId) || ticket.status !== item.nodeId) {
           const { leasedBy: _leasedBy, leaseUntil: _leaseUntil, ...rest } = item
-          state.obligations[index] = { ...rest, state: 'done', completedAt: now, updatedAt: now }
+          // #41 B2：修复前入队的「非当前节点」派发项不能静默丢弃——关闭时留原因，并给票写一条说明。
+          const staleDispatch = !!ticket && !ticket.archived && !isFinalStatus(ticket.status)
+            && archivedProjects.has(ticket.projectId) === false
+            && (item.kind === 'dispatch' || item.kind === 'recover')
+            && item.state === 'pending'
+          state.obligations[index] = {
+            ...rest,
+            state: 'done',
+            completedAt: now,
+            updatedAt: now,
+            ...(staleDispatch ? { closedReason: 'node_not_current' } : {}),
+          }
+          if (staleDispatch) {
+            this.pushActivity(state, {
+              ticketId: ticket.id,
+              type: 'comment',
+              actor: 'host',
+              nodeId: item.nodeId,
+              text: `节点 ${item.nodeId} 的派发项未执行：任务已不在该节点（当前 ${ticket.status}）。需要重做请先打回再派发。`,
+            })
+          }
           closed++
           mutated = true
           continue
@@ -7756,6 +8761,32 @@ export class WorkbenchService {
             mutated = true
           }
         }
+        /** 一个已结算轮次的后续工作项（verdict → advance / 打回；failed → recover / decision；其余 → decision:writeback）。 */
+        const pushSettled = (resultRef: NodeSessionRef, options: { fromEarlierRound?: boolean } = {}): void => {
+          const resultKey = `${resultRef.round}:${resultRef.finishedAt}`
+          // F4：以更早轮次调用时文案带实际轮次号，别让 main 把「第 2 轮无结果」读成「当前轮执行失败」。
+          const roundLabel = options.fromEarlierRound ? `第 ${resultRef.round} 轮` : '当前轮'
+          if (resultRef.verdict) {
+            const edges = outgoingEdges(nodeId, ticket.workflowEdges).filter((edge) =>
+              resultRef.verdict === 'pass' ? edge.kind !== 'reject' : edge.kind === 'reject')
+            if (edges.length === 1) {
+              push(
+                'advance',
+                `advance:${ticket.id}:${nodeId}:${resultKey}:${resultRef.verdict}`,
+                resultRef.verdict === 'pass' ? `${roundLabel}已通过，等待宿主推进` : `${roundLabel}未通过，等待宿主打回`,
+                { targetNodeId: edges[0]!.to, verdict: resultRef.verdict },
+              )
+            } else {
+              push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:branch`, `${roundLabel}已有结论，但下一步不唯一，需要编排决定`)
+            }
+          } else if (resultRef.resultStatus === 'failed') {
+            // F4：更早轮次 failed 且最新一轮无结果 → 不再自动重试，转 main 决策。
+            if (risk || options.fromEarlierRound) push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:failed`, risk ?? `更早的第 ${resultRef.round} 轮执行失败：${(resultRef.summary ?? '').slice(0, 180)}`)
+            else push('recover', `recover:${ticket.id}:${nodeId}:${resultKey}:failed`, `当前轮执行失败：${(resultRef.summary ?? '').slice(0, 180)}`)
+          } else {
+            push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:writeback`, `${roundLabel}已结束但缺少可解析结果，需要回读或人工处理`)
+          }
+        }
 
         if (currentRef && !currentRef.finishedAt) {
           const roundKey = `${currentRef.round}:${currentRef.startedAt}`
@@ -7807,35 +8838,45 @@ export class WorkbenchService {
             })
           }
           if (!running && (currentRef.state === 'ended_no_result' || currentRef.interruptedAt)) {
-            if (risk) push('decision', `decision:${ticket.id}:${nodeId}:${roundKey}:stopped`, risk)
+            // #40 F4：本次进入内更早轮次已经结算（settled / main-attested / superseded 不区分）→ 不再 recover 重派，
+            // 按既有「已结算」分支处理并转 main 决策；只有该节点确实没有任何结果时才自动重派。
+            const earlier = settledEarlierRoundThisVisit(ticket, nodeId, currentRef, enteredAt)
+            if (earlier) {
+              for (const item of state.obligations ?? []) {
+                if (item.ticketId !== ticket.id || item.nodeId !== nodeId || item.kind !== 'recover' || item.state === 'done') continue
+                if (isActiveObligation(item)) {
+                  item.state = 'done'
+                  item.completedAt = now
+                  item.updatedAt = now
+                  item.closedReason = 'superseded'
+                  mutated = true
+                }
+              }
+              const marker = `第 ${currentRef.round} 轮无结果，但第 ${earlier.round} 轮已结算，不重派`
+              if (!state.activities.some((a) => a.ticketId === ticket.id && a.actor === 'host' && a.type === 'comment' && a.round === currentRef.round && a.text.includes(marker))) {
+                this.pushActivity(state, {
+                  ticketId: ticket.id,
+                  type: 'comment',
+                  from: nodeId,
+                  actor: 'host',
+                  round: currentRef.round,
+                  nodeId,
+                  text: `节点「${nodeId}」${marker}；如需重跑请 alflow_dispatch(force=true)。`,
+                })
+              }
+              pushSettled(earlier, { fromEarlierRound: true })
+            } else if (risk) push('decision', `decision:${ticket.id}:${nodeId}:${roundKey}:stopped`, risk)
             else push('recover', `recover:${ticket.id}:${nodeId}:${roundKey}:stopped`, '当前子代理已停止且没有回写结果')
           }
           continue
         }
 
         // 兼容复用了上一轮 session（startedAt 早于流转）的既存数据；只认当前节点自己的结果。
-        const resultRef = currentRef ?? (ref?.finishedAt ? ref : undefined)
+        // #102：superseded 轮次补了 finishedAt 后仍是「被取代、无结果」，不能当 resultRef 走 writeback 决策；
+        // 继续走下面的 dispatch 分支，生成新一代派发工作项。
+        const resultRef = currentRef ?? (ref?.finishedAt && !ref.supersededAt ? ref : undefined)
         if (resultRef?.finishedAt) {
-          const resultKey = `${resultRef.round}:${resultRef.finishedAt}`
-          if (resultRef.verdict) {
-            const edges = outgoingEdges(nodeId, ticket.workflowEdges).filter((edge) =>
-              resultRef.verdict === 'pass' ? edge.kind !== 'reject' : edge.kind === 'reject')
-            if (edges.length === 1) {
-              push(
-                'advance',
-                `advance:${ticket.id}:${nodeId}:${resultKey}:${resultRef.verdict}`,
-                resultRef.verdict === 'pass' ? '当前轮已通过，等待宿主推进' : '当前轮未通过，等待宿主打回',
-                { targetNodeId: edges[0]!.to, verdict: resultRef.verdict },
-              )
-            } else {
-              push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:branch`, '当前轮已有结论，但下一步不唯一，需要编排决定')
-            }
-          } else if (resultRef.resultStatus === 'failed') {
-            if (risk) push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:failed`, risk)
-            else push('recover', `recover:${ticket.id}:${nodeId}:${resultKey}:failed`, `当前轮执行失败：${(resultRef.summary ?? '').slice(0, 180)}`)
-          } else {
-            push('decision', `decision:${ticket.id}:${nodeId}:${resultKey}:writeback`, '当前轮已结束但缺少可解析结果，需要回读或人工处理')
-          }
+          pushSettled(resultRef)
           continue
         }
         if (currentRef) continue
@@ -7914,12 +8955,18 @@ export class WorkbenchService {
       && (item.state === 'pending' || item.state === 'leased'))
   }
 
-  async completeWorkObligation(id: string, now = this.now()): Promise<void> {
+  async completeWorkObligation(id: string, now = this.now(), options: { closedReason?: string } = {}): Promise<void> {
     await this.store.update((state) => {
       const index = state.obligations?.findIndex((candidate) => candidate.id === id) ?? -1
       if (index < 0 || !state.obligations) return
       const { leasedBy: _leasedBy, leaseUntil: _leaseUntil, ...rest } = state.obligations[index]!
-      state.obligations[index] = { ...rest, state: 'done', completedAt: now, updatedAt: now }
+      state.obligations[index] = {
+        ...rest,
+        state: 'done',
+        completedAt: now,
+        updatedAt: now,
+        ...(options.closedReason ? { closedReason: options.closedReason } : {}),
+      }
     })
   }
 
@@ -8309,8 +9356,7 @@ export class WorkbenchService {
             resolveBindingInbox(state, t.id, nodeId, ref.round)
           }
           if (!ref.finishedAt && !ref.supersededAt && !ref.interruptedAt && isOrphanNodeRound(t, nodeId, ref, state.activities)) {
-            ref.supersededAt = now
-            ref.state = 'superseded'
+            markRoundSuperseded(ref, now)
             ref.summary = ref.summary || '历史轮次已被取代（启动修复）'
             resolveRoundInbox(state, t.id, nodeId, ref.round)
             superseded++
@@ -8321,15 +9367,28 @@ export class WorkbenchService {
     return { superseded, unbound, creators }
   }
 
-  /** 把一张未完成票的创建者绑定到指定会话（详情页手动纠正）。 */
-  async bindCreator(ticketId: string, sessionId: string, actor = 'user'): Promise<Ticket> {
+  /**
+   * 面板「绑定当前会话」：把回复的创建者 main 指到当前会话。
+   * 低-4（代码审查 r1）：以前直接写 ticket.sessionId，绕过了 bindSession 的跨项目 / 子代理校验。
+   * 现在首次写入 sessionId 时改用同一套 assertSessionBindable：面板按钮是用户显式动作
+   * （handler 传 hostAuthorized: true，与 session.bind 同口径），但跨项目归属 / 子代理校验仍生效。
+   */
+  async bindCreator(
+    ticketId: string,
+    sessionId: string,
+    actor = 'user',
+    options: { hostAuthorized?: boolean } = {},
+  ): Promise<Ticket> {
     if (!sessionId) throw new ServiceError('sessionId 不能为空。', 422, 'no_target_session')
     let ticket!: Ticket
     await this.store.update((state) => {
       const current = this.getTicket(state, ticketId)
       if (isFinalStatus(current.status)) throw new ServiceError('任务已结束，不能再绑定创建者。', 422, 'ticket_finished')
+      if (!current.sessionId) {
+        this.assertSessionBindable(state, current, sessionId, options)
+        current.sessionId = sessionId
+      }
       current.creatorSessionId = sessionId
-      if (!current.sessionId) current.sessionId = sessionId
       current.updatedAt = this.now()
       const shortSession = sessionId.replace(/^session-/, '').slice(0, 8)
       this.pushActivity(state, { ticketId, type: 'comment', actor, text: `绑定创建者 main：${shortSession}` })
@@ -10470,7 +11529,7 @@ export class WorkbenchService {
       if (integration?.status === 'conflict' && integration.conflict) {
         const repositoryId = integration.conflict.repositoryId ?? 'primary'
         const repoSuffix = repositoryId === 'primary' ? '' : `（${repoDisplayName(project, repositoryId)}，收尾传 repositoryId=${repositoryId}）`
-        ticketReasons.push(`集成冲突未解决：子任务 #${integration.conflict.number}${repoSuffix}（${integration.conflict.files.join(', ') || integration.conflict.branch}）`)
+        ticketReasons.push(`集成冲突未解决：子任务 #${integration.conflict.number}${repoSuffix}（${integration.conflict.files.join(', ') || integration.conflict.branch}）${integration.conflict.aborted ? '；上次合并已中止、主干不变，宿主会重新集成并留置' : ''}`)
       }
       if (integration?.status === 'deferred') {
         ticketReasons.push(`子任务分支尚未并入父任务分支：${integration.deferredReason ?? '父任务 worktree 有未提交改动'}`)
@@ -10621,7 +11680,9 @@ export class WorkbenchService {
         if (integration.status !== 'integrated') {
           throw new ServiceError(
             integration.status === 'conflict'
-              ? '子任务分支并入父任务分支存在未解决的集成冲突，不能合并；请先在父任务上解决（alflow_commit_worktree concludeMerge=true 收尾）。'
+              ? integration.ticket.integration?.conflict?.aborted
+                ? '子任务分支并入父任务分支存在未解决的集成冲突（上次合并已中止、主干不变），不能合并；宿主会重新集成并留置冲突，留置后在父任务 worktree 解决并用 alflow_commit_worktree(concludeMerge=true) 收尾。'
+                : '子任务分支并入父任务分支存在未解决的集成冲突，不能合并；请先在父任务上解决（alflow_commit_worktree concludeMerge=true 收尾）。'
               : `子任务分支尚未并入父任务分支：${integration.ticket.integration?.deferredReason ?? '父任务 worktree 有未提交改动'}`,
             409,
             integration.status === 'conflict' ? 'integration_conflict' : 'integration_not_ready',
@@ -10998,7 +12059,14 @@ export class WorkbenchService {
       }
       // PTC 下工具拿不到 exec.agent，编排会话默认就是项目的 main 会话。
       const project0 = state.projects.find((p) => p.id === current.projectId)
-      current.sessionId = input.orchestratorSessionId || current.sessionId || project0?.mainSessionId
+      // 中-1（代码审查 r6）：orchestratorSessionId 是调用方传入的候选，不是事实。只有它属于本票项目
+      // （项目 main，或绑本项目未归档票的编排会话）才接受；否则丢弃，回落既有绑定 / 项目 main。
+      // 别的项目 main / 绑票会话（含归档项目）不能用 dispatch 改写 ticket.sessionId。
+      const orchestratorSessionId = input.orchestratorSessionId
+        && this.callerBelongsToProjectInState(state, current.projectId, input.orchestratorSessionId)
+        ? input.orchestratorSessionId
+        : undefined
+      current.sessionId = orchestratorSessionId || current.sessionId || project0?.mainSessionId
       current.nodeSessions ??= {}
       current.waitReason = undefined
       // main 已派发目标节点：清掉“等待派发”标记，任务回到运行中。
@@ -11011,8 +12079,7 @@ export class WorkbenchService {
           // 同一轮次和同名 child；平台会对同名启动做目录级去重。
         } else {
           if (!prev.finishedAt && !prev.interruptedAt) {
-            prev.supersededAt = this.now()
-            prev.state = 'superseded'
+            markRoundSuperseded(prev, this.now())
             if (prev.sessionId) supersededToInterrupt.push({ sessionId: prev.sessionId, nodeId: input.nodeId, round: prev.round })
           } else if (!prev.state) {
             prev.state = prev.finishedAt ? 'settled' : 'interrupted'
@@ -11040,7 +12107,7 @@ export class WorkbenchService {
 
       const project = project0
       const upstream = Object.entries(current.nodeSessions)
-        .filter(([id, ref]) => id !== input.nodeId && ref.finishedAt && ref.sessionId)
+        .filter(([id, ref]) => id !== input.nodeId && ref.finishedAt && ref.sessionId && !ref.supersededAt)
         .map(([id, ref]) => ({ nodeId: id, summary: ref.summary ?? '' }))
       // 优先从最新流程模板取该节点最新配置的 assigneeRole，确保模板刚改的角色在旧票上也能立刻生效。
       const liveWf = state.workflows.find((w) => w.templateId === current.workflowId)
@@ -11136,7 +12203,7 @@ export class WorkbenchService {
           decisionLog: plain(current.decisionLog ?? []),
           upstreamSessions: plain(
             Object.entries(current.nodeSessions)
-              .filter(([id, ref]) => id !== input.nodeId && ref.finishedAt && ref.sessionId)
+              .filter(([id, ref]) => id !== input.nodeId && ref.finishedAt && ref.sessionId && !ref.supersededAt)
               .map(([id, ref]) => ({ nodeId: id, round: ref.round, sessionId: ref.sessionId })),
           ),
           toolHints: TOOL_HINTS,
@@ -11331,8 +12398,8 @@ export class WorkbenchService {
     return this.sessionRoundBindingInState(state, sessionId)
   }
 
-  /** sessionRoundBinding 的同步版本：在 store.update 内使用。 */
-  private sessionRoundBindingInState(
+  /** sessionRoundBinding 的同步版本：在 store.update 内使用；工具层同一次快照内判定当前节点子会话时也用它。 */
+  sessionRoundBindingInState(
     state: Store,
     sessionId: string | undefined,
   ): { ticketId: string; nodeId: string; round: number; superseded: boolean; agentName: string } | undefined {
@@ -11355,6 +12422,47 @@ export class WorkbenchService {
       }
     }
     return undefined
+  }
+
+  /**
+   * #40 F0：record_* 返回 record_actor_unbound 时留证。不改权限模型与错误码，只把「谁被拒、
+   * 调用方 id 从哪解析出来、目标轮次绑的是谁」写进活动流，便于定位错绑还是解析失败。
+   * 只记 id 前 8 位；同一轮同一（调用方前缀, 解析来源, 绑定前缀）只记一次。
+   */
+  async recordUnboundDenial(
+    ticketId: string,
+    nodeId: string,
+    input: { round?: number; callerPrefix: string; callerSource: string; boundPrefix: string; hasBound: boolean; boundPending: boolean },
+  ): Promise<{ activity?: Activity; deduped: boolean }> {
+    const text =
+      `回写被拒（record_actor_unbound）：调用方会话 ${input.callerPrefix}（解析来源 ${input.callerSource}）` +
+      `不是节点「${nodeId}」第 ${input.round ?? '?'} 轮绑定的会话 ` +
+      (input.hasBound
+        ? `${input.boundPrefix}（${input.boundPending ? 'bindPending' : '已绑定'}）。权限模型不变，仅留证。`
+        : '（本轮尚未绑定会话）。权限模型不变，仅留证。')
+    let activity: Activity | undefined
+    let deduped = false
+    await this.store.update((state) => {
+      const current = this.getTicket(state, ticketId)
+      if (current.nodeSessions?.[nodeId]?.round !== input.round && input.round !== undefined) return
+      const exists = state.activities.some(
+        (a) => a.ticketId === ticketId && a.type === 'comment' && a.actor === 'host' && a.nodeId === nodeId && a.text === text,
+      )
+      if (exists) {
+        deduped = true
+        return
+      }
+      activity = this.pushActivity(state, {
+        ticketId,
+        type: 'comment',
+        from: nodeId,
+        actor: 'host',
+        ...(input.round !== undefined ? { round: input.round } : {}),
+        nodeId,
+        text,
+      })
+    })
+    return { activity, deduped }
   }
 
   /** 工具层用：已取代轮次的会话拒绝写入。 */
@@ -11382,6 +12490,17 @@ export class WorkbenchService {
   }
 
   /**
+   * 正向归属判定（同步、不抛错）：调用方是该项目的 main 会话，或绑定了该项目某张未归档票的编排会话。
+   * 与 callerOriginInState 同口径；供 store.update 内「写 ticket.sessionId 前」的归属校验复用
+   * （createTicket / dispatch / autoAdvanceAfterReleaseDeploy）。
+   */
+  private callerBelongsToProjectInState(state: Store, projectId: string, actorSessionId: string | undefined): boolean {
+    if (!actorSessionId) return false
+    if (state.projects.find((p) => p.id === projectId)?.mainSessionId === actorSessionId) return true
+    return state.tickets.some((t) => !t.archived && t.projectId === projectId && t.sessionId === actorSessionId)
+  }
+
+  /**
    * 调用方归属（M-S2，同步版，在 store.update 内使用）：只认两类会话——
    * ① 目标项目的 main 会话；② 绑定了目标项目某张票的编排会话（ticket.sessionId）。
    * 返回活动里用的来源说明；不满足抛 403，调用方在事务里抛错 = 不写任何东西。
@@ -11396,9 +12515,15 @@ export class WorkbenchService {
 
   /** 模板导入是全局资产、没有目标项目：调用方至少得是某个项目的 main 或某张票的编排会话。 */
   private orchestratorOriginInState(state: Store, actorSessionId: string): string {
-    const project = state.projects.find((p) => p.mainSessionId === actorSessionId)
-    if (project) return `项目「${project.name}」main 会话 ${shortSessionId(actorSessionId)}`
-    const bound = state.tickets.find((t) => !t.archived && t.sessionId === actorSessionId)
+    // N3-9：归档项目不再算「某个项目的 main」——归档项目的 main 不能导入 / 覆盖全局模板。
+    // 绑票分支也必须排除归档项目（否则归档项目的 main 还能借该项目的票通过）。
+    const project = state.projects.find((p) => !p.archived && p.mainSessionId === actorSessionId)
+    if (project) return `项目「${foldAuditText(project.name)}」main 会话 ${shortSessionId(actorSessionId)}`
+    const bound = state.tickets.find((t) => {
+      if (t.archived || t.sessionId !== actorSessionId) return false
+      const owner = state.projects.find((p) => p.id === t.projectId)
+      return !owner?.archived
+    })
     if (bound) return `绑定在 #${bound.number} 的会话 ${shortSessionId(actorSessionId)}`
     throw new ServiceError('只有项目的 main 会话或绑定了任务的编排会话可以导入流程模板。', 403, IMPORT_CALLER_CODES.mismatch)
   }
@@ -11528,10 +12653,42 @@ export class WorkbenchService {
     skipped?: boolean
     /** 本轮结果来源（node / main / main-attested / fallback），供工具层回显。 */
     resultSource?: NonNullable<NodeSessionRef['resultSource']>
+    /** #102：main 对已被取代轮次的回写只结算状态，不写内容（settledAs='superseded'）。 */
+    settledAs?: 'superseded'
   }> {
     if (!envelope.summary?.trim()) throw new ServiceError('结果摘要不能为空。')
     // 审查 F2：归档 / 已取代轮次的会话一律 round_superseded（不区分 source）；fallback 兜底不带 actor，不受影响。
     await this.assertActorRoundActive(options.actorSessionId)
+    // #102 · A（PRD D1/D2c）：main 对「最新一轮已 superseded」的回写只补结算时间（finishedAt / settledAt），
+    // 不写内容、不改 state / resultStatus / verdict / summary，也不要求 onBehalfOf + attestation。
+    // source=node 仍走下面的 round_superseded 拒绝（409），source=fallback 仍 skipped。
+    if ((options.source ?? 'main') === 'main') {
+      const { state: before } = await this.store.snapshot()
+      const beforeTicket = before.tickets.find((item) => item.id === envelope.ticketId)
+      const beforeRef = beforeTicket?.nodeSessions?.[envelope.nodeId]
+      const matchedBefore = !!beforeRef && !!beforeRef.supersededAt
+        && (envelope.round === undefined || beforeRef.round === envelope.round)
+        && (envelope.sessionId === undefined || beforeRef.sessionId === envelope.sessionId)
+      if (matchedBefore) {
+        // 幂等：已经补齐 finishedAt / settledAt 的再调不再走 store.update（避免每次空写）。
+        if (beforeRef!.finishedAt && beforeRef!.settledAt) {
+          return { ticket: beforeTicket!, suggestedNext: { forward: [], backward: [] }, settledAs: 'superseded' }
+        }
+        let settledTicket: Ticket | undefined
+        await this.store.update((state) => {
+          const current = state.tickets.find((item) => item.id === envelope.ticketId)
+          const ref = current?.nodeSessions?.[envelope.nodeId]
+          if (!current || !ref?.supersededAt) return
+          if (envelope.round !== undefined && ref.round !== envelope.round) return
+          if (envelope.sessionId !== undefined && ref.sessionId !== envelope.sessionId) return
+          settleSupersededRound(ref)
+          settledTicket = current
+        })
+        if (settledTicket) {
+          return { ticket: settledTicket, suggestedNext: { forward: [], backward: [] }, settledAs: 'superseded' }
+        }
+      }
+    }
     const evidence = envelope.evidence
     const alternativeEvidence = evidence?.kind === 'alternative'
     if (alternativeEvidence && options.source !== 'node') {
@@ -12533,6 +13690,24 @@ export class WorkbenchService {
     return out
   }
 
+  /**
+   * #40 F4：该节点当前轮在「中断 / 无结果」时，本次进入内是否已有更早的已结算轮次（与 syncWorkObligations 同一口径）。
+   * worker 在执行已入队的 recover（stopped / bind 类）前用它做二道防线，避免绕过 F4 重派。
+   */
+  async earlierSettledRoundThisVisit(ticketId: string, nodeId: string): Promise<{ round: number } | undefined> {
+    const { state } = await this.store.snapshot()
+    const ticket = state.tickets.find((t) => t.id === ticketId)
+    const current = ticket?.nodeSessions?.[nodeId]
+    if (!ticket || !current) return undefined
+    let enteredAt = ticket.createdAt
+    for (const activity of state.activities) {
+      if (activity.type !== 'transition' || activity.ticketId !== ticketId || activity.to !== nodeId) continue
+      enteredAt = Math.max(enteredAt, activity.at)
+    }
+    const earlier = settledEarlierRoundThisVisit(ticket, nodeId, current, enteredAt)
+    return earlier ? { round: earlier.round } : undefined
+  }
+
   /** 已派发但还没绑定真实 session id 的轮次（sessionId 为空或 bindPending）。 */
   async listUnboundNodeSessions(
     options: { olderThanMs?: number; now?: number } = {},
@@ -12576,12 +13751,12 @@ export class WorkbenchService {
   /**
    * main 拿到子代理 id 之前兜底事件先到：按平台短名（subagent 的 name，通常就是 agentName）回填 sessionId。
    * 只填还没有 sessionId 的那一个；找不到返回 false。
+   * agentName 里的票号是项目内编号，跨项目必然重名：平台没给 parentSessionId 时必须全库唯一命中才填（#40 R1）。
    */
   async bindNodeChildByAgentName(agentName: string, childSessionId: string, parentSessionId?: string): Promise<boolean> {
     if (!agentName || !childSessionId) return false
     let bound = false
     await this.store.update((state) => {
-      // agentName 里的票号是项目内编号，跨项目可能重名；平台给了 parentSessionId 时只在对应 main 的票里找。
       const allowed = parentSessionId
         ? new Set(
             state.tickets
@@ -12593,27 +13768,211 @@ export class WorkbenchService {
               .map((t) => t.id),
           )
         : undefined
+      const hits: Array<{ t: Ticket; nodeId: string; ref: NodeSessionRef }> = []
       for (const t of state.tickets) {
         if (allowed && !allowed.has(t.id)) continue
         for (const [nodeId, ref] of Object.entries(t.nodeSessions ?? {})) {
-          if (ref.agentName === agentName && !ref.sessionId && !ref.finishedAt) {
-            if (isShortAgentName(childSessionId)) {
-              ref.sessionId = ''
-              ref.bindPending = true
-              t.updatedAt = this.now()
-              return
-            }
-            ref.sessionId = childSessionId
-            delete ref.bindPending
-            resolveBindingInbox(state, t.id, nodeId, ref.round)
-            t.updatedAt = this.now()
-            bound = true
-            return
-          }
+          if (ref.agentName === agentName && !ref.sessionId && !ref.finishedAt) hits.push({ t, nodeId, ref })
         }
       }
+      // 有父会话时维持原行为（取第一条）；没有父会话时只有唯一命中才填，多条不改。
+      const hit = parentSessionId ? hits[0] : hits.length === 1 ? hits[0] : undefined
+      if (!hit) return
+      const { t, nodeId, ref } = hit
+      if (isShortAgentName(childSessionId)) {
+        ref.sessionId = ''
+        ref.bindPending = true
+        t.updatedAt = this.now()
+        return
+      }
+      ref.sessionId = childSessionId
+      delete ref.bindPending
+      resolveBindingInbox(state, t.id, nodeId, ref.round)
+      t.updatedAt = this.now()
+      bound = true
     })
     return bound
+  }
+
+  /**
+   * #40 F1/F2 共用的落库动作：把一个真实子会话挂到轮次上。旧 id（非空且不同）追加进 sessionAliases（审计），
+   * 清 bindPending / 未绑定残留状态，收掉重叠的 dispatch / recover 工作项。返回被替换的旧 id。
+   */
+  private attachChildSessionInState(
+    state: Store,
+    ticket: Ticket,
+    nodeId: string,
+    ref: NodeSessionRef,
+    childSessionId: string,
+  ): string | undefined {
+    const previous = ref.sessionId && ref.sessionId !== childSessionId ? ref.sessionId : undefined
+    if (previous) {
+      const aliases = Array.isArray(ref.sessionAliases) ? [...ref.sessionAliases] : []
+      if (!aliases.includes(previous)) aliases.push(previous)
+      ref.sessionAliases = aliases.slice(-8)
+    }
+    ref.sessionId = childSessionId
+    delete ref.bindPending
+    if (ref.state === 'unbound') ref.state = 'running'
+    if (ref.hostDispatchError?.includes('未绑定真实会话')) delete ref.hostDispatchError
+    resolveBindingInbox(state, ticket.id, nodeId, ref.round)
+    // 与 bindNodeChild 同口径：绑定成功即收掉同票同节点的 dispatch / recover 意图，旧项不得稍后再醒过来重派。
+    for (const item of state.obligations ?? []) {
+      if (item.ticketId !== ticket.id || item.nodeId !== nodeId || item.state === 'done') continue
+      if (item.kind !== 'dispatch' && item.kind !== 'recover') continue
+      delete item.leasedBy
+      delete item.leaseUntil
+      item.state = 'done'
+      item.completedAt = this.now()
+      item.updatedAt = this.now()
+      item.closedReason = 'bound'
+    }
+    ticket.updatedAt = this.now()
+    return previous
+  }
+
+  /**
+   * #40 F1：回写时按血缘认领当前轮。调用方（节点子代理的真实会话）还没绑定在任何轮次上时，
+   * 由工具层先用平台子代理目录证明它确实是本票编排会话派出的后代，再调这里把当前轮改绑到它。
+   * - 目标必须是该节点的当前轮（未 finishedAt / supersededAt / interruptedAt）；
+   * - 已有绑定且绑定会话仍存活 → 不改绑（isBoundAlive 缺省按存活处理，拿不到证据不放宽）；
+   * - 改绑成功：旧 id 记入 sessionAliases，写活动流「按血缘认领」。
+   */
+  async adoptNodeChildSession(input: {
+    ticketId: string
+    nodeId: string
+    childSessionId: string
+    reason: 'lineage' | 'end-event'
+    /** end-event：平台短名必须等于本轮 agentName（防跨轮次 / 跨节点误纠绑）。 */
+    agentName?: string
+    isBoundAlive?: (sessionId: string) => boolean
+    requireCurrentNode?: boolean
+  }): Promise<{ outcome: NodeChildAdoptionOutcome; previousSessionId?: string; round?: number }> {
+    if (!input.childSessionId || isShortAgentName(input.childSessionId)) return { outcome: 'short_name' }
+    let result: { outcome: NodeChildAdoptionOutcome; previousSessionId?: string; round?: number } = { outcome: 'not_current' }
+    await this.store.update((state) => {
+      const current = this.getTicket(state, input.ticketId)
+      if (current.archived) return
+      if (input.requireCurrentNode && current.status !== input.nodeId) return
+      const ref = current.nodeSessions?.[input.nodeId]
+      if (!ref || ref.finishedAt || ref.supersededAt || ref.interruptedAt) return
+      if (input.agentName !== undefined && ref.agentName !== input.agentName) {
+        result = { outcome: 'name_mismatch', round: ref.round }
+        return
+      }
+      if (ref.sessionId === input.childSessionId) {
+        if (ref.bindPending) delete ref.bindPending
+        result = { outcome: 'already', round: ref.round }
+        return
+      }
+      if (ref.sessionId && (input.isBoundAlive?.(ref.sessionId) ?? true)) {
+        result = { outcome: 'bound_alive', round: ref.round }
+        return
+      }
+      const previous = this.attachChildSessionInState(state, current, input.nodeId, ref, input.childSessionId)
+      if (previous) {
+        this.pushActivity(state, {
+          ticketId: current.id,
+          type: 'comment',
+          from: input.nodeId,
+          actor: 'host',
+          round: ref.round,
+          nodeId: input.nodeId,
+          text:
+            `节点「${input.nodeId}」第 ${ref.round} 轮按${input.reason === 'lineage' ? '血缘认领' : '结束事件'}纠正绑定：` +
+            `${shortSessionId(previous)} → ${shortSessionId(input.childSessionId)}（旧 id 已记入 sessionAliases，仅审计用）。`,
+        })
+      }
+      result = { outcome: 'adopted', previousSessionId: previous, round: ref.round }
+    })
+    return result
+  }
+
+  /**
+   * #40 F2：subagent/end 的 id 不匹配任何未结算轮次时，按平台短名 = 当前轮 agentName 纠正确绑。
+   * 与 bindNodeChildByAgentName 同款父会话校验：parentSessionId 给了就只在该编排会话 / main 的票里找；
+   * 只认当前轮；已绑定的会话仍存活时不改绑。
+   * 平台没给 parentSessionId 时 agentName 可能跨项目重名（票号是项目内编号）：先收集全部命中，唯一才改绑；
+   * 多条 → `ambiguous`，每张命中票写一条 warn 活动，不改绑不结算（#40 R1）。
+   */
+  async adoptNodeChildSessionByAgentName(input: {
+    agentName: string
+    childSessionId: string
+    parentSessionId?: string
+    isBoundAlive?: (sessionId: string) => boolean
+  }): Promise<{ outcome: NodeChildAdoptionOutcome; previousSessionId?: string; ticketId?: string; nodeId?: string; round?: number }> {
+    if (!input.agentName || !input.childSessionId || isShortAgentName(input.childSessionId)) return { outcome: 'short_name' }
+    let result: { outcome: NodeChildAdoptionOutcome; previousSessionId?: string; ticketId?: string; nodeId?: string; round?: number } = {
+      outcome: 'not_current',
+    }
+    await this.store.update((state) => {
+      const allowed = input.parentSessionId
+        ? new Set(
+            state.tickets
+              .filter(
+                (t) =>
+                  t.sessionId === input.parentSessionId ||
+                  state.projects.find((p) => p.id === t.projectId)?.mainSessionId === input.parentSessionId,
+              )
+              .map((t) => t.id),
+          )
+        : undefined
+      const hits: Array<{ t: Ticket; nodeId: string; ref: NodeSessionRef }> = []
+      for (const t of state.tickets) {
+        if (t.archived) continue
+        if (allowed && !allowed.has(t.id)) continue
+        for (const [nodeId, ref] of Object.entries(t.nodeSessions ?? {})) {
+          if (ref.agentName !== input.agentName || ref.finishedAt || ref.supersededAt || ref.interruptedAt) continue
+          if (ref.sessionId === input.childSessionId) {
+            result = { outcome: 'already', ticketId: t.id, nodeId, round: ref.round }
+            return
+          }
+          if (ref.sessionId && (input.isBoundAlive?.(ref.sessionId) ?? true)) {
+            if (result.outcome === 'not_current') result = { outcome: 'bound_alive', ticketId: t.id, nodeId, round: ref.round }
+            continue
+          }
+          hits.push({ t, nodeId, ref })
+        }
+      }
+      const hit = input.parentSessionId ? hits[0] : hits.length === 1 ? hits[0] : undefined
+      if (!hit) {
+        if (!input.parentSessionId && hits.length > 1) {
+          for (const { t, nodeId, ref } of hits) {
+            this.pushActivity(state, {
+              ticketId: t.id,
+              type: 'comment',
+              from: nodeId,
+              actor: 'host',
+              round: ref.round,
+              nodeId,
+              text:
+                `结束事件的子代理短名「${input.agentName}」（${shortSessionId(input.childSessionId)}）没有父会话，` +
+                `且在 ${hits.length} 张票的当前轮命中（票号是项目内编号，跨项目会重名）：不纠正绑定、不结算，等待该轮自己的回写。`,
+            })
+            t.updatedAt = this.now()
+          }
+          result = { outcome: 'ambiguous', ticketId: hits[0]!.t.id, nodeId: hits[0]!.nodeId, round: hits[0]!.ref.round }
+        }
+        return
+      }
+      const { t, nodeId, ref } = hit
+      const previous = this.attachChildSessionInState(state, t, nodeId, ref, input.childSessionId)
+      if (previous) {
+        this.pushActivity(state, {
+          ticketId: t.id,
+          type: 'comment',
+          from: nodeId,
+          actor: 'host',
+          round: ref.round,
+          nodeId,
+          text:
+            `节点「${nodeId}」第 ${ref.round} 轮按结束事件纠正绑定：${shortSessionId(previous)} → ` +
+            `${shortSessionId(input.childSessionId)}（旧 id 已记入 sessionAliases，仅审计用）。`,
+        })
+      }
+      result = { outcome: 'adopted', previousSessionId: previous, ticketId: t.id, nodeId, round: ref.round }
+    })
+    return result
   }
 
   /**

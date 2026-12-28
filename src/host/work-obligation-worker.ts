@@ -67,7 +67,8 @@ export function createWorkObligationWorker(deps: {
      | 'closeSubtask'
      | 'advanceParentIfReady'
      | 'settleParentDelivery'
-   >
+    | 'earlierSettledRoundThisVisit'
+    > & Partial<Pick<WorkbenchService, 'comment'>>
   getAgents: () => AgentsLike | undefined
   getSessionController: () => SessionControllerLike | undefined
   getSubagents: () => SubagentsLike | undefined
@@ -86,7 +87,7 @@ export function createWorkObligationWorker(deps: {
   log?: (message: string) => void
   warn?: (message: string) => void
   beforeFirstRun?: () => Promise<void>
-}): WorkObligationWorker {
+ }): WorkObligationWorker {
   const now = deps.now ?? (() => Date.now())
   const log = deps.log ?? (() => undefined)
   const warn = deps.warn ?? ((message: string) => console.warn(`[alflow-workbench] ${message}`))
@@ -115,6 +116,20 @@ export function createWorkObligationWorker(deps: {
 
   const execute = async (item: WorkObligation): Promise<'done' | 'waiting' | 'waiting-env'> => {
     const ticket = await currentTicket(item)
+    if (ticket && !ticket.archived && !isFinalStatus(ticket.status) && ticket.status !== item.nodeId
+      && (item.kind === 'dispatch' || item.kind === 'recover')) {
+      // #41 B2：租约期间票离开了该节点（或修复前遗留的项）——不再静默丢弃，关闭时留原因并给票写说明。
+      await deps.service.completeWorkObligation(item.id, now(), { closedReason: 'node_not_current' })
+      if (deps.service.comment) {
+        await deps.service.comment(
+          item.ticketId,
+          `节点 ${item.nodeId} 的派发项未执行：任务已不在该节点（当前 ${ticket.status}）。需要重做请先打回再派发。`,
+          'host',
+        ).catch((error) => warn(`派发项收口评论失败：#${item.ticketId}：${error instanceof Error ? error.message : String(error)}`))
+      }
+      log(`派发项收口：#${ticket.number} ${item.nodeId} 未执行（任务当前在 ${ticket.status}）`)
+      return 'done'
+    }
     if (!ticket || ticket.archived || isFinalStatus(ticket.status) || ticket.status !== item.nodeId) return 'done'
     const self = await localDeviceId()
     if (self && ticket.executionDeviceId && ticket.executionDeviceId !== self) return 'done'
@@ -278,6 +293,15 @@ export function createWorkObligationWorker(deps: {
         const after = (await currentTicket(item))?.nodeSessions?.[item.nodeId]
         if (after?.state === 'ended_no_result') return 'done'
       } else if (running || (ref.state !== 'ended_no_result' && ref.state !== 'interrupted')) {
+        return 'done'
+      }
+    }
+    // #40 F4：已入队的「停止 / 未绑定 → 重派」recover 项，若同节点本次进入内更早轮次已有结算结果，不再启动子代理；
+    // syncWorkObligations 会按既有结算分支转 main 决策。显式 alflow_dispatch(force=true) 走 dispatch 项，不受影响。
+    if (item.kind === 'recover' && /:(stopped|bind)$/u.test(item.dedupeKey)) {
+      const earlier = await deps.service.earlierSettledRoundThisVisit(item.ticketId, item.nodeId).catch(() => undefined)
+      if (earlier) {
+        log(`#${ticket.number} ${item.nodeId} 本轮无结果，但第 ${earlier.round} 轮已结算：不自动重派（需要时 alflow_dispatch(force=true)）`)
         return 'done'
       }
     }

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -361,20 +362,21 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
       expect(r.error.code, name).toBe('record_actor_unbound')
     }
     expect((await service.read()).state.tickets.find((t) => t.id === independent.id)?.nodeSessions?.['dev-backend']).toMatchObject({ state: 'ended_no_result' })
-    // 审查 R2-2：PTC 子调用（无 agent、只带 parent，解析不到 initiator）与 guard 同口径按顶层 main 对待——
-    // record_* 可回写、commit_worktree / query_events 不再报 *_actor_unbound；完全匿名的调用仍按未绑定拒绝。
+    // N3-1：只带 parent、解析不到真实调用方的 PTC 信封不再按顶层 main 放行——
+    // guard 拒绝，execute 里也按未绑定拒绝（*_caller_unidentified / *_actor_unbound），必须由
+    // 宿主 currentInitiator 解析出真实会话 id（见 reply-mode.test.ts 的 PTC host 用例）。
     const ptc = { parent: { tool: 'run_code' }, signal: new AbortController().signal } as any
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toBeUndefined()
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toMatch(/main 会话/)
     const byPtc = await tools.registered.get('alflow_record_node_result')!.execute(
       { ticketId: independent.id, nodeId: 'dev-backend', status: 'completed', summary: 'ptc 代签', onBehalfOf: { round: 1 }, attestation: '子代理未绑定，依据其最终回复与产物核实已完成' },
       ptc,
     )
-    expect(byPtc.ok, JSON.stringify(byPtc)).toBe(true)
-    expect(byPtc.resultSource).toBe('main-attested')
+    expect(byPtc.ok).toBe(false)
+    expect(byPtc.error.code).toBe('record_actor_unbound')
     const commitPtc = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: independent.id, message: 'm' }, ptc)
     expect(commitPtc.ok).toBe(false)
-    expect(commitPtc.error.code).toBe('no_worktree')
-    expect((await tools.registered.get('alflow_query_events')!.execute({ ticketId: gate.id }, ptc)).ok).toBe(true)
+    expect(commitPtc.error.code).toBe('commit_actor_unbound')
+    expect((await tools.registered.get('alflow_query_events')!.execute({ ticketId: gate.id }, ptc)).error.code).toBe('events_actor_unbound')
     const anonymous = await tools.registered.get('alflow_query_events')!.execute({}, { signal: new AbortController().signal } as any)
     expect(anonymous.error.code).toBe('events_actor_unbound')
   })
@@ -766,10 +768,24 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
 
 // ───────────────────────── P1-6 进程与端口 ─────────────────────────
 
+/** #43 AC-T：向系统要一个空闲端口（listen(0) 后关闭），不再用「基值 + 随机数」撞机器上外部监听的端口；断言不变。 */
+async function freePort(): Promise<number> {
+  const server = createServer()
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  if (!port) throw new Error('没有拿到空闲端口')
+  return port
+}
+
 describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
   it.skipIf(process.platform === 'win32')('AC-6-1 POSIX：spawnShell 起的 sh -c 子进程树在 kill(pid) 后 5 秒内退出、端口释放、pgrep -g 为空', async () => {
     const rt = createNodeEnvRuntime()
-    const port = 18700 + Math.floor(Math.random() * 200)
+    const port = await freePort()
     // 与 `npm run serve` 同构：sh 是组长，真正监听端口的 node 是它的子进程。
     const command = `node -e "require('net').createServer().listen(${port}, '127.0.0.1', () => setTimeout(() => {}, 60000))"`
     const { pid } = await rt.spawnShell(command, { cwd: tmpdir() })
@@ -787,7 +803,7 @@ describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
 
   it.skipIf(process.platform === 'win32')('AC-6-1b 组长收到 SIGTERM 即退出、孙进程忽略 SIGTERM 继续监听：kill(pid) 继续对进程组补 SIGKILL，端口释放、pgrep -g 为空', async () => {
     const rt = createNodeEnvRuntime()
-    const port = 18900 + Math.floor(Math.random() * 200)
+    const port = await freePort()
     // 组长（父进程）对 SIGTERM 保持默认处理、一收到就退出；它起的子进程忽略 SIGTERM 并一直监听端口
     //（与「shell 先退、npm run serve 下的 node 成孤儿继续监听」同构）。
     const script = join(root, 'orphan-parent.js')

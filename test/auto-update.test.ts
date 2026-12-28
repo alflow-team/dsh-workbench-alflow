@@ -8,13 +8,14 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AutoUpdateManager,
+  bootHotUpdates,
   hasActiveRuntimeWork,
   normalizeAutoUpdateStatus,
   parseFeed,
   type AutoUpdateStatus,
   type WorkbenchUpdateFeed,
 } from '../src/runtime/auto-update'
-import { HotUpdateManager, sha256File } from '../src/runtime/hot-update'
+import { HotUpdateManager, sha256File, type HotUpdateNotice } from '../src/runtime/hot-update'
 
 const execFileAsync = promisify(execFile)
 const cleanups: Array<() => Promise<void>> = []
@@ -241,5 +242,70 @@ describe('AutoUpdateManager', () => {
     expect(withOss).toEqual(withoutOss)
     expect(withOss.tgzUrl).toBe('https://alflow.cn/sync/workbench/packages/dsh-workbench-alflow-1.36.33.tgz')
     expect(JSON.stringify(withOss)).not.toContain('oss')
+  })
+})
+
+describe('#41 宿主启动对账 bootHotUpdates', () => {
+  it('AC-B1-6 自动更新开关关闭时，启动对账仍然执行并把遗留 staged 写盘；incident 提示需再重启', async () => {
+    const { root, packageRoot } = await fixture('1.0.0', 'old')
+    const hotUpdates = new HotUpdateManager(root, packageRoot)
+    const staged = await hotUpdates.stage({ tgzPath: await candidate('1.1.0', 'new'), now: () => 100 })
+    expect(staged.state).toBe('staged')
+    const autoUpdates = new AutoUpdateManager({ hotUpdates, currentVersion: '1.0.0', enabled: false })
+    const notices: Array<HotUpdateNotice | undefined> = []
+    let cleared = 0
+    await bootHotUpdates({
+      hotUpdates,
+      autoUpdates,
+      currentVersion: '1.0.0',
+      onNotice: async (notice) => { notices.push(notice) },
+      clearNotices: async () => { cleared++ },
+      onIncident: async () => { throw new Error('不应触发') },
+      log: () => undefined,
+    })
+    expect(await hotUpdates.current()).toMatchObject({ state: 'installed', version: '1.1.0' })
+    expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('new')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ code: 'update_restart_again', actionRequired: true })
+    expect(cleared).toBe(0)
+    // 关闭自动更新：状态机不进入检查流程
+    expect(autoUpdates.status().phase).toBe('idle')
+  })
+
+  it('对账没有未结问题（已重启到新版本）→ 关闭更新类 incident；对账抛错 → 转 incident，自动更新照常启动', async () => {
+    const { root, packageRoot } = await fixture('1.1.0', 'new')
+    const hotUpdates = new HotUpdateManager(root, packageRoot)
+    let started = 0
+    const notices: HotUpdateNotice[] = []
+    let cleared = 0
+    const incidents: unknown[] = []
+    await bootHotUpdates({
+      hotUpdates,
+      autoUpdates: { start: async () => { started++ } },
+      currentVersion: '1.1.0',
+      onNotice: async (notice) => { notices.push(notice) },
+      clearNotices: async () => { cleared++ },
+      onIncident: async (error) => { incidents.push(error) },
+      log: () => undefined,
+      warn: () => undefined,
+    })
+    expect(notices).toEqual([])
+    expect(cleared).toBe(1)
+    expect(started).toBe(1)
+
+    await bootHotUpdates({
+      hotUpdates: {
+        reconcileOnStartup: async () => { throw new Error('EACCES') },
+      },
+      autoUpdates: { start: async () => { started++ } },
+      currentVersion: '1.1.0',
+      onNotice: async (notice) => { notices.push(notice) },
+      clearNotices: async () => { cleared++ },
+      onIncident: async (error) => { incidents.push(error) },
+      log: () => undefined,
+      warn: () => undefined,
+    })
+    expect(incidents).toHaveLength(1)
+    expect(started).toBe(2)
   })
 })

@@ -61,6 +61,8 @@ beforeEach(async () => {
   service = new WorkbenchService(createStore(root))
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-m4' })
+  // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——测试里的 main-1 是项目 main。
+  await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
   const ticket = await service.createTicket({ projectId: project.id, title: '登录页' })
   ticketId = ticket.id
   tools = new FakeTools()

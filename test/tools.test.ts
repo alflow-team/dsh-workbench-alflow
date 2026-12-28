@@ -51,6 +51,13 @@ const tool = (name: (typeof ALFLOW_TOOLS)[number]) => {
   return t
 }
 
+/** 宿主显式授权（面板 session.claimMain）的测试等价：service 授权登记 + 同步 guard 的内存集合。 */
+const hostSetMain = async (sessionId: string, pid: string = projectId) => {
+  const project = await service.setMainSession(pid, sessionId, { hostAuthorized: true })
+  mainSessions.add(sessionId)
+  return project
+}
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'alflow-tools-'))
   service = new WorkbenchService(createStore(root))
@@ -100,7 +107,15 @@ describe('注册', () => {
     registerAlflowTools(hot, service, sessions, undefined, {
       runtimeUpdate: async (input) => {
         calls.push(input)
-        return { application: 'applied', version: '9.9.9' }
+        return {
+          ok: true,
+          application: 'applied',
+          version: '9.9.9',
+          packageHash: 'abc',
+          stagedAt: '',
+          installed: ['lib/client.js'],
+          warnings: [],
+        }
       },
     })
     const update = hot.registered.get('alflow_install_workbench_update')!
@@ -110,9 +125,55 @@ describe('注册', () => {
     expect(calls).toEqual([{ tgzPath: '/tmp/new.tgz', expectedSha256: 'abc' }])
   })
 
+  it('#41 alflow_install_workbench_update：依赖变更被拒时 ok=false 且带结构化 error.code；已写入待重启时 ok=true + nextStep=restart', async () => {
+    let next: 'dependency-change' | 'restart' = 'dependency-change'
+    const hot = new FakeTools()
+    registerAlflowTools(hot, service, new Set(['main-1']), undefined, {
+      runtimeUpdate: async () => next === 'dependency-change'
+        ? {
+            ok: false,
+            application: 'failed',
+            version: '9.9.9',
+            packageHash: 'abc',
+            stagedAt: '',
+            installed: [],
+            warnings: [],
+            restartReason: 'dependency-change',
+            errorCode: 'update_dependency_change',
+            error: '请在插件目录安装依赖。',
+          }
+        : {
+            ok: true,
+            application: 'restart-required',
+            version: '9.9.9',
+            packageHash: 'abc',
+            stagedAt: '',
+            installed: ['dsh/server.js'],
+            warnings: [],
+            restartReason: 'runtime-change',
+            nextStep: 'restart',
+          },
+    })
+    const update = hot.registered.get('alflow_install_workbench_update')!
+    const refused = await update.execute({ tgzPath: '/tmp/new.tgz' }, exec('main-1'))
+    expect(refused).toMatchObject({
+      ok: false,
+      error: { code: 'update_dependency_change', message: '请在插件目录安装依赖。' },
+    })
+    next = 'restart'
+    const written = await update.execute({ tgzPath: '/tmp/new.tgz' }, exec('main-1'))
+    expect(written).toMatchObject({ ok: true, update: { application: 'restart-required', nextStep: 'restart' } })
+    expect(written).not.toHaveProperty('error')
+  })
+
 })
 
 describe('决策快照', () => {
+  // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——这些用例的 main-1 是项目 main。
+  beforeEach(async () => {
+    await hostSetMain('main-1')
+  })
+
   it('alflow_orchestration_snapshot 返回未绑定轮次和 suggestedAction', async () => {
     const ticket = await service.createTicket({ projectId, title: '快照票' })
     await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
@@ -125,8 +186,8 @@ describe('决策快照', () => {
 
   it('alflow_orchestration_snapshot 默认只看当前会话所属项目', async () => {
     const p2 = await service.createProject({ name: 'P2', defaultWorkflowId: 't-gate' })
-    await service.setMainSession(projectId, 'main-1')
-    await service.setMainSession(p2.id, 'main-2')
+    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
+    await service.setMainSession(p2.id, 'main-2', { hostAuthorized: true })
     const t1 = await service.createTicket({ projectId, title: 'P1 票' })
     const t2 = await service.createTicket({ projectId: p2.id, title: 'P2 票' })
     await service.dispatch({ ticketId: t1.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
@@ -212,7 +273,7 @@ describe('可见性 guard', () => {
   })
 
   it('登记后 main 会话放行', async () => {
-    await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
+    await hostSetMain('main-1')
     expect(tools.guardFn!({ name: 'alflow_list_tickets', agent: { sessionId: 'main-1' } })).toBeUndefined()
   })
 
@@ -247,7 +308,7 @@ describe('可见性 guard', () => {
   })
 
   it('list_projects 把调用方登记为 main 的项目标成 current（用户说「当前项目」时不用再问）', async () => {
-    await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
+    await hostSetMain('main-1')
     const asMain = await tool('alflow_list_projects').execute({}, exec('main-1'))
     expect(asMain.projects.find((p: any) => p.id === projectId)).toMatchObject({ current: true })
     const asOther = await tool('alflow_list_projects').execute({}, exec('someone-else'))
@@ -256,13 +317,13 @@ describe('可见性 guard', () => {
     expect(anonymous.projects.find((p: any) => p.id === projectId)).toMatchObject({ current: false })
   })
 
-  it('PTC 子调用（无 agent、有 parent）放行；无 agent 也无 parent 仍拒绝', () => {
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toBeUndefined()
+  it('N3-1：只带 parent、无 agent 的信封不按 main 放行（身份只认 agent / 宿主 currentInitiator）', () => {
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toMatch(/main 会话/)
     expect(tools.guardFn!({ name: 'alflow_move_ticket' })).toMatch(/main 会话/)
   })
 
   it('一个会话一个任务：建票绑到项目 main 会话；绑了票的会话是 current 并拿到 currentTicket；orchestratorSessionIds 收齐', async () => {
-    await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '做登录' }, exec('main-1'))
     // 票由项目 main 建出来 → 编排会话就是它
     expect(ticket.sessionId).toBe('main-1')
@@ -275,7 +336,7 @@ describe('可见性 guard', () => {
     expect(other.currentTicket).toBeUndefined()
     expect(other.projects[0].current).toBe(false)
     // 另一个会话绑了这张票（用户切到任务会话）→ 它是这个项目的 current，拿到 currentTicket；归档的票不算
-    await service.bindSession(ticket.id, 'task-session')
+    await service.bindSession(ticket.id, 'task-session', { hostAuthorized: true })
     expect(orchestratorSessionIds((await service.read()).state).has('task-session')).toBe(true)
     const asTask = await tool('alflow_list_projects').execute({}, exec('task-session'))
     expect(asTask.projects[0].current).toBe(true)
@@ -295,26 +356,34 @@ describe('工具行为', () => {
     )
     expect(created.ok).toBe(true)
     expect(created.project.name).toBe('新项目')
+    await hostSetMain('m', created.project.id)
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId: created.project.id, title: 't' }, exec('m'))
     expect(ticket.status).toBe('spec')
   })
 
-  it('claim_main 写入 project.mainSessionId 并幂等', async () => {
-    const a = await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
-    expect(a.ok).toBe(true)
-    expect(a.project.mainSessionId).toBe('main-1')
+  it('M-S1 claim_main 只接受已是 main 的会话（幂等）；未授权自封 main 被拒，宿主显式授权才能登记', async () => {
+    const denied = await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
+    expect(denied.ok).toBe(false)
+    expect(denied.error.code).toBe('main_session_unauthorized')
+    expect((await service.read()).state.projects[0]?.mainSessionId).toBeUndefined()
+
+    // 宿主（面板 session.claimMain）显式授权登记 → 之后工具调用幂等成功。
+    await hostSetMain('main-1')
+    expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
     const b = await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
     expect(b.ok).toBe(true)
+    expect(b.project.mainSessionId).toBe('main-1')
     expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
   })
 
   it('claim_main 拒绝把节点子代理的会话登记成 main（「打开会话」后主视图可能停在它上面）', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     await service.recordNodeSession(ticket.id, 'spec', { agentName: 'child', sessionId: 'child-session', round: 1 })
     const r = await tool('alflow_claim_main').execute({ projectId }, exec('child-session'))
     expect(r.ok).toBe(false)
     expect(r.error.code).toBe('subagent_session')
-    expect((await service.read()).state.projects[0]?.mainSessionId).toBeUndefined()
+    expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
   })
 
   it('一个工作区可以绑定多个项目，更新与归档恢复不会修改绑定', async () => {
@@ -330,6 +399,7 @@ describe('工具行为', () => {
   })
 
   it('update_ticket 改标题 / 描述 / 优先级 / 标签，只传的字段生效', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '占位', description: '旧描述' }, exec('main-1'))
     const r = await tool('alflow_update_ticket').execute(
       { ticketId: ticket.id, title: '待办 CLI：todo stats 命令', priority: 'high', labels: ['cli'] },
@@ -347,6 +417,7 @@ describe('工具行为', () => {
   })
 
   it('create_ticket 落入口节点，list_tickets 能查到', async () => {
+    await hostSetMain('main-1')
     const created = await tool('alflow_create_ticket').execute({ projectId, title: '做登录' }, exec('main-1'))
     expect(created.ok).toBe(true)
     expect(created.ticket.status).toBe('spec')
@@ -356,6 +427,7 @@ describe('工具行为', () => {
   })
 
   it('M28 list_tickets 默认摘要，full=true 返回完整任务', async () => {
+    await hostSetMain('main-1')
     await tool('alflow_create_ticket').execute({ projectId, title: '做登录', description: '详细描述' }, exec('main-1'))
     const summary = await tool('alflow_list_tickets').execute({ projectId }, exec('main-1'))
     expect(summary.tickets[0]).toMatchObject({ title: '做登录', status: 'spec' })
@@ -365,7 +437,10 @@ describe('工具行为', () => {
   })
 
   it('M28 claim_ticket：新会话绑定任务后 currentTicket / current 生效', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '接手' }, exec('main-1'))
+    // 新会话由宿主（面板）登记为本项目 main 后，可以 claim 本项目已有的票（R3-2 后非 main 会话不能抢占已绑定的票）。
+    await hostSetMain('new-session')
     const claimed = await tool('alflow_claim_ticket').execute({ ticketId: ticket.id }, exec('new-session'))
     expect(claimed.ok).toBe(true)
     const listed = await tool('alflow_list_projects').execute({}, exec('new-session'))
@@ -375,6 +450,7 @@ describe('工具行为', () => {
   })
 
   it('M28 ask_user 标记等待用户决策并写收件箱；pending_results / mark_inbox_read 可用', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '问用户' }, exec('main-1'))
     const asked = await tool('alflow_ask_user').execute({ ticketId: ticket.id, question: '要支持离线吗？' }, exec('main-1'))
     expect(asked.ok).toBe(true)
@@ -391,7 +467,7 @@ describe('工具行为', () => {
 
   it('M30 notify_user：写收件箱 + 活动、幂等、参数校验；节点子代理可调用且 actor 自动解析', async () => {
     // 先登记 main：建出来的票会绑到这个编排会话，actor 才能解析成 main。
-    await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '留言票' }, exec('main-1'))
     const args = { ticketId: ticket.id, title: '请验收 PRD', message: 'PRD 在 docs/09。', kind: 'review' }
     const first = await tool('alflow_notify_user').execute(args, exec('main-1'))
@@ -417,12 +493,14 @@ describe('工具行为', () => {
   })
 
   it('create_ticket 对不存在的模板返回 workflow_not_found', async () => {
+    await hostSetMain('main-1')
     const r = await tool('alflow_create_ticket').execute({ projectId, title: 'x', workflowId: 'nope' }, exec('main-1'))
     expect(r.ok).toBe(false)
     expect(r.error.code).toBe('workflow_not_found')
   })
 
   it('move_ticket：合法边、gate 需 verdict、verdict 通过', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     const toReview = await tool('alflow_move_ticket').execute({ ticketId: ticket.id, to: 'review' }, exec('main-1'))
     expect(toReview.ok).toBe(true)
@@ -435,6 +513,7 @@ describe('工具行为', () => {
   })
 
   it('move_ticket：main 可用 overrideReason 代表用户跨边收口，工具结果保留覆盖审计', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 'main 直接收口' }, exec('main-1'))
     const moved = await tool('alflow_move_ticket').execute({
       ticketId: ticket.id,
@@ -450,6 +529,7 @@ describe('工具行为', () => {
   })
 
   it('move_ticket：非法 verdict / 非法边 / 版本冲突都返回结构化错误', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     const bad = await tool('alflow_move_ticket').execute({ ticketId: ticket.id, to: 'review', verdict: 'maybe' }, exec('main-1'))
     expect(bad.ok).toBe(false)
@@ -466,6 +546,7 @@ describe('工具行为', () => {
   })
 
   it('comment 与 ask_user 都写活动流', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     const c = await tool('alflow_comment').execute({ ticketId: ticket.id, text: '补充一下验收标准' }, exec('main-1'))
     expect(c.ok).toBe(true)
@@ -477,6 +558,7 @@ describe('工具行为', () => {
   })
 
   it('record_activity：Agent 主动写可读活动；reply 清掉 pendingMainReply，避免兜底重复', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     await service.recordReply(ticket.id, {
       text: '上线了吗？真机版本是否包含这个代码？',
@@ -509,6 +591,7 @@ describe('工具行为', () => {
   })
 
   it('alflow_comment：Agent 主动写评论后清掉 pendingMainReply，避免兜底重复', async () => {
+    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
     await service.recordReply(ticket.id, {
       text: '上线了吗？真机版本是否包含这个代码？',

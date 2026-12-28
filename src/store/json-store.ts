@@ -29,7 +29,11 @@ import {
   normalizeExecutionRecord,
   normalizeRemoteExecutionStatus,
 } from '../domain/execution-records'
-import { normalizeCompletionModes } from '../domain/completion'
+import { settleSupersededRounds } from '../domain/rounds'
+import { isFinalStatus } from '../domain/system-states'
+import { foldAuditText, normalizeCompletionModes } from '../domain/completion'
+import { sanitizeStoredWorkflow } from '../domain/workflow-spec'
+import { normalizeReleaseVerification } from '../domain/release-verification'
 import { renameWithRetry } from '../utils/rename-retry'
 
 export const SCHEMA_VERSION = 1 as const
@@ -306,6 +310,8 @@ export function normalizeTicketIntegration(raw: unknown): Ticket['integration'] 
         at: num(conflictRaw.at),
         // #30 M2：冲突所在仓库（缺省 = 主仓库）；经 sanitize / 同步重载后不能丢，否则关联仓冲突无法收尾。
         ...(text(conflictRaw.repositoryId, 120) ? { repositoryId: text(conflictRaw.repositoryId, 120) } : {}),
+        // #43 QA-2：merge 阶段一 abort 后登记的冲突（无留置 merge）；经 sanitize / 同步重载后不能丢，否则 worker 会把它当成留置冲突跳过。
+        ...(conflictRaw.aborted === true ? { aborted: true } : {}),
       }
     : undefined
   const head = text(o.head, 80) || undefined
@@ -520,14 +526,23 @@ function normalizeAutoAdvance(raw: unknown): Ticket['autoAdvance'] {
   return { fromNodeId, toNodeId, at: num(o.at), deadlineAt: num(o.deadlineAt) }
 }
 
+/**
+ * 版本号清洗（#24 FR-7.3）：落盘 / 同步入站把控制字符折叠成单个空格 → trim → 截断 120；
+ * 清洗后为空 → 返回 ''（调用方按「缺必填」丢掉整条）。写入路径的拒绝在 normalizeVersion 里，不在这里。
+ */
+function normalizeStoredVersion(raw: unknown): string {
+  return typeof raw === 'string' ? foldAuditText(raw).slice(0, 120).trim() : ''
+}
+
 /** 完成方式记录：modeId 必填；缺字段就整条丢掉（老票没有该字段）。 */
-function normalizeTicketCompletion(raw: unknown): Ticket['completion'] {
+export function normalizeTicketCompletion(raw: unknown): Ticket['completion'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
-  const modeId = text(o.modeId, 120)
+  // S-4：落盘 / 同步入站的 modeId / modeName 与 version 同一口径折叠控制字符。
+  const modeId = text(typeof o.modeId === 'string' ? foldAuditText(o.modeId) : o.modeId, 120)
   if (!modeId) return undefined
-  const modeName = text(o.modeName, 200)
-  const version = text(o.version, 120)
+  const modeName = text(typeof o.modeName === 'string' ? foldAuditText(o.modeName) : o.modeName, 200)
+  const version = normalizeStoredVersion(o.version)
   const releaseTicketId = text(o.releaseTicketId, 120)
   return {
     modeId,
@@ -557,14 +572,24 @@ function normalizeProjectAutomations(raw: unknown): NonNullable<Project['automat
     .filter((item): item is NonNullable<typeof item> => item !== null)
 }
 
-/** 发布记录：版本号必填；缺字段就整条丢掉。 */
-function normalizeTicketReleaseRecord(raw: unknown): Ticket['releaseRecord'] {
+/** 发布记录：版本号必填；缺字段就整条丢掉（版本号只有控制字符时清洗后为空 → 整条丢）。 */
+export function normalizeTicketReleaseRecord(raw: unknown): Ticket['releaseRecord'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
-  const version = text(o.version, 120)
+  const version = normalizeStoredVersion(o.version)
   if (!version) return undefined
   const releaseTicketId = text(o.releaseTicketId, 120)
   return { version, ...(releaseTicketId ? { releaseTicketId } : {}), at: num(o.at) || Date.now() }
+}
+
+/** 发布记录历史（#24 FR-10.1）：最新在前，最多 20 条；每条走与 releaseRecord 相同的 normalizer。 */
+export function normalizeTicketReleaseRecords(raw: unknown): Ticket['releaseRecords'] {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw
+    .map((item) => normalizeTicketReleaseRecord(item))
+    .filter((item): item is NonNullable<Ticket['releaseRecord']> => !!item)
+    .slice(0, 20)
+  return out.length ? out : undefined
 }
 
 /** 结构性收敛：形状不对的输入变成合法文档，而不是直接落盘。 */
@@ -661,8 +686,12 @@ export function sanitizeStore(raw: unknown): Store {
         ...(normalizeCompletionModes(o?.workflowCompletionModes).length
           ? { workflowCompletionModes: normalizeCompletionModes(o?.workflowCompletionModes) }
           : {}),
+        // L-S6：显式发版票标记（只由流程 kind='release' 快照写入）；白名单漏掉会落盘即丢。
+        ...(o?.releaseTicket === true ? { releaseTicket: true } : {}),
         ...(normalizeTicketCompletion(o?.completion) ? { completion: normalizeTicketCompletion(o?.completion)! } : {}),
         ...(normalizeTicketReleaseRecord(o?.releaseRecord) ? { releaseRecord: normalizeTicketReleaseRecord(o?.releaseRecord)! } : {}),
+        ...(normalizeTicketReleaseRecords(o?.releaseRecords) ? { releaseRecords: normalizeTicketReleaseRecords(o?.releaseRecords)! } : {}),
+        ...(normalizeReleaseVerification(o?.releaseVerification) ? { releaseVerification: normalizeReleaseVerification(o?.releaseVerification)! } : {}),
         agentOutput: text(o?.agentOutput, 20_000) || undefined,
         labels: list(o?.labels).map((l) => text(l, 60)).filter(Boolean).slice(0, 20),
         sessionId: text(o?.sessionId, 120) || undefined,
@@ -765,6 +794,13 @@ export function sanitizeStore(raw: unknown): Store {
     })
     .filter((t): t is NonNullable<typeof t> => t !== null)
 
+  // #102：票对象进入 store 的统一入口（本地加载）——
+  // 存量 superseded 轮次幂等回填 finishedAt / settledAt（PRD D2 b），终态票丢弃残留的 remoteExecutionStatus（D3 c）。
+  for (const ticket of tickets) {
+    settleSupersededRounds(ticket)
+    if (isFinalStatus(ticket.status)) delete ticket.remoteExecutionStatus
+  }
+
   const activities = list(r.activities)
     .map((a) => {
       const o = a as Record<string, unknown>
@@ -816,12 +852,9 @@ export function sanitizeStore(raw: unknown): Store {
     .filter((a): a is NonNullable<typeof a> => a !== null)
 
   const workflows = list(r.workflows)
-    .map((w) => {
-      const o = w as Record<string, unknown>
-      const templateId = text(o?.templateId, 120)
-      if (!templateId) return null
-      return { ...o, templateId } as Store['workflows'][number]
-    })
+    // #24 安全整改 S-2：落盘 / 整档导入对 workflow 也走同一份字段规格清洗（类型收敛 / 审计字符折叠 / 上限截断）。
+    // 未知字段原样保留（自定义模板 / 历史数据 / 模板库净增量的旧行为都依赖它）。
+    .map((w) => sanitizeStoredWorkflow(w))
     .filter((w): w is NonNullable<typeof w> => w !== null)
 
   const inbox = list(r.inbox)

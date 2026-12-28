@@ -264,6 +264,7 @@ export function WorkflowEditor({
   onError,
   workflowId,
   project,
+  actorSessionId,
 }: {
   workflows: WorkflowDef[]
   roles?: RoleDef[]
@@ -273,6 +274,8 @@ export function WorkflowEditor({
   workflowId?: string
   /** 当前项目：切换器按它分组（登记的流程在前），新建模板时用它登记 / 设默认。 */
   project?: FlowTemplateScope
+  /** 界面当前会话 id：workflow.edit 要带调用方做归属校验（与 alflow_edit_workflow 同一口径）。 */
+  actorSessionId?: string
 }) {
   const [templateId, setTemplateId] = useState(workflowId ?? workflows[0]?.templateId ?? '')
   const current = workflows.find((w) => w.templateId === templateId) ?? workflows[0]
@@ -500,14 +503,14 @@ export function WorkflowEditor({
     setSaving(true)
     const r = await command<{ needsMapping: string[] }>({
       op: 'workflow.edit',
-      input: { workflowId: draft.templateId, operations: ops, force: false },
+      input: { workflowId: draft.templateId, operations: ops, force: false, ...(actorSessionId ? { actorSessionId } : {}) },
     })
     setSaving(false)
     if (!r.ok) {
       const msg = r.error?.message ?? '保存失败'
       onError(msg)
       if (r.error?.code === 'step_in_use' && window.confirm(`${msg}\n\n仍然删除并把任务标为「待映射」？`)) {
-        const r2 = await command({ op: 'workflow.edit', input: { workflowId: draft.templateId, operations: ops, force: true } })
+        const r2 = await command({ op: 'workflow.edit', input: { workflowId: draft.templateId, operations: ops, force: true, ...(actorSessionId ? { actorSessionId } : {}) } })
         if (!r2.ok) return onError(r2.error?.message ?? '保存失败')
         await onChanged()
         setDirty(false)

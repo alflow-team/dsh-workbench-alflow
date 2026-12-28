@@ -18,8 +18,13 @@ import type {
   NavigationNextResult,
 } from '../src/host/alflow-workbench'
 
-/** Host 长轮询挂起时长（契约允许 50–30000；客户端取 20000）。 */
-export const NAVIGATION_NEXT_WAIT_MS = 20_000
+/**
+ * Host 长轮询挂起时长。这条长轮询在客户端入口层无条件常驻，走 /api；
+ * DSH Desktop 安装官方更新前的 update-tasks lock 以 10s 为上限排空全部在途 /api 请求，
+ * 本值必须远小于 10s（否则排空必然超时，官方更新报 `task inspection timed out` 永远装不上）。
+ * 取 5s，与 Host 侧 DEFAULT_NEXT_WAIT_MS / MAX_NEXT_WAIT_MS = 5000 对齐。
+ */
+export const NAVIGATION_NEXT_WAIT_MS = 5_000
 /** 长轮询 / 导航命令网络失败后的重试间隔。 */
 export const NAVIGATION_RETRY_MS = 1_000
 /** Host 导航意图 TTL 30s：客户端去重 / 暂存表留 60s（一倍余量）后清理。 */

@@ -495,7 +495,7 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
     service = new WorkbenchService(jsonStore)
     await service.importWorkflow(confirmFlow)
     projectP = (await service.createProject({ name: 'P', defaultWorkflowId: 't-confirm' })).id
-    await service.setMainSession(projectP, MAIN)
+    await service.setMainSession(projectP, MAIN, { hostAuthorized: true })
     ledger = new RuntimeStore(await tmp('alflow-effect-tool-ledger-'))
     clock = 1_000
     const agent = { id: MAIN, status: 'idle', steer() {}, followup() {} }
@@ -600,7 +600,7 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
   it('AC-T-06 未绑定会话 / 绑定别的票的 main / 本票节点子会话 → 拒绝，账本不变', async () => {
     const { ticket, effect } = await setup()
     const other = await service.createTicket({ projectId: projectP, title: '另一张票' })
-    await service.bindSession(other.id, 'bound-other')
+    await service.bindSession(other.id, 'bound-other', { hostAuthorized: true })
 
     const unbound = await confirm({ ticketId: ticket.id, effectId: effect.id, outcome: 'executed', evidence: 'x' }, 'stranger')
     expect(unbound).toMatchObject({ ok: false, error: { code: 'confirm_actor_unbound' } })

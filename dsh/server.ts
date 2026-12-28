@@ -29,8 +29,10 @@ import { RoleRegistry, type RoleModelConfig } from '../src/roles/registry'
 import { createSecretStore } from '../src/store/secrets'
 import { readChildSurface, resolveChildByCatalog } from '../src/host/child-session'
 import { PlatformServices, agentIsRunning, interruptChild } from '../src/host/platform-services'
-import { readProjectAutomations, setAutomationActive } from '../src/host/automation'
+import { readAutomationPrompt, readProjectAutomations, setAutomationActive } from '../src/host/automation'
 import { createSettlementWatcher } from '../src/host/settlement'
+import { runReleaseFactsReconciliation } from '../src/host/release-facts'
+import { createPersistCheckScheduler } from '../src/domain/persist-check'
 import { createSessionEventWatcher, sessionIdOf } from '../src/host/session-events'
 import { createRoleModelHook } from '../src/host/role-model-hook'
 import { installRoleSkills, MAIN_ROLE_SKILL_NAME, type RuntimeSkillRegistryLike } from '../src/host/role-skills'
@@ -55,7 +57,14 @@ import type { ExecMode, Ticket, WorkflowDef } from '../src/domain/types'
 import { SESSION_CONTROL_OPERATIONS, sessionBridgePolicy } from '../src/domain/session-bridge'
 import { RuntimeStore } from '../src/runtime/store'
 import { compareVersions, HotUpdateManager, type HotUpdateHmr } from '../src/runtime/hot-update'
-import { AutoUpdateManager, hasActiveRuntimeWork } from '../src/runtime/auto-update'
+import {
+  AutoUpdateManager,
+  HOT_UPDATE_NOTICE_CODES,
+  bootHotUpdates,
+  hasActiveRuntimeWork,
+  hotUpdateIncidentKey,
+} from '../src/runtime/auto-update'
+import type { HotUpdateNotice } from '../src/runtime/hot-update'
 import { sanitizeGitCommandLineConfig } from '../src/runtime/git-environment'
 import { createHostRuntimeRecovery } from '../src/host/runtime-recovery'
 import type { ToolEffectExecution, ToolEffectResult } from '../src/runtime/effects'
@@ -260,8 +269,9 @@ type Command =
   | { op: 'project.update'; input: Parameters<WorkbenchService['updateProject']>[0] }
   | { op: 'project.workflows'; input: Omit<Parameters<WorkbenchService['setProjectWorkflows']>[0], 'actorSessionId'> }
   | { op: 'automation.list'; input: { projectId: string } }
+  | { op: 'automation.prompt'; input: { projectId: string; scheduleId: string } }
   | { op: 'automation.bind'; input: Omit<Parameters<WorkbenchService['setProjectAutomation']>[0], 'actorSessionId'> }
-  | { op: 'automation.setActive'; input: { scheduleId: string; active: boolean } }
+  | { op: 'automation.setActive'; input: { projectId: string; scheduleId: string; active: boolean } }
   | { op: 'project.migrateWorktrees'; input: { projectId: string } }
   | { op: 'project.clone'; input: { projectId: string; parentDir?: string } }
   | { op: 'ticket.mergeCheck'; input: { ticketId: string } }
@@ -307,7 +317,7 @@ type Command =
   | { op: 'store.backups'; input: Record<string, never> }
   | { op: 'store.restore'; input: { id: string; confirm: boolean } }
   | { op: 'workflow.get'; input: { workflowId?: string } }
-  | { op: 'workflow.edit'; input: { workflowId: string; operations: WorkflowOperation[]; force?: boolean } }
+  | { op: 'workflow.edit'; input: { workflowId: string; operations: WorkflowOperation[]; force?: boolean; actorSessionId?: string } }
   | { op: 'ticket.remap'; input: { ticketId: string; to: string } }
   | { op: 'roles.list'; input: { projectTypeId?: string } }
   | { op: 'roles.create'; input: Parameters<RoleRegistry['create']>[0] }
@@ -587,7 +597,29 @@ export function apply(ctx: HostContext, config: { root: string }) {
   })
   ctx.effect?.(() => () => runtimeRecovery.dispose())
   ctx.effect?.(() => () => autoUpdates.dispose())
-  if (typeof ctx.inject === 'function') void autoUpdates.start()
+  // #41 B1：更新对账挂在宿主启动路径上，不受自动更新开关影响；遗留的 staged 包在这里
+  // 写盘，损坏 / 失败 / 依赖变更变成「问题与诊断中心」里可见的 incident，不再静默。
+  if (typeof ctx.inject === 'function') {
+    const updateNotice = async (notice: HotUpdateNotice, version: string | undefined) => {
+    }
+    void bootHotUpdates({
+      hotUpdates,
+      autoUpdates,
+      currentVersion: WORKBENCH_VERSION,
+      onNotice: updateNotice,
+      clearNotices: async () => {
+      },
+      onIncident: (error) => updateNotice({
+        code: 'update_install_failed',
+        severity: 'error',
+        title: '工作台更新对账失败',
+        message: `启动时核对工作台更新状态失败：${error instanceof Error ? error.message : String(error)}。当前版本不受影响，请重新检查更新或按发版流程整包重装。`,
+        actionRequired: true,
+      }, undefined),
+      log: (message) => console.log(`[alflow-workbench] ${message}`),
+      warn: (message) => console.warn(`[alflow-workbench] ${message}`),
+    })
+  }
   // main 会话登记表：guard 是同步的，所以用内存集合，启动时从 store 预热，工具写入时同步更新。
   // 一个会话对应一个任务：除了各项目的 main，绑定了任务的会话也能调 main 专属工具。
   const mainSessions = new Set<string>()
@@ -915,6 +947,16 @@ export function apply(ctx: HostContext, config: { root: string }) {
             result = await readProjectAutomations(ctx, project)
             break
           }
+          case 'automation.prompt': {
+            // #24 FR-13.2：prompt 全文按需读——scheduleId 必须已绑定本项目，未绑定 → schedule_not_bound（422）。
+            const { state } = await service.snapshot()
+            const project = state.projects.find((item) => item.id === command.input.projectId)
+            if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+            const promptResult = await readAutomationPrompt(ctx, project, String(command.input.scheduleId ?? ''))
+            if (!promptResult.ok) throw new ServiceError(promptResult.message, 422, promptResult.code)
+            result = { prompt: promptResult.prompt }
+            break
+          }
           case 'automation.bind':
             // M-S2：同上，面板不能自带 actorSessionId。
             {
@@ -923,9 +965,23 @@ export function apply(ctx: HostContext, config: { root: string }) {
               result = await service.setProjectAutomation({ ...automationInput, actor: command.input.actor || 'user' })
             }
             break
-          case 'automation.setActive':
-            result = await setAutomationActive(ctx, command.input.scheduleId, command.input.active === true)
+          case 'automation.setActive': {
+            // L-S3：按项目校验归属——只能启停本项目绑定过的 scheduleId（不在绑定里 → schedule_not_bound 422）。
+            const { state } = await service.snapshot()
+            const project = state.projects.find((p) => p.id === command.input.projectId)
+            if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+            const toggled = await setAutomationActive(
+              ctx,
+              command.input.scheduleId,
+              command.input.active === true,
+              project,
+            )
+            if (!toggled.ok && toggled.code === 'schedule_not_bound') {
+              throw new ServiceError(toggled.message ?? '这个定时任务没有绑定到当前项目。', 422, toggled.code)
+            }
+            result = toggled
             break
+          }
           case 'ticket.targets':
             result = await service.legalTargets(command.input.ticketId)
             break
@@ -933,13 +989,23 @@ export function apply(ctx: HostContext, config: { root: string }) {
             result = await service.comment(command.input.ticketId, command.input.text, command.input.actor)
             break
           case 'session.bind':
-            result = await service.bindSession(command.input.ticketId, command.input.sessionId)
+            // R3-2：面板的 session.bind 是用户显式改绑（宿主授权），可以越过「原绑定冲突」；
+            // 跨项目归属校验仍然生效（不能把别的项目的会话绑到本项目的票上）。
+            result = await service.bindSession(command.input.ticketId, command.input.sessionId, { hostAuthorized: true })
             if (command.input.sessionId) mainSessions.add(command.input.sessionId)
             break
-          case 'session.claimMain':
-            result = await service.setMainSession(command.input.projectId, command.input.sessionId)
+          case 'session.claimMain': {
+            // M-S1：面板命令是用户动作 = 宿主显式授权（传输层只认宿主命令，不接受工具参数伪造）。
+            // 但子代理 origin（含尚未写进 nodeSessions 的派发中 / 嵌套子代理）仍然一律拒绝：
+            // 判据读宿主 Agent header，不只看 store 里有没有记录。
+            const header = PlatformServices.agents(ctx)?.get?.(command.input.sessionId)?.session?.header
+            if (header?.origin === 'subagent' || !!header?.parentSession) {
+              throw new ServiceError('这是子代理会话，不能登记为项目 main。', 422, 'subagent_session')
+            }
+            result = await service.setMainSession(command.input.projectId, command.input.sessionId, { hostAuthorized: true })
             mainSessions.add(command.input.sessionId)
             break
+          }
           case 'ticket.dispatch':
             result = await service.dispatch(command.input)
             break
@@ -1039,7 +1105,9 @@ export function apply(ctx: HostContext, config: { root: string }) {
             )
             break
           case 'ticket.bindCreator':
-            result = await service.bindCreator(command.input.ticketId, command.input.sessionId)
+            // 低-4：面板「绑定当前会话」是用户显式动作（与 session.bind 同口径的宿主授权），
+            // 首次写 sessionId 时仍走 bindSession 的跨项目归属 / 子代理校验（不再绕过）。
+            result = await service.bindCreator(command.input.ticketId, command.input.sessionId, 'user', { hostAuthorized: true })
             break
           case 'ticket.setMode':
             result = await setModeAndApply(sessionDeps, { ...command.input, actor: 'user' })
@@ -1630,9 +1698,20 @@ export function apply(ctx: HostContext, config: { root: string }) {
             }
             break
           }
-          case 'workflow.edit':
-            result = await service.editWorkflow(command.input.workflowId, command.input.operations, { force: command.input.force })
+          case 'workflow.edit': {
+            // #24 S-1 收口：面板命令也带调用方（界面当前会话 id），走与 alflow_edit_workflow 同一套归属校验
+            // （assertCallerIdentified → assertActorRoundActive → workflowTemplateEditorInState）。
+            // 宿主 connection.fetch 没有会话身份可读（只有已认证的 owner Peer），所以由界面传 currentSessionId。
+            const actorSessionId = typeof command.input.actorSessionId === 'string' && command.input.actorSessionId.trim()
+              ? command.input.actorSessionId.trim()
+              : undefined
+            service.assertCallerIdentified(actorSessionId, 'workflow')
+            result = await service.editWorkflow(command.input.workflowId, command.input.operations, {
+              force: command.input.force,
+              actorSessionId,
+            })
             break
+          }
           case 'ticket.remap':
             result = await service.remapTicket(command.input.ticketId, command.input.to)
             break
@@ -2005,6 +2084,9 @@ export function apply(ctx: HostContext, config: { root: string }) {
         const watcher = createSettlementWatcher({
           service,
           on: (handler) => ctx.on!('subagent/end', handler as (info: unknown) => void),
+          // #40 F2：按平台短名纠正错绑需要 agents（原绑定是否存活）/ subagents（目录）。
+          agents: PlatformServices.agents(ctx),
+          subagents: PlatformServices.subagents(ctx),
           readSurface: async (id) => sessionQuery?.readSurface(id),
           readSession: async (id) => sessionQuery?.readSession?.(id),
           sweepAfterMs: null,
@@ -2110,11 +2192,27 @@ export function apply(ctx: HostContext, config: { root: string }) {
   )
   diskBoot.unref?.()
   // M13 测试环境：每 60s 回收（终态 / 归档 / 空闲 24h / 卡住的 provisioning）+ 放行排队的票；启动后 5s 先跑一次。
-  const envScan = () => void service.scanEnv().catch((error) => console.error('[alflow-workbench] 测试环境巡检失败：', error))
+  const envScan = () => {
+    void service.scanEnv().catch((error) => console.error('[alflow-workbench] 测试环境巡检失败：', error))
+    // #102 · C：复用同一个 60s 巡检定时期做发版事实对账（只读 + 告警 + 自动回写，不新增进程）。
+    void runReleaseFactsReconciliation({ service }).catch((error) => console.error('[alflow-workbench] 发版事实对账失败：', error))
+  }
   const envTimer = setInterval(envScan, 60_000)
   envTimer.unref?.()
   const envBoot = setTimeout(envScan, 5_000)
   envBoot.unref?.()
+  // #102 · C：持久化回读（30s 后只读回读一次；不一致记 persist_lost + 重放本方写入）。
+  const persistCheckScheduler = createPersistCheckScheduler({
+    readStatus: async (ticketId) => (await service.snapshot()).state.tickets.find((t) => t.id === ticketId)?.status,
+    onPersistLost: (hint, actualStatus) => service.recordPersistLost(hint, actualStatus),
+    onPersistSuperseded: (hint, actualStatus) => service.recordPersistSuperseded(hint, actualStatus),
+    warn: (message) => console.warn(`[alflow-workbench] ${message}`),
+  })
+  service.setPersistCheckScheduler((task) => persistCheckScheduler.schedule(task))
+  // #102 · C：record_deploy 成功后立即（非阻塞）做一次发版事实对账。
+  service.setReleaseDeployReconciler((ticketId) => {
+    void runReleaseFactsReconciliation({ service, ticketId }).catch((error) => console.error('[alflow-workbench] 发版事实对账失败：', error))
+  })
   // 执行模式巡检：每 15s 把「设了 plan / 目标模式」的票上、还没应用的运行中节点会话补上（幂等靠 modeApplied）。
   const modeScan = () => void syncTicketModes(sessionDeps).catch((error) => console.error('[alflow-workbench] 执行模式巡检失败：', error))
   const modeTimer = setInterval(modeScan, 15_000)
@@ -2124,5 +2222,6 @@ export function apply(ctx: HostContext, config: { root: string }) {
     clearInterval(envTimer)
     clearTimeout(envBoot)
     clearInterval(modeTimer)
+    persistCheckScheduler.dispose()
   })
 }

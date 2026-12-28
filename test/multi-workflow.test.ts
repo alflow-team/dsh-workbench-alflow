@@ -61,7 +61,7 @@ beforeEach(async () => {
   await service.importWorkflow(flowB)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-a' })).id
   // 工具层调用方归属（M-S2）：main-1 登记为项目 main 会话，工具层测试才过得了项目归属校验。
-  await service.setMainSession(projectId, 'main-1')
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })

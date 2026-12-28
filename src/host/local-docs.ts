@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import type { Project, ProjectRepositoryBinding, Ticket } from '../domain/types'
 import type { WorkbenchService } from '../domain/service'
 import { secretFileNameRule } from '../utils/secret-names'
+import { docLabelFallback, isGitInternalHref } from '../domain/doc-links'
 import { readServiceSnapshot, type ReadableWorkbenchService } from './read-service'
 
 /** 文档类型（与 docs-types.ts / client 侧同一套取值；本文件不 import 闭源模块，故在此定义）。 */
@@ -150,6 +151,14 @@ export function repoRefs(ticket: Ticket, project: Project): RepoRef[] {
   return refs
 }
 
+/**
+ * 票是否已合并（允许回退主仓）：主仓库 mergedRev/mergedAt，或任一关联仓库有合并记录（P1-7 多仓库：发版类票可能只合并了插件仓，
+ * 主仓库 mergedRev 为空——#63）。每个 ref 仍只按自己的 mergedRev 回退，这里只是总开关。
+ */
+export function ticketMerged(ticket: Ticket): boolean {
+  return !!(ticket.mergedAt || ticket.mergedRev) || Object.keys(ticket.repositoryMerges ?? {}).length > 0
+}
+
 export async function pathExists(path: string | undefined): Promise<false | 'file' | 'dir'> {
   if (!path) return false
   const info = await stat(path).catch(() => undefined)
@@ -208,6 +217,11 @@ export interface LocalResolutionScope {
   allowMergedMain: boolean
   /** 本机缓存（按 repo:href 查 manifest）。 */
   allowCache: boolean
+  /**
+   * #73 E：允许回退到项目登记的仓库检出（主仓 + 关联仓 repoPath），仅 mention 层且 href 不在本票 changed 列表；
+   * output / changed 层保持严格作用域（AC-28）。打开请求与归属设备侧不知道层级，与清单对同一 href 放行一致。
+   */
+  allowProjectCheckout?: boolean
   changedPaths?: Set<string>
 }
 
@@ -220,7 +234,7 @@ export type LocalResolution =
       absolutePath: string
       /** 规范化后的 href：worktree 相对路径或绝对路径。 */
       href: string
-      via: 'worktree' | 'workspace' | 'merged' | 'cache' | 'absolute'
+      via: 'worktree' | 'workspace' | 'merged' | 'cache' | 'absolute' | 'project-checkout'
       bytes: number
       isDirectory: boolean
       repo?: string
@@ -240,6 +254,10 @@ export interface LocalContext {
    * 列表中转一次可能带几百个裸文件名候选，不缓存就是每个候选起一轮 git 子进程。key = worktree 路径；undefined = git 失败。
    */
   listedFiles?: Map<string, string[] | undefined>
+  /** #73 B：按仓库路径缓存的老票关联仓 mergedRev 回退（origin/<base> HEAD）；undefined = 没有。 */
+  mergedRevFallback?: Map<string, string | undefined>
+  /** #73 D：按 href 缓存的「本机 worktree / 绝对路径是否存在」。 */
+  existence?: Map<string, boolean>
 }
 
 export async function statFile(path: string): Promise<{ bytes: number; isDirectory: boolean } | undefined> {
@@ -253,11 +271,14 @@ export async function statFile(path: string): Promise<{ bytes: number; isDirecto
  * realpath 的 basename 再过一遍密钥规则（安全审查 P2-1）：href 本身是朴素名（`docs/notes.md`）但指向 `.env` / `secrets.json`
  * 时按命中规则拒绝——list 标 denied、fetch 回 forbidden、归属设备侧回传前拦下。Windows 上的 8.3 短名（`CREDE~1.JSON`）
  * 也靠这一道覆盖（`fs.promises.realpath` 在 Windows 返回长名）。本机打开本来不受作用域限制，这里是为了 denied 标记一致。
+ * 安全审查 S-1：href 层的 `.git` 拦截可被符号链接绕过（`docs/gitlink.md → ../.git/config`），所以 realpath 之后
+ * 还要过一遍 isGitInternalHref —— found() 是 worktree / workspace / merged / cache / project-checkout / absolute 的共用出口。
  */
 export async function found(path: string, href: string, via: Extract<LocalResolution, { status: 'found' }>['via'], repo?: string): Promise<LocalResolution> {
   const info = await statFile(path)
   if (!info) return { status: 'missing' }
   const absolutePath = await realpath(path).catch(() => path)
+  if (isGitInternalHref(absolutePath)) return { status: 'invalid', reason: '不读取 .git 元数据' }
   const rule = secretRuleFor(absolutePath)
   if (rule) return { status: 'denied', rule }
   return {
@@ -286,47 +307,126 @@ export async function lookupCache(ctx: LocalContext, href: string, repo?: string
 }
 
 /**
- * 相对路径（含 `/`）按顺序尝试：任务 worktree → workspacePath → 已合并主仓 → 缓存。
- * repo 指定关联仓库时只在该仓库的 worktree / 主仓里找；否则先主仓库再关联仓库（nested 布局直接落在主 worktree 下）。
+ * 相对路径（含 `/`）按顺序尝试：
+ * 1. 任务 worktree（主仓库 nested 布局的关联仓库文件就在主 worktree 下；sibling 布局在并列目录）
+ * 2. 客户端随请求传入的会话工作区（只有 mention 层）
+ * 3. 票已合并：主仓 checkout，且文件必须存在于 mergedRev 这棵树里（checkout 可能停在别的分支）
+ * 4. 本机缓存
+ * 5. #73 A/B：其余关联仓库的 worktree → 已合并主仓（裸相对路径回退关联仓；主仓与前缀命中的仓库始终优先，同路径歧义不改变现有行为）
+ * 6. #73 E：mention 层且不在本票 changed 列表 → 项目登记的仓库检出（标「主仓版本（非任务产出）」）
+ * repo 指定关联仓库时只在该仓库的 worktree / 主仓里找；否则第一轮先主仓库、再 href 带其前缀的关联仓库（nested 布局直接落在主 worktree 下）。
  */
 export async function resolveRelative(ctx: LocalContext, rawHref: string, repo: string | undefined, scope: LocalResolutionScope): Promise<LocalResolution> {
   const href = normalizeRelativeHref(rawHref)
   if (href === undefined) return { status: 'invalid', reason: '路径不合法（含 .. 或绝对路径）' }
-  // 关联仓库只在该 href 带它的前缀、或显式指定 repo 时参与；否则裸相对路径只按主仓库解析。
-  const targets = repo
+  const first = repo
     ? ctx.refs.filter((ref) => ref.id === repo)
     : ctx.refs.filter((ref) => ref.layout === 'primary' || !ref.prefix || href.startsWith(`${ref.prefix}/`))
-  if (repo && !targets.length) return { status: 'missing', reason: `仓库 ${repo} 未登记` }
+  if (repo && !first.length) return { status: 'missing', reason: `仓库 ${repo} 未登记` }
+  const fallback = repo ? [] : ctx.refs.filter((ref) => !first.includes(ref))
+  // href 带关联仓前缀、文件经主 worktree（nested 布局）命中时，repo 仍回填该关联仓，客户端打开请求原样回传。
+  const prefixedRepo = repo ? undefined : ctx.refs.find((ref) => ref.prefix && href.startsWith(`${ref.prefix}/`))?.id
 
-  // 1. 任务 worktree（主仓库 nested 布局的关联仓库文件就在主 worktree 下；sibling 布局在并列目录）。
-  for (const ref of targets) {
-    if (!ref.worktreePath || !(await worktreeAlive(ref.worktreePath))) continue
-    const inner = stripPrefix(href, ref.prefix)
-    const candidate = join(ref.worktreePath, inner)
-    const hit = await found(candidate, href, 'worktree', ref.id)
-    if (hit.status === 'denied' || hit.status === 'found') return hit
+  const tryWorktrees = async (refs: RepoRef[]): Promise<LocalResolution | undefined> => {
+    for (const ref of refs) {
+      if (!ref.worktreePath || !(await worktreeAlive(ref.worktreePath))) continue
+      const inner = stripPrefix(href, ref.prefix)
+      const hit = await found(join(ref.worktreePath, inner), href, 'worktree', ref.id ?? prefixedRepo)
+      if (hit.status === 'denied' || hit.status === 'found' || hit.status === 'invalid') return hit
+    }
+    return undefined
   }
+  const tryMerged = async (refs: RepoRef[]): Promise<LocalResolution | undefined> => {
+    if (!scope.allowMergedMain) return undefined
+    for (const ref of refs) {
+      if (!ref.repoPath) continue
+      const mergedRev = await effectiveMergedRev(ctx, ref)
+      if (!mergedRev) continue
+      const inner = stripPrefix(href, ref.prefix)
+      if (!(await existsInCommit(ref.repoPath, mergedRev, inner))) continue
+      const hit = await found(join(ref.repoPath, inner), href, 'merged', ref.id ?? prefixedRepo)
+      if (hit.status === 'denied' || hit.status === 'found' || hit.status === 'invalid') return hit
+    }
+    return undefined
+  }
+
+  // 1. 任务 worktree。
+  const viaWorktree = await tryWorktrees(first)
+  if (viaWorktree) return viaWorktree
   // 2. 客户端随请求传入的会话工作区（只有 mention 层）。
   if (scope.allowWorkspace && ctx.workspacePath) {
     const hit = await found(join(ctx.workspacePath, href), href, 'workspace')
-    if (hit.status === 'denied' || hit.status === 'found') return hit
+    if (hit.status === 'denied' || hit.status === 'found' || hit.status === 'invalid') return hit
   }
-  // 3. 票已合并：主仓 checkout，且文件必须存在于 mergedRev 这棵树里（checkout 可能停在别的分支）。
-  if (scope.allowMergedMain) {
-    for (const ref of targets) {
-      if (!ref.repoPath || !ref.mergedRev) continue
-      const inner = stripPrefix(href, ref.prefix)
-      if (!(await existsInCommit(ref.repoPath, ref.mergedRev, inner))) continue
-      const hit = await found(join(ref.repoPath, inner), href, 'merged', ref.id)
-      if (hit.status === 'denied' || hit.status === 'found') return hit
-    }
-  }
+  // 3. 票已合并：主仓 checkout。
+  const viaMerged = await tryMerged(first)
+  if (viaMerged) return viaMerged
   // 4. 本机缓存。
   if (scope.allowCache) {
     const hit = await lookupCache(ctx, href, repo)
     if (hit) return hit
   }
+  // 5. #73 A / B：其余关联仓库（worktree → 已合并主仓）。
+  const viaSecondaryWorktree = await tryWorktrees(fallback)
+  if (viaSecondaryWorktree) return viaSecondaryWorktree
+  const viaSecondaryMerged = await tryMerged(fallback)
+  if (viaSecondaryMerged) return viaSecondaryMerged
+  // 6. #73 E：mention 层回退项目登记的仓库检出；在本票 changed 列表里的文件不回退（那是本任务产出，缺失就该显示缺失）。
+  if (scope.allowProjectCheckout && !isChangedPath(ctx, scope.changedPaths, href)) {
+    for (const ref of ctx.refs) {
+      if (!ref.repoPath) continue
+      const inner = stripPrefix(href, ref.prefix)
+      const hit = await found(join(ref.repoPath, inner), href, 'project-checkout', ref.id ?? prefixedRepo)
+      if (hit.status === 'denied' || hit.status === 'found' || hit.status === 'invalid') return hit
+    }
+  }
   return { status: 'missing' }
+}
+
+/**
+ * 关联仓库回退主仓用的 mergedRev：优先逐仓合并记录（P1-7 repositoryMerges）；#73 B：P1-7 之前合并的老票没有逐仓记录时，
+ * 用该仓 `origin/<base>`（再退本地 `<base>`）的 HEAD 并仍按 via: 'merged' 处理。有逐仓记录却缺这一仓 = 该仓未合并，不回退。
+ */
+export async function effectiveMergedRev(ctx: LocalContext, ref: RepoRef): Promise<string | undefined> {
+  if (ref.mergedRev) return ref.mergedRev
+  if (ref.layout === 'primary' || !ref.id || !ref.repoPath || !ticketMerged(ctx.ticket)) return undefined
+  if (Object.keys(ctx.ticket.repositoryMerges ?? {}).length) return undefined
+  if (!ctx.mergedRevFallback) ctx.mergedRevFallback = new Map()
+  if (ctx.mergedRevFallback.has(ref.repoPath)) return ctx.mergedRevFallback.get(ref.repoPath)
+  const base = ref.base ?? 'main'
+  const rev = (await gitText(ref.repoPath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}^{commit}`]))
+    ?? (await gitText(ref.repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${base}^{commit}`]))
+  const value = rev?.trim() || undefined
+  ctx.mergedRevFallback.set(ref.repoPath, value)
+  return value
+}
+
+/** href 是否在本票 changed 列表（关联仓条目带前缀，裸路径按各关联仓前缀各比一次）。 */
+function isChangedPath(ctx: LocalContext, changedPaths: Set<string> | undefined, href: string): boolean {
+  if (!changedPaths?.size) return false
+  if (changedPaths.has(href)) return true
+  return ctx.refs.some((ref) => !!ref.prefix && changedPaths.has(`${ref.prefix}/${href}`))
+}
+
+/** 本机任务 worktree（主仓 + 关联仓）或绝对路径下是否存在该文件 / 目录（#73 D 保留「本机确实有」的产物；按 href 缓存）。 */
+export async function hrefExistsLocally(ctx: Pick<LocalContext, 'refs' | 'existence'>, href: string): Promise<boolean> {
+  if (!ctx.existence) ctx.existence = new Map()
+  const cached = ctx.existence.get(href)
+  if (cached !== undefined) return cached
+  let exists = false
+  if (isAbsolute(href)) {
+    exists = (await pathExists(href)) !== false
+  } else {
+    for (const ref of ctx.refs) {
+      if (!ref.worktreePath || !(await worktreeAlive(ref.worktreePath))) continue
+      if ((await pathExists(join(ref.worktreePath, stripPrefix(href, ref.prefix)))) !== false) {
+        exists = true
+        break
+      }
+    }
+  }
+  ctx.existence.set(href, exists)
+  return exists
 }
 
 /**
@@ -338,7 +438,7 @@ export async function resolveBareName(ctx: LocalContext, name: string, scope: Lo
   for (const ref of ctx.refs) {
     if (!ref.worktreePath || !(await worktreeAlive(ref.worktreePath))) continue
     const direct = await found(join(ref.worktreePath, name), name, 'worktree', ref.id)
-    if (direct.status === 'denied') return direct
+    if (direct.status === 'denied' || direct.status === 'invalid') return direct
     if (direct.status === 'found' && direct.isDirectory) return direct
   }
   const matches: Array<{ path: string; ref: RepoRef }> = []
@@ -354,7 +454,7 @@ export async function resolveBareName(ctx: LocalContext, name: string, scope: Lo
   if (!matches.length) {
     if (scope.allowWorkspace && ctx.workspacePath) {
       const hit = await found(join(ctx.workspacePath, name), name, 'workspace')
-      if (hit.status === 'denied') return hit
+      if (hit.status === 'denied' || hit.status === 'invalid') return hit
       if (hit.status === 'found') return hit
     }
     if (scope.allowCache) {
@@ -376,7 +476,7 @@ export async function resolveBareName(ctx: LocalContext, name: string, scope: Lo
   const picked = unique[0]!
   const ref = matches.find((match) => match.path === picked)!.ref
   const hit = await found(join(ref.worktreePath!, stripPrefix(picked, ref.prefix)), picked, 'worktree', ref.id)
-  if (hit.status === 'denied') return hit
+  if (hit.status === 'denied' || hit.status === 'invalid') return hit
   if (hit.status !== 'found') return { status: 'missing' }
   return unique.length > 1 ? { ...hit, matchedFrom: `多个同名文件，已选 ${picked}` } : hit
 }
@@ -396,6 +496,18 @@ export async function listedFilesOf(ctx: LocalContext, worktreePath: string): Pr
 
 /** 本机解析总入口（密钥 → URL → 绝对路径 → 相对路径 → 裸文件名）。 */
 export async function resolveLocal(ctx: LocalContext, rawHref: string, repo: string | undefined, scope: LocalResolutionScope): Promise<LocalResolution & { matchedFrom?: string }> {
+  const resolved = await resolveLocalOnce(ctx, rawHref, repo, scope)
+  if (resolved.status !== 'missing') return resolved
+  // #73 复审问题 3 的兼容兜底：cleanDocPath 不再剥「标签：裸文件名」前缀（余下部分不含 `/`）。
+  // 完整 href 未命中时再剥一次标签试（如 `依赖/合规：package.json`），保住既有的可打开性；
+  // 完整路径存在时优先命中它，不会被剥成同名但不同的裸文件名。
+  const fallback = docLabelFallback(rawHref)
+  if (!fallback) return resolved
+  const retried = await resolveLocalOnce(ctx, fallback, repo, scope)
+  return retried.status === 'missing' ? resolved : retried
+}
+
+async function resolveLocalOnce(ctx: LocalContext, rawHref: string, repo: string | undefined, scope: LocalResolutionScope): Promise<LocalResolution & { matchedFrom?: string }> {
   const href = rawHref.trim()
   const rule = secretRuleFor(href)
   if (rule) return { status: 'denied', rule }
@@ -403,11 +515,14 @@ export async function resolveLocal(ctx: LocalContext, rawHref: string, repo: str
   let expanded = href.replace(/^file:\/\//, '')
   if (expanded === '~') expanded = homedir()
   else if (expanded.startsWith('~/')) expanded = join(homedir(), expanded.slice(2))
+  const withoutQuery = expanded.replace(/[?#].*$/, '')
+  // #73 复审问题 2：项目检出回退（E）不得成为读取 `.git` 内部（config / HEAD / objects）的入口。
+  // 放在绝对路径分支之前，裸路径 / 绝对路径 / 裸文件名一并拦下（relay 的 invalid → forbidden）。
+  if (isGitInternalHref(withoutQuery)) return { status: 'invalid', reason: '不读取 .git 元数据' }
   if (isAbsolute(expanded)) {
     // 绝对路径本机存在就用；绝对路径只在产生它的机器上有意义，不作为可移植引用。
     return found(expanded, expanded, 'absolute')
   }
-  const withoutQuery = expanded.replace(/[?#].*$/, '')
   if (withoutQuery.includes('/')) return resolveRelative(ctx, withoutQuery, repo, scope)
   return resolveBareName(ctx, withoutQuery, scope)
 }
@@ -425,9 +540,10 @@ export async function resolveLocalDocForTicket(
   const { state } = await readServiceSnapshot(service)
   const project = state.projects.find((item) => item.id === ticket.projectId)
   if (!project) return undefined
-  const merged = !!(ticket.mergedAt || ticket.mergedRev)
+  const merged = ticketMerged(ticket)
   const cacheRoot = docsCacheRoot({ worktreesRoot: project.worktreesRoot ?? service.worktreesRootForProject?.(project) }, project.id, dataRoot)
   const ctx: LocalContext = { ticket, project, refs: repoRefs(ticket, project), cacheTicketDir: docsCacheTicketDir(cacheRoot, ticket.id) }
   const resolved = await resolveLocal(ctx, rel, undefined, { allowWorkspace: false, allowMergedMain: merged, allowCache: true })
   return resolved.status === 'found' ? resolved.absolutePath : undefined
 }
+

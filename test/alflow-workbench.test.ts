@@ -1,7 +1,9 @@
 // #15 Host 侧页面操作工具集的纯服务测试：引用解析 / 卡片级状态 / 导航记账与失败码。
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   AlflowWorkbenchService,
+  DEFAULT_NEXT_WAIT_MS,
+  MAX_NEXT_WAIT_MS,
   ROUND_STATE_LABEL,
   createAlflowWorkbenchService,
   fitStatusBudget,
@@ -670,6 +672,37 @@ describe('navigate 投递 / 结算 / 幂等（agent 路径）', () => {
     expect(failed.ok).toBe(false)
     expect(failed.error?.code).toBe('apply_failed')
     expect(failed.warnings).toBeUndefined()
+  })
+})
+
+describe('ui.navigate.next 长轮询等待上限（DSH Desktop 官方更新 update-tasks lock 10s 排空）', () => {
+  it('DEFAULT_NEXT_WAIT_MS / MAX_NEXT_WAIT_MS 都 ≤ 5000，且默认值不超过上限', () => {
+    // DSH Desktop 安装官方更新前 update-tasks lock 以 10s 为上限排空全部在途 /api 请求；
+    // 客户端入口层常驻的这条长轮询必须远小于 10s，否则官方更新报 task inspection timed out 永远装不上。
+    expect(MAX_NEXT_WAIT_MS).toBeLessThanOrEqual(5000)
+    expect(DEFAULT_NEXT_WAIT_MS).toBeLessThanOrEqual(MAX_NEXT_WAIT_MS)
+    expect(MAX_NEXT_WAIT_MS).toBe(5000)
+    expect(DEFAULT_NEXT_WAIT_MS).toBe(5000)
+  })
+
+  it('客户端传 waitMs: 30000 → nextNavigation 最多挂起 5s：4999ms 仍未返回，5000ms 返回 intent:null', async () => {
+    vi.useFakeTimers()
+    try {
+      const service = makeService(makeStore())
+      const startedAt = Date.now()
+      let settled = false
+      const pending = service.nextNavigation({ clientId: 'greedy-client', shell: 'sidebar', waitMs: 30000 })
+      void pending.then(() => { settled = true })
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(settled).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(pending).resolves.toEqual({ ok: true, intent: null })
+      expect(settled).toBe(true)
+      expect(Date.now() - startedAt).toBe(5000)
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

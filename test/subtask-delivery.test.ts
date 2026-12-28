@@ -3,7 +3,7 @@
 // 审查整改（M1–M3 / L1–L6）：本机没有仓库 → deferred、关联仓冲突收尾、兜底路径预览失败退避、门禁仅限无 QA 流程、gitlink 守卫、已在目标节点仍集成。
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { execFile } from 'node:child_process'
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -13,6 +13,8 @@ import { isAwaitingRelease } from '../src/domain/completion'
 import { INTEGRATION_SKIP_NO_PARENT_REPO, integrationNeedsRun, integrationSatisfiesTest } from '../src/domain/subtask'
 import { mergeHeadOf } from '../src/git/commit-worktree'
 import { createWorkObligationWorker } from '../src/host/work-obligation-worker'
+import { CONFLICT_FILE_READ_LIMIT, ServiceError } from '../src/domain/service'
+import { registerAlflowTools, type ToolRuntimeLike } from '../src/tools'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 
 const run = promisify(execFile)
@@ -23,6 +25,7 @@ const flow: WorkflowDef = {
   templateId: 't-delivery',
   name: '交付流程',
   version: '1',
+  kind: 'release',
   steps: [
     { id: 'req-review', title: '需求评审', assigneeRole: 'product_manager' },
     { id: 'dev', title: '开发', assigneeRole: 'developer' },
@@ -138,7 +141,7 @@ beforeEach(async () => {
   await service.importWorkflow(simpleFlow)
   const project = await service.createProject({ name: 'P', repoPath: repo, baseBranch: 'main', defaultWorkflowId: flow.templateId })
   projectId = project.id
-  await service.setMainSession(projectId, 'main')
+  await service.setMainSession(projectId, 'main', { hostAuthorized: true })
 })
 
 afterEach(async () => {
@@ -221,10 +224,43 @@ describe('AC80 子任务不可单独合并', () => {
       () => service.mergeAbort(children[0]!.id),
       () => service.recordMerge(children[0]!.id, before),
     ]) {
-      await expect(call()).rejects.toMatchObject({ code: 'subtask_merge_via_parent', message: expect.stringContaining(`#${parent.number}`) })
+      // #43 QA-1：ServiceError.details 附父任务 id / 编号（PRD §5.1 / AC80）。
+      await expect(call()).rejects.toMatchObject({
+        code: 'subtask_merge_via_parent',
+        message: expect.stringContaining(`#${parent.number}`),
+        details: { parentTicketId: parent.id, parentTicketNumber: parent.number, number: children[0]!.number },
+      })
     }
     expect(await git(repo, ['rev-parse', 'main'])).toBe(before)
     expect((await ticketOf(children[0]!.id)).mergedRev).toBeUndefined()
+    expect(CONFLICT_FILE_READ_LIMIT).toBe(1024 * 1024)
+  })
+
+  it('QA-1 工具级：四个合并工具对子任务返回 ok:false + error.{code, parentTicketId, parentTicketNumber, number}', async () => {
+    const { parent, children } = await family(1)
+    const tools = new FakeTools()
+    registerAlflowTools(tools, service, new Set(['main-1']))
+    const exec = (sessionId = 'main-1') => ({ agent: { sessionId }, signal: new AbortController().signal })
+    for (const [name, args] of [
+      ['alflow_merge', {}],
+      ['alflow_merge_check', {}],
+      ['alflow_record_merge', { commit: await git(repo, ['rev-parse', 'HEAD']) }],
+      ['alflow_merge_abort', {}],
+    ] as const) {
+      const result = await tools.registered.get(name)!.execute({ ticketId: children[0]!.id, ...args }, exec())
+      expect(result.ok, name).toBe(false)
+      expect(result.error, name).toMatchObject({
+        code: 'subtask_merge_via_parent',
+        parentTicketId: parent.id,
+        parentTicketNumber: parent.number,
+        number: children[0]!.number,
+      })
+      expect(result.error.message, name).toContain(`父任务 #${parent.number}`)
+    }
+    // 对照：无 details 的错误输出不变（只有 code / message）。
+    const unknown = await tools.registered.get('alflow_merge_check')!.execute({ ticketId: 'no-such-ticket' }, exec())
+    expect(unknown.ok).toBe(false)
+    expect(Object.keys(unknown.error).sort()).toEqual(['code', 'message'])
   })
 })
 
@@ -673,13 +709,15 @@ describe('M1 / N3 本机没有仓库 / worktree（同步的第二台设备）', 
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     const parentWt = (await ticketOf(parent.id)).worktree!.path
-    // ① 只有主仓库目录不在：worktree 的 gitdir 指向的仓库没了，git 报「not a git repository」——原因取 stderr 首行，可读。
+    // ① 只有主仓库目录不在：worktree 的 gitdir 指向的仓库没了。git 的报错文字随版本不同
+    //   （旧版 / macOS：not a git repository；新版 / Linux：gitfile does not point to a valid repository）——
+    //   原因取 stderr 首行，可读即可，不绑定某一种措辞。
     await rm(repo, { recursive: true, force: true })
     const onlyRepoGone = await service.integrateChildren(parent.id)
     expect(onlyRepoGone.status).toBe('deferred')
     expect(onlyRepoGone.ticket.integration?.deferredReason).toContain('仓库 / worktree 不在本机')
     expect(onlyRepoGone.ticket.integration?.deferredReason).toContain('主仓库')
-    expect(onlyRepoGone.ticket.integration?.deferredReason).toContain('not a git repository')
+    expect(onlyRepoGone.ticket.integration?.deferredReason).toMatch(/not a git repository|gitfile does not point to a valid repository/)
     expect(onlyRepoGone.ticket.integration?.merged).toEqual([])
     expect(onlyRepoGone.ticket.integration?.skipped).toEqual([])
     // ② worktree 目录也不在 → 宿主 spawn git 失败；自动推进 deferred、不推进；decision 工作项只生成一条。
@@ -1013,6 +1051,9 @@ describe('L4 / L5 / L6 收尾守卫、已在目标节点仍集成、不双计', 
     const nested = join(parentWt, 'vendor', 'lib')
     await mkdir(nested, { recursive: true })
     await git(nested, ['init', '-q'])
+    // 宿主机没有全局 git 身份（CI runner）时，这个临时仓库也要能自己 commit。
+    await git(nested, ['config', 'user.email', 'dev@test.local'])
+    await git(nested, ['config', 'user.name', 'Dev'])
     await writeFile(join(nested, 'a.txt'), 'a\n')
     await git(nested, ['add', '.'])
     await git(nested, ['commit', '-q', '-m', 'nested'])
@@ -1321,5 +1362,315 @@ describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 host
     // 执行设备自己的 worker 会接手：settleParentDelivery(device-B) 完成集成 + 推进。
     expect((await service.settleParentDelivery({ localDeviceId: 'device-B' })).advanced).toBe(1)
     expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+  })
+})
+
+// ───────────────────────── #43 子任务统一交付加固（PRD） ─────────────────────────
+
+class FakeTools implements ToolRuntimeLike {
+  registered = new Map<string, { name: string; execute(args: any, exec: any): Promise<any> }>()
+  register(definition: unknown) {
+    const tool = definition as { name: string; execute(args: any, exec: any): Promise<any> }
+    this.registered.set(tool.name, tool)
+  }
+  guard() {
+    return () => undefined
+  }
+}
+
+describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
+  /** 两个子任务改同一文件 → 并入父分支时冲突。 */
+  async function conflictingFamily(file: string, write: (path: string, index: number) => Promise<void>) {
+    const { parent, children } = await family(2)
+    for (const [index, child] of children.entries()) {
+      await write(child.worktree!.path, index)
+      await git(child.worktree!.path, ['add', '-A'])
+      await git(child.worktree!.path, ['commit', '-q', '-m', `${file} by child ${index + 1}`])
+    }
+    return { parent, children }
+  }
+
+  it('AC-S1-b 探针：字面名 a/..\\..\\..\\..\\..\\etc\\passwd 作为 UU 冲突流入 conflict.files → concludeMerge 抛 path_outside_worktree，父分支无新提交、仍留置', async () => {
+    const probe = 'a/..\\..\\..\\..\\..\\etc\\passwd'
+    const { parent, children } = await conflictingFamily(probe, async (path, index) => {
+      await mkdir(join(path, 'a'), { recursive: true })
+      await writeFile(join(path, probe), `version ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('integration_conflict')
+    const conflictTicket = await ticketOf(parent.id)
+    expect(conflictTicket.integration?.conflict?.files).toContain(probe)
+    // git 留置的冲突文件确实以这个字面名存在（POSIX 上含反斜杠的文件名）。
+    expect(await readFile(join(conflictTicket.worktree!.path, probe), 'utf8')).toContain('<<<<<<<')
+    const headBefore = await git(conflictTicket.worktree!.path, ['rev-parse', 'HEAD'])
+    // 修复前：归一化后 join(cwd, 'a/../../../../../etc/passwd') 越出 worktree 读到 /etc/passwd；现在直接拒绝。
+    await expect(service.commitWorktree(parent.id, { message: 'resolve', concludeMerge: true })).rejects.toMatchObject({ code: 'path_outside_worktree' })
+    expect(await git(conflictTicket.worktree!.path, ['rev-parse', 'HEAD'])).toBe(headBefore)
+    expect(await mergeHeadOf(conflictTicket.worktree!.path)).toBe(await git(repo, ['rev-parse', `refs/heads/${children[1]!.worktree!.branch}`]))
+    expect((await ticketOf(parent.id)).integration?.status).toBe('conflict')
+    // 直接以字面名传给 normalize 也拒绝（与 commit_worktree 的 paths 同一道门）。
+    const { normalizeWorktreePaths } = await import('../src/git/commit-worktree')
+    expect(() => normalizeWorktreePaths(conflictTicket.worktree!.path, [probe])).toThrow(expect.objectContaining({ code: 'path_outside_worktree' }))
+  })
+
+  it('AC-S1-c 读取侧：目录 / 符号链接 / FIFO → conflict_markers_remaining；常规文件 > 1 MiB → 拒绝（文案含「超过」）；Markdown ======= 标题放行、<<<<<<< 拒绝', async () => {
+    const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
+      await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('integration_conflict')
+    const cwd = (await ticketOf(parent.id)).worktree!.path
+    const setFiles = async (files: string[]) => store.update((state) => {
+      state.tickets.find((t) => t.id === parent.id)!.integration!.conflict!.files = files
+    })
+    await mkdir(join(cwd, 'a-dir'))
+    await symlink('README.md', join(cwd, 'a-link'))
+    await run('mkfifo', [join(cwd, 'a-fifo')])
+    await writeFile(join(cwd, 'big.bin'), Buffer.alloc(CONFLICT_FILE_READ_LIMIT + 1, 0x61))
+    await writeFile(join(cwd, 'within.md'), `# 标题\n=======\n正文\n`)
+    await writeFile(join(cwd, 'marked.md'), `<<<<<<< HEAD\nx\n`)
+    await writeFile(join(cwd, 'at-limit.txt'), 'b'.repeat(CONFLICT_FILE_READ_LIMIT - 1) + '\n')
+    // 非常规文件：没有可检查的文本内容 → fail closed；超过 1 MiB 的常规文件同样拒绝。
+    await setFiles(['a-dir', 'a-link', 'a-fifo', 'big.bin', 'within.md', 'at-limit.txt'])
+    const error = await service.commitWorktree(parent.id, { message: 'x', concludeMerge: true }).then(() => undefined, (e: ServiceError) => e)
+    expect(error?.code).toBe('conflict_markers_remaining')
+    for (const name of ['a-dir', 'a-link', 'a-fifo', 'big.bin']) expect(error?.message).toContain(name)
+    expect(error?.message).toContain('超过')
+    // Markdown 标题下的 ======= 与恰好 1 MiB 以内的干净文件不在拒绝列表里（正则有意不含 =======）。
+    expect(error?.message).not.toContain('within.md')
+    expect(error?.message).not.toContain('at-limit.txt')
+    // 含 <<<<<<< 的文件照常拒绝。
+    await setFiles(['marked.md'])
+    await expect(service.commitWorktree(parent.id, { message: 'x', concludeMerge: true })).rejects.toMatchObject({
+      code: 'conflict_markers_remaining',
+      message: expect.stringContaining('marked.md'),
+    })
+    // 只剩 Markdown / 限内文件时放行并提交（fail closed 只针对非常规 / 超限 / 带标记）。
+    await setFiles(['within.md', 'at-limit.txt'])
+    const concluded = await service.commitWorktree(parent.id, { message: 'merge: 解决冲突', concludeMerge: true })
+    expect(concluded.commit).toMatch(/^[0-9a-f]{40}$/)
+    expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
+  })
+
+  it('AC-Q2-a merge 阶段一冲突 abort：登记 conflict(aborted=true) + error 活动 + decision 工作项，文案指向真实恢复路径', async () => {
+    const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
+      await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    await service.moveTicket({ ticketId: parent.id, to: 'merge', actor: 'main', mainOverrideReason: '用户要求直接进入合并节点（测试）' })
+    const mainBefore = await git(repo, ['rev-parse', 'main'])
+    const error = await service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' }).then(() => undefined, (e: ServiceError) => e)
+    expect(error?.code).toBe('integration_conflict')
+    expect(error?.message).toContain('重新集成并留置')
+    expect(error?.message).not.toContain('请先在父任务上解决集成冲突（alflow_commit_worktree concludeMerge=true 收尾）')
+    expect(error?.message).toContain('alflow_commit_worktree(concludeMerge=true)')
+    expect(await git(repo, ['rev-parse', 'main'])).toBe(mainBefore)
+    const after = await ticketOf(parent.id)
+    expect(after.mergedRev).toBeUndefined()
+    expect(after.integration?.status).toBe('conflict')
+    expect(after.integration?.conflict).toMatchObject({ number: children[1]!.number, files: ['README.md'], aborted: true })
+    expect(after.integration?.merged.map((m) => m.number)).toEqual([children[0]!.number])
+    expect(await mergeHeadOf(after.worktree!.path)).toBeUndefined()
+    const decision = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision')
+    expect(decision).toHaveLength(1)
+    expect(decision[0]!.reason).toContain('本次合并已中止、主干不变')
+    expect(decision[0]!.reason).toContain('concludeMerge=true')
+    const errors = (await activitiesOf(parent.id)).filter((a) => a.type === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!.text).toContain('合并中止')
+    // 此时 concludeMerge 仍被拒（没有留置 merge；aborted 已登记所以不是 no_integration_conflict，文案说明要等重新集成留置），
+    // merge_check 标出冲突并说明将重新集成。
+    await expect(service.commitWorktree(parent.id, { message: 'x', concludeMerge: true })).rejects.toMatchObject({
+      code: 'integration_merge_head_mismatch',
+      message: expect.stringContaining('重新集成并留置'),
+    })
+    const check = await service.mergeCheck(parent.id)
+    expect(check.reasons.some((r) => r.includes('集成冲突未解决') && r.includes('重新集成并留置'))).toBe(true)
+    // aborted 经 store 重载不丢。
+    const { WorkbenchService: Again } = await import('../src/domain/service')
+    const loaded = (await new Again(createStore(join(tmp, 'data'))).read()).state.tickets.find((t) => t.id === parent.id)
+    expect(loaded?.integration?.conflict?.aborted).toBe(true)
+  })
+
+  it('AC-Q2-b worker 一次 tick → 重新集成并留置（aborted 清掉、MERGE_HEAD 指向子分支）→ 解决后 concludeMerge 成功并继续集成', async () => {
+    const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
+      await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    await service.moveTicket({ ticketId: parent.id, to: 'merge', actor: 'main', mainOverrideReason: '用户要求直接进入合并节点（测试）' })
+    await expect(service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' })).rejects.toMatchObject({ code: 'integration_conflict' })
+    const decisionCount = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision').length
+    const { advanced } = await service.settleParentDelivery({ localDeviceId: 'device-A' })
+    expect(advanced).toBe(0)
+    const held = await ticketOf(parent.id)
+    expect(held.status).toBe('merge')
+    expect(held.integration?.status).toBe('conflict')
+    expect(held.integration?.conflict?.aborted).toBeFalsy()
+    expect(held.integration?.conflict?.files).toEqual(['README.md'])
+    expect(await mergeHeadOf(held.worktree!.path)).toBe(await git(repo, ['rev-parse', `refs/heads/${children[1]!.worktree!.branch}`]))
+    expect(await readFile(join(held.worktree!.path, 'README.md'), 'utf8')).toContain('<<<<<<<')
+    // 再次 tick：留置冲突（非 aborted）等 concludeMerge，不再重算写盘。
+    const updatedAt = held.integration?.updatedAt
+    await service.settleParentDelivery({ localDeviceId: 'device-A' })
+    expect((await ticketOf(parent.id)).integration?.updatedAt).toBe(updatedAt)
+    // 低-3：aborted 的旧 decision 项被结算（superseded），换成立置冲突的新项；活跃项仍只有一条。
+    const decisions = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision')
+    expect(decisions.filter((o) => o.state !== 'done' && o.state !== 'failed')).toHaveLength(decisionCount)
+    expect(decisions.filter((o) => o.closedReason === 'superseded')).toHaveLength(decisionCount)
+    // 开发在父任务 worktree 解决后收尾 → integrated，两条子分支都登记。
+    await writeFile(join(held.worktree!.path, 'README.md'), 'resolved\n')
+    const concluded = await service.commitWorktree(parent.id, { message: 'merge: 解决子任务冲突', concludeMerge: true })
+    expect(concluded.commit).toMatch(/^[0-9a-f]{40}$/)
+    const done = await ticketOf(parent.id)
+    expect(done.integration?.status).toBe('integrated')
+    expect(done.integration?.conflict).toBeUndefined()
+    expect(done.integration?.merged.map((m) => m.number)).toEqual(children.map((c) => c.number).sort((a, b) => a - b))
+    // 此后再合并：阶段一无新并入，正常走主干合并。
+    const result = await service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' })
+    expect(result.merged).toBe(true)
+  })
+
+  it('低-1/低-3 (a)(b)(c) 留置冲突下再调 alflow_merge 不覆盖登记、不 abort 用户解决；旧 aborted decision 项结算；aborted 登记仍允许重新集成', async () => {
+    const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
+      await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    await service.moveTicket({ ticketId: parent.id, to: 'merge', actor: 'main', mainOverrideReason: '用户要求直接进入合并节点（测试）' })
+    const mergeArgs = ['no-ff', { mainOverrideReason: '用户要求合并（测试）' }] as const
+    // (c) aborted 登记 + alflow_merge：没有留置 merge，不被新守卫拦住，仍放行重新集成（再次冲突 → 再次 abort，登记仍为 aborted）。
+    await expect(service.merge(parent.id, ...mergeArgs)).rejects.toMatchObject({ code: 'integration_conflict' })
+    const aborted = await ticketOf(parent.id)
+    expect(aborted.integration?.conflict?.aborted).toBe(true)
+    expect(await mergeHeadOf(aborted.worktree!.path)).toBeUndefined()
+    await expect(service.merge(parent.id, ...mergeArgs)).rejects.toMatchObject({ code: 'integration_conflict', message: expect.stringContaining('重新集成并留置') })
+    expect((await ticketOf(parent.id)).integration?.conflict?.aborted).toBe(true)
+    // worker 重新留置。
+    await service.settleParentDelivery({ localDeviceId: 'device-A' })
+    const held = await ticketOf(parent.id)
+    expect(held.integration?.status).toBe('conflict')
+    expect(held.integration?.conflict?.aborted).toBeFalsy()
+    expect(await mergeHeadOf(held.worktree!.path)).toBeTruthy()
+    // 低-3：aborted 的旧 decision 项已结算，只剩留置冲突这一条活跃，文案不再提「本次合并已中止」。
+    const activeDecisions = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision' && o.state !== 'done' && o.state !== 'failed')
+    expect(activeDecisions).toHaveLength(1)
+    expect(activeDecisions[0]!.reason).not.toContain('本次合并已中止')
+    expect(activeDecisions[0]!.reason).toContain('concludeMerge=true')
+    const superseded = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision' && o.closedReason === 'superseded')
+    expect(superseded.length).toBeGreaterThanOrEqual(1)
+    // (a) 留置 + alflow_merge → conflict，文案指向 concludeMerge；登记不被覆盖、MERGE_HEAD 仍在。
+    await expect(service.merge(parent.id, ...mergeArgs)).rejects.toMatchObject({
+      code: 'integration_conflict',
+      message: expect.stringContaining('请先在父任务上解决'),
+    })
+    const kept = await ticketOf(parent.id)
+    expect(kept.integration?.status).toBe('conflict')
+    expect(kept.integration?.conflict).toMatchObject({ number: children[1]!.number })
+    expect(kept.integration?.conflict?.aborted).toBeFalsy()
+    expect(kept.integration?.deferredReason).toBeUndefined()
+    expect(await mergeHeadOf(kept.worktree!.path)).toBe(await git(repo, ['rev-parse', `refs/heads/${children[1]!.worktree!.branch}`]))
+    // 用户解决并 stage 后再调 alflow_merge：脏检查不会把登记改写成 deferred，更不会 merge --abort 丢掉解决。
+    await writeFile(join(kept.worktree!.path, 'README.md'), 'resolved by user\n')
+    await git(kept.worktree!.path, ['add', 'README.md'])
+    await expect(service.merge(parent.id, ...mergeArgs)).rejects.toMatchObject({ code: 'integration_conflict' })
+    const staged = await ticketOf(parent.id)
+    expect(staged.integration?.status).toBe('conflict')
+    expect(await mergeHeadOf(staged.worktree!.path)).toBeTruthy()
+    expect(await readFile(join(staged.worktree!.path, 'README.md'), 'utf8')).toBe('resolved by user\n')
+    // (b) concludeMerge 成功，之后 alflow_merge 正常走主干合并。
+    const concluded = await service.commitWorktree(parent.id, { message: 'merge: 解决子任务冲突', concludeMerge: true })
+    expect(concluded.commit).toMatch(/^[0-9a-f]{40}$/)
+    expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
+    const result = await service.merge(parent.id, ...mergeArgs)
+    expect(result.merged).toBe(true)
+  })
+
+  it('低-1 恢复：登记已被覆盖成 deferred 但 worktree 仍留置 MERGE_HEAD → alflow_merge 不 abort，按 MERGE_HEAD 反查子任务恢复 conflict 登记', async () => {
+    const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
+      await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
+    })
+    await markDone(children[0]!.id)
+    await markDone(children[1]!.id)
+    await service.moveTicket({ ticketId: parent.id, to: 'merge', actor: 'main', mainOverrideReason: '用户要求直接进入合并节点（测试）' })
+    await expect(service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' })).rejects.toMatchObject({ code: 'integration_conflict' })
+    await service.settleParentDelivery({ localDeviceId: 'device-A' })
+    const held = await ticketOf(parent.id)
+    expect(await mergeHeadOf(held.worktree!.path)).toBeTruthy()
+    // 模拟旧版本陷阱：登记被脏检查覆盖成 deferred、conflict 丢掉。
+    const store = (service as unknown as { store: { update: (fn: (s: { tickets: Ticket[] }) => void) => Promise<void> } }).store
+    await store.update((s) => {
+      const current = s.tickets.find((t) => t.id === parent.id)!
+      current.integration = { ...current.integration!, status: 'deferred', conflict: undefined, deferredReason: '父任务 worktree 有 1 个未提交文件' }
+    })
+    await expect(service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' })).rejects.toMatchObject({
+      code: 'integration_conflict',
+      message: expect.stringContaining('请先在父任务上解决'),
+    })
+    const restored = await ticketOf(parent.id)
+    expect(restored.integration?.status).toBe('conflict')
+    expect(restored.integration?.conflict).toMatchObject({ number: children[1]!.number, branch: children[1]!.worktree!.branch, repositoryId: 'primary' })
+    expect(restored.integration?.merged.map((m) => m.number)).toEqual([children[0]!.number])
+    expect(await mergeHeadOf(restored.worktree!.path)).toBe(await git(repo, ['rev-parse', `refs/heads/${children[1]!.worktree!.branch}`]))
+    await writeFile(join(restored.worktree!.path, 'README.md'), 'resolved\n')
+    const concluded = await service.commitWorktree(parent.id, { message: 'merge: 解决子任务冲突', concludeMerge: true })
+    expect(concluded.commit).toMatch(/^[0-9a-f]{40}$/)
+    expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
+  })
+
+  it('AC-R6-a 父任务执行设备不是本机：child-close / commitWorktree / reparent 都不集成、不推进、不写工作项', async () => {
+    const { parent, children } = await family(2)
+    service.setLocalDeviceId(() => 'dev-A')
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === parent.id)!.executionDeviceId = 'dev-B'
+    })
+    const obligationsBefore = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision').length
+    await markDone(children[0]!.id)
+    await passQa(children[1]!.id)
+    expect((await ticketOf(parent.id)).status).toBe('req-review')
+    expect((await ticketOf(parent.id)).integration).toBeUndefined()
+    expect(await service.advanceParentIfReady(parent.id)).toMatchObject({ ok: false, reason: 'not_execution_device' })
+    // commitWorktree(父) 触发的重算同样被挡。
+    const cwd = (await ticketOf(parent.id)).worktree!.path
+    await writeFile(join(cwd, 'parent.txt'), 'parent\n')
+    await service.commitWorktree(parent.id, { message: 'feat: parent', paths: ['parent.txt'] })
+    expect((await ticketOf(parent.id)).status).toBe('req-review')
+    expect((await ticketOf(parent.id)).integration).toBeUndefined()
+    // 换父 / 解除触发的重算同样被挡。
+    await service.setTicketParent(children[1]!.id, null, 'main')
+    expect((await ticketOf(parent.id)).status).toBe('req-review')
+    expect((await ticketOf(parent.id)).integration).toBeUndefined()
+    // 父任务上没有新增 decision 工作项（子任务自己的流程工作项不计）。
+    expect((await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision')).toHaveLength(obligationsBefore)
+    // 解析器返回 undefined（未启用同步 / 未配对）→ 退化为现状：照旧集成 + 推进。
+    service.setLocalDeviceId(() => undefined)
+    expect((await service.advanceParentIfReady(parent.id)).ok).toBe(true)
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+  })
+
+  it('AC-R6-b 执行设备就是本机：三条路径正常集成 + 推进；resolver 抛错按不过滤处理', async () => {
+    const { parent, children } = await family(2)
+    service.setLocalDeviceId(async () => 'dev-B')
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === parent.id)!.executionDeviceId = 'dev-B'
+    })
+    await markDone(children[0]!.id)
+    await passQa(children[1]!.id)
+    const moved = await ticketOf(parent.id)
+    expect(moved.status).toBe('qa-testing')
+    expect(moved.integration?.status).toBe('integrated')
+    expect(moved.integration?.merged).toHaveLength(2)
+    // 另一张父任务：resolver 抛错 → 不按设备过滤（与 worker 读不到设备身份时一致）。
+    const other = await family(1)
+    service.setLocalDeviceId(() => { throw new Error('identity unavailable') })
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === other.parent.id)!.executionDeviceId = 'dev-Z'
+    })
+    await markDone(other.children[0]!.id)
+    expect((await service.advanceParentIfReady(other.parent.id)).ok).toBe(true)
+    expect((await ticketOf(other.parent.id)).status).toBe('qa-testing')
   })
 })

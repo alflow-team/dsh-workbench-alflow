@@ -318,8 +318,17 @@ const LIST_FILTERS = ['needs_you', 'open', 'waiting_human', 'running'] as const
 const DEFAULT_NAV_WAIT_MS = 5000
 const MAX_NAV_WAIT_MS = 30000
 const DEFAULT_OFFER_TIMEOUT_MS = 1500
-const DEFAULT_NEXT_WAIT_MS = 20000
-const MAX_NEXT_WAIT_MS = 30000
+
+/**
+ * ui.navigate.next 长轮询挂起上限。客户端入口层（client/index.tsx createNavigationRuntime）
+ * 无条件常驻这条走 /api 的长轮询；DSH Desktop 安装官方更新前的 update-tasks lock 会先锁定、
+ * 再 await 排空全部在途 /api 请求，Electron 侧以 10s 为上限——任一时刻只要还有一条长轮询在途，
+ * 排空就必然超时，官方更新报 `task inspection timed out` 永远装不上。
+ * 因此默认值与硬上限都压到 5s（远小于 10s），任何客户端传更大的 waitMs 都在这里被 clamp。
+ * DEFAULT_NAV_WAIT_MS / MAX_NAV_WAIT_MS 是 agent 路径 navigate()（进程内调用，不走 HTTP），不受此约束。
+ */
+export const DEFAULT_NEXT_WAIT_MS = 5000
+export const MAX_NEXT_WAIT_MS = 5000
 const CLIENT_STALE_MS = 60_000
 const NAV_INTENT_TTL_MS = 30_000
 const MAX_SETTLED = 200
@@ -836,7 +845,11 @@ export class AlflowWorkbenchService {
     })
   }
 
-  /** ui.navigate.next：客户端入口层的长轮询。无意图时挂起至 waitMs 后返回 intent:null。 */
+  /**
+   * ui.navigate.next：客户端入口层的长轮询。无意图时挂起至 waitMs 后返回 intent:null。
+   * waitMs 经 clampWait(_, DEFAULT_NEXT_WAIT_MS, 50, MAX_NEXT_WAIT_MS)：上限 5s，保证 DSH Desktop
+   * 官方更新的 update-tasks lock（10s 排空在途 /api）能在期限内等到这条请求返回。
+   */
   async nextNavigation(input: NavigationClientInput): Promise<NavigationNextResult> {
     const clientId = typeof input.clientId === 'string' ? input.clientId.trim() : ''
     if (!clientId) {

@@ -115,7 +115,7 @@ function pathFailure(error: unknown): DocOpenFailure {
 export interface OpenDocInput {
   ticketId?: string
   href: string
-  /** 列表项：提供 kind / bytes / repo / change；RichText 链接没有。 */
+  /** 列表项：提供 kind / bytes / repo / change / availability / reason；RichText 链接没有。 */
   item?: OpenDocItem
   /** 「用默认应用打开」：fetch 成功后不区分 kind，一律系统应用（R8-1）。 */
   forceExternal?: boolean
@@ -132,6 +132,8 @@ export interface OpenDocItem {
   repo?: string
   change?: string
   availability?: string
+  /** #73 G：missing 项的说明（列表徽标 hover 同一句）；缺省「任务作用域内不存在」。 */
+  reason?: string
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   compareVersions,
   readPackageIdentityFromTgz,
   type HotUpdateManager,
+  type HotUpdateNotice,
   type HotUpdateManifest,
 } from './hot-update'
 import { WORKBENCH_VARIANT } from '../variant'
@@ -22,6 +23,53 @@ const DEFAULT_UPDATED_DISPLAY_MS = 12_000
 const MANUAL_CHECK_GAP_MS = 60_000
 const NETWORK_TIMEOUT_MS = 30_000
 const APPLIED_DISPLAY_WINDOW_MS = 120_000
+
+/** 更新类 incident 的 dedupeKey；对账没有未结问题时统一自动关闭。 */
+export const HOT_UPDATE_NOTICE_CODES = [
+  'update_restart_again',
+  'update_dependency_change',
+  'update_staged_corrupt',
+  'update_install_failed',
+] as const
+
+export function hotUpdateIncidentKey(code: HotUpdateNotice['code']): string {
+  return `update:${code}`
+}
+
+/**
+ * 宿主启动入口（#41 §3.3）：先做更新对账，再启动自动更新。对账不受自动更新
+ * 开关影响，任何异常都只变成 incident / 日志，绝不阻塞宿主启动。
+ */
+export async function bootHotUpdates(input: {
+  hotUpdates: Pick<HotUpdateManager, 'reconcileOnStartup'>
+  autoUpdates: Pick<AutoUpdateManager, 'start'>
+  currentVersion: string
+  onNotice: (notice: HotUpdateNotice, version: string | undefined) => Promise<void>
+  clearNotices: () => Promise<void>
+  onIncident: (error: unknown) => Promise<void>
+  log?: (message: string) => void
+  warn?: (message: string) => void
+}): Promise<void> {
+  const log = input.log ?? ((message) => console.log(`[alflow-workbench] ${message}`))
+  const warn = input.warn ?? ((message) => console.warn(`[alflow-workbench] ${message}`))
+  let started = false
+  const start = async () => {
+    if (started) return
+    started = true
+    await input.autoUpdates.start()
+  }
+  try {
+    const report = await input.hotUpdates.reconcileOnStartup({ runningVersion: input.currentVersion, log })
+    if (report.log) log(`启动更新对账：${report.action} · ${report.log}`)
+    if (report.notice) await input.onNotice(report.notice, report.version)
+    else await input.clearNotices()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    warn(`启动更新对账失败（不影响宿主启动）：${message}`)
+    await input.onIncident(error).catch(() => undefined)
+  }
+  await start()
+}
 
 export type AutoUpdatePhase =
   | 'idle'
@@ -447,7 +495,7 @@ export class AutoUpdateManager {
       ...(this.statusValue.summary ? { summary: this.statusValue.summary } : {}),
       ...(this.statusValue.changes?.length ? { changes: this.statusValue.changes } : {}),
       restartRequired: true,
-      error: message || '自动重启没有开始。',
+      error: message || '自动重启没有开始，请完整退出 DSH 后重新打开。',
     })
     return this.status()
   }

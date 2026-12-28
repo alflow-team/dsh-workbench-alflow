@@ -1,0 +1,464 @@
+{
+  "templateId": "req-flow",
+  "name": "需求交付流程",
+  "description": "需求票的交付段：评审 → 设计 → 开发 → 审查 → 测试 → 用户验收 → 合并 → 待发版。不含上线段；上线由发版流程（release-flow）统一装车。",
+  "version": "1",
+  "steps": [
+    {
+      "action": "评审需求文档，评估业务价值和实现成本，确认产品方案，输出最终 PRD",
+      "agentPrompt": "你是一个产品经理。职责：1) 评审需求完整性和可行性 2) 评估业务价值和实现成本 3) 确认产品方案和验收标准 4) 输出最终版 PRD 文档。请输出评审结论和 PRD。",
+      "assigneeRole": "product_manager",
+      "color": "#4f6ef7",
+      "constraints": [
+        "需要 PRD 文档",
+        "需要明确验收标准"
+      ],
+      "description": "评估需求的完整性和可行性，输出评审通过的 PRD 与验收标准。",
+      "id": "req-review",
+      "isStart": true,
+      "name": "需求评审",
+      "timeoutMinutes": 1440,
+      "title": "需求评审",
+      "transitionConditions": "PRD 已完成评审、验收标准明确时流转；纯后端需求可直接到后端开发；小改动可免设计直接到前端开发。",
+      "x": 40,
+      "y": 40
+    },
+    {
+      "action": "根据 PRD 设计交互流程、UI 视觉稿、高保真原型，输出设计文档",
+      "agentPrompt": "你是一个 UI/UX 设计师。职责：1) 根据 PRD 设计交互流程 2) 设计 UI 视觉稿 3) 制作高保真原型 4) 输出设计规范文档。请输出设计稿链接或附件。",
+      "assigneeRole": "ui_designer",
+      "color": "#8b5cf6",
+      "constraints": [
+        "需要 PRD 文档",
+        "需要设计工具产出"
+      ],
+      "description": "根据 PRD 设计交互流程、视觉稿与设计规范。",
+      "id": "ui-design",
+      "independent": true,
+      "name": "UI/UX 设计",
+      "timeoutMinutes": 2880,
+      "title": "UI/UX 设计",
+      "transitionConditions": "设计稿已完成并通过产品经理确认时流转到开发；发现需求缺口时打回需求评审。",
+      "x": 332,
+      "y": 224
+    },
+    {
+      "action": "根据 PRD 和设计稿进行前端开发，包括页面结构、样式、交互逻辑，输出前端代码",
+      "agentPrompt": "你是一个前端开发工程师。职责：1) 根据设计稿和 PRD 开发前端页面 2) 实现交互逻辑 3) 确保响应式适配 4) 输出可运行的代码。请输出代码和部署说明。",
+      "assigneeRole": "developer",
+      "color": "#1a7f37",
+      "constraints": [
+        "需要 PRD 文档",
+        "需要设计稿"
+      ],
+      "description": "根据设计稿和 PRD 进行前端开发。",
+      "id": "dev-frontend",
+      "independent": true,
+      "name": "前端开发",
+      "timeoutMinutes": 4320,
+      "title": "前端开发",
+      "transitionConditions": "前端代码已完成开发、自测通过且代码已提交时流转到代码审查。",
+      "x": 624,
+      "y": 132
+    },
+    {
+      "action": "根据 PRD 设计数据模型、开发 API 接口、实现业务逻辑，输出后端代码和 API 文档",
+      "agentPrompt": "你是一个后端开发工程师。职责：1) 根据 PRD 设计数据模型 2) 开发 API 接口 3) 实现核心业务逻辑 4) 输出 API 文档。请输出代码和 API 文档。",
+      "assigneeRole": "developer",
+      "color": "#0969da",
+      "constraints": [
+        "需要 PRD 文档"
+      ],
+      "description": "根据 PRD 进行后端开发和 API 设计。",
+      "id": "dev-backend",
+      "independent": true,
+      "name": "后端开发",
+      "timeoutMinutes": 4320,
+      "title": "后端开发",
+      "transitionConditions": "后端 API 已完成开发、自测通过且代码已提交时流转到代码审查。",
+      "x": 624,
+      "y": 316
+    },
+    {
+      "action": "审查代码质量、架构设计、安全性，确保代码符合团队规范",
+      "agentPrompt": "你是一个代码审查工程师。职责：1) 审查代码质量和架构设计 2) 检查安全漏洞 3) 确保代码符合规范 4) 输出审查意见。请输出审查报告。",
+      "assigneeRole": "code_reviewer",
+      "color": "#d4a72c",
+      "constraints": [
+        "需要代码完成"
+      ],
+      "description": "对前后端代码进行审查；质量门不可跳过。",
+      "gate": true,
+      "id": "code-review",
+      "name": "代码审查",
+      "timeoutMinutes": 1440,
+      "title": "代码审查",
+      "transitionConditions": "审查通过进入安全审查；不通过按原因打回开发 / 设计 / 需求评审。",
+      "x": 916,
+      "y": 224
+    },
+    {
+      "action": "检查依赖漏洞与权限边界，输出安全审查报告",
+      "agentPrompt": "你是一个安全审查工程师。职责：检查依赖漏洞、权限边界与密钥使用，输出安全审查报告；存在安全阻断项时判定 fail 并说明修复要求。",
+      "assigneeRole": "tester",
+      "color": "#4f6ef7",
+      "constraints": [
+        "需要代码完成"
+      ],
+      "critical": true,
+      "description": "检查依赖漏洞与权限边界，输出安全审查报告。",
+      "evidence": "review",
+      "gate": true,
+      "id": "security-review",
+      "independent": true,
+      "name": "安全审查",
+      "skippable": false,
+      "timeoutMinutes": 1440,
+      "title": "安全审查",
+      "transitionConditions": "无安全阻断项进入功能测试；有阻断项打回代码审查。",
+      "x": 1208,
+      "y": 224
+    },
+    {
+      "action": "在分支验收环境中执行功能测试并输出报告，失败时退回开发修复",
+      "agentPrompt": "本节点产出：针对当前分支 commit 的功能测试报告。工作台会自动启动独立预览环境；环境未就绪时用 alflow_deploy_preview 或 alflow_env_status 处理，不要新增部署阶段，更不得要求先合并到 main。修复产生新 commit 后必须重新部署预览并回归。",
+      "assigneeRole": "tester",
+      "color": "#bf3989",
+      "constraints": [
+        "存在当前分支 HEAD 的验收预览",
+        "测试报告绑定当前预览 commit"
+      ],
+      "description": "在分支验收环境中执行功能测试；结论绑定具体 commit 和预览运行。",
+      "evidence": "qa",
+      "gate": true,
+      "id": "qa-testing",
+      "independent": true,
+      "name": "质量验收",
+      "requiresPreview": true,
+      "requiresWorktree": true,
+      "skippable": false,
+      "timeoutMinutes": 2880,
+      "title": "质量验收",
+      "transitionConditions": "所有功能测试针对当前预览 commit 通过且无严重缺陷时进入用户验收。",
+      "x": 1500,
+      "y": 224
+    },
+    {
+      "action": "等待用户在任务详情里选择验收通过 / 不通过；Agent 不得代签",
+      "agentPrompt": "本节点只等待用户操作，不派发子代理。用户确认的是当前预览 commit；后续任何新 commit 都会使确认失效。",
+      "approvalBy": "user",
+      "approvalKind": "acceptance",
+      "color": "#8250df",
+      "constraints": [
+        "当前预览 commit 功能测试已通过",
+        "用户本人确认"
+      ],
+      "description": "功能测试通过后等待用户确认；确认和打回都由用户本人操作，并绑定当前预览 commit。",
+      "gate": true,
+      "id": "user-acceptance",
+      "name": "用户验收",
+      "requiresPreview": true,
+      "skippable": false,
+      "timeoutMinutes": 2880,
+      "title": "待用户验收",
+      "transitionConditions": "用户通过后进入代码合并；不通过按原因打回开发或需求 / 设计节点。",
+      "x": 1792,
+      "y": 224
+    },
+    {
+      "action": "确认当前 HEAD 与用户 accepted commit 一致，先 alflow_merge_check（ok=true）再 alflow_merge 合入并推送；禁止提前合并",
+      "agentPrompt": "只有用户已确认且当前分支 HEAD 与 accepted commit 一致的版本才能合并。合并前必须调用 alflow_merge_check；禁止绕过门禁、直接 git merge/push 或替用户确认。",
+      "assigneeRole": "developer",
+      "color": "#6e7781",
+      "constraints": [
+        "用户已确认当前预览 commit",
+        "功能测试与构建产物对应该 commit"
+      ],
+      "deploymentScope": "main",
+      "description": "用户确认当前 commit 后，把该版本合入 main 并推送 origin/main；合并是不可逆收口点。",
+      "evidence": "merge",
+      "id": "merge",
+      "name": "代码合并",
+      "opens_pr": true,
+      "requiresAcceptedCommit": true,
+      "requiresWorktree": true,
+      "skippable": false,
+      "timeoutMinutes": 1440,
+      "title": "代码合并",
+      "transitionConditions": "已提交的验收 commit 无冲突合入并推送 origin/main 后进入待发版。",
+      "x": 2084,
+      "y": 224
+    },
+    {
+      "action": "等待发版票装车；发版上线后由发版回写工具写成「已上线 + 版本号」并迁 done；永不发布的票由 main 迁 done 并写「未发布」",
+      "agentPrompt": "本节点不派发子代理。发版上线后由 main 调用发版回写工具写入完成方式与版本号并迁 done。",
+      "awaitingRelease": true,
+      "color": "#9a6700",
+      "constraints": [
+        "代码已合入 main",
+        "完成方式必须写版本号（已上线）或明确写「未发布」"
+      ],
+      "description": "需求票已合入 main，等待某一班发版车装车。非终态：本节点没有节点出边，只能迁 done / cancelled / blocked。",
+      "id": "pending-release",
+      "name": "待发版",
+      "timeoutMinutes": 10080,
+      "title": "待发版",
+      "transitionConditions": "发版票上线并通过正式环境验证后回写「已上线（版本号）」；确定不发布的票写「未发布」后迁 done。",
+      "x": 2376,
+      "y": 224
+    }
+  ],
+  "edges": [
+    {
+      "from": "req-review",
+      "id": "req-review-ui-design",
+      "kind": "forward",
+      "label": "需求评审通过",
+      "rules": "PRD 完整且经过评审、验收标准明确、业务价值与实现成本已评估。",
+      "to": "ui-design"
+    },
+    {
+      "from": "req-review",
+      "id": "req-review-dev-backend",
+      "kind": "forward",
+      "label": "需求评审通过（直接后端）",
+      "rules": "评审通过且本任务为纯后端需求，不需要前端设计 / 开发。",
+      "to": "dev-backend"
+    },
+    {
+      "from": "req-review",
+      "id": "req-review-dev-frontend",
+      "kind": "forward",
+      "label": "需求明确，免设计（小改动）",
+      "rules": "需求清晰、改动范围小、不涉及界面 / 交互改版时跳过设计直接开发。",
+      "to": "dev-frontend"
+    },
+    {
+      "from": "ui-design",
+      "id": "ui-design-dev-frontend",
+      "kind": "forward",
+      "label": "设计定稿",
+      "rules": "交互原型、视觉稿与设计规范均已完成并通过产品经理确认。",
+      "to": "dev-frontend"
+    },
+    {
+      "from": "ui-design",
+      "id": "ui-design-dev-backend",
+      "kind": "forward",
+      "label": "设计定稿（后端）",
+      "rules": "数据模型与 API 设计已明确。",
+      "to": "dev-backend"
+    },
+    {
+      "from": "ui-design",
+      "id": "ui-design-req-review",
+      "kind": "reject",
+      "label": "需求调整",
+      "rules": "设计过程中发现需求不完整 / 冲突、成本远超预期或需补充验收标准。",
+      "to": "req-review"
+    },
+    {
+      "from": "dev-frontend",
+      "id": "dev-frontend-code-review",
+      "kind": "forward",
+      "label": "前端开发完成",
+      "rules": "页面结构与交互逻辑已实现、已自测、代码已提交。",
+      "to": "code-review"
+    },
+    {
+      "from": "dev-backend",
+      "id": "dev-backend-code-review",
+      "kind": "forward",
+      "label": "后端开发完成",
+      "rules": "API / 数据模型 / 业务逻辑已实现、已自测、代码已提交、API 文档已输出。",
+      "to": "code-review"
+    },
+    {
+      "from": "dev-frontend",
+      "id": "dev-frontend-ui-design",
+      "kind": "reject",
+      "label": "实现发现设计不可行",
+      "rules": "设计稿不可行、交互冲突或技术约束导致设计必须调整。",
+      "to": "ui-design"
+    },
+    {
+      "from": "dev-backend",
+      "id": "dev-backend-ui-design",
+      "kind": "reject",
+      "label": "实现发现设计不可行",
+      "rules": "数据模型 / API 设计不可行或与设计稿冲突。",
+      "to": "ui-design"
+    },
+    {
+      "from": "dev-frontend",
+      "id": "dev-frontend-req-review",
+      "kind": "reject",
+      "label": "实现发现需求缺口",
+      "rules": "需求不完整、验收标准缺失或与需求文档冲突。",
+      "to": "req-review"
+    },
+    {
+      "from": "dev-backend",
+      "id": "dev-backend-req-review",
+      "kind": "reject",
+      "label": "实现发现需求缺口",
+      "rules": "需求不完整、验收标准缺失或与需求文档冲突。",
+      "to": "req-review"
+    },
+    {
+      "from": "code-review",
+      "id": "code-review-security-review",
+      "kind": "forward",
+      "label": "代码审查通过，进入安全审查",
+      "rules": "代码审查通过，无重大质量与安全问题。",
+      "to": "security-review"
+    },
+    {
+      "from": "code-review",
+      "id": "code-review-dev-frontend",
+      "kind": "reject",
+      "label": "前端驳回",
+      "rules": "审查结论 fail：前端代码存在质量问题、安全漏洞或不符合规范。",
+      "to": "dev-frontend"
+    },
+    {
+      "from": "code-review",
+      "id": "code-review-dev-backend",
+      "kind": "reject",
+      "label": "后端驳回",
+      "rules": "审查结论 fail：后端代码存在质量问题、安全漏洞或不符合规范。",
+      "to": "dev-backend"
+    },
+    {
+      "from": "code-review",
+      "id": "code-review-ui-design",
+      "kind": "reject",
+      "label": "设计驳回（退回 UI/UX）",
+      "rules": "审查发现需要重做 UI 设计或入口设计。",
+      "to": "ui-design"
+    },
+    {
+      "from": "code-review",
+      "id": "code-review-req-review",
+      "kind": "reject",
+      "label": "需求理解偏差",
+      "rules": "实现与需求 / 验收标准不一致，需要重新确认需求。",
+      "to": "req-review"
+    },
+    {
+      "from": "security-review",
+      "id": "security-review-qa-testing",
+      "kind": "forward",
+      "label": "安全审查通过",
+      "rules": "依赖、权限边界和密钥检查无安全阻断项。",
+      "to": "qa-testing"
+    },
+    {
+      "from": "security-review",
+      "id": "security-review-code-review",
+      "kind": "reject",
+      "label": "安全审查不通过，退回代码审查",
+      "rules": "存在安全阻断项，退回代码审查安排修复后重新审查。",
+      "to": "code-review"
+    },
+    {
+      "from": "qa-testing",
+      "id": "qa-testing-user-acceptance",
+      "kind": "forward",
+      "label": "功能测试通过，待用户验收",
+      "rules": "功能测试已针对当前预览 commit 全部通过并输出报告。",
+      "to": "user-acceptance"
+    },
+    {
+      "from": "qa-testing",
+      "id": "qa-testing-code-review",
+      "kind": "reject",
+      "label": "测试不通过打回",
+      "rules": "存在未修复缺陷、验收不通过，或回归清单中依赖功能被本次改动破坏。",
+      "to": "code-review"
+    },
+    {
+      "from": "qa-testing",
+      "id": "qa-testing-ui-design",
+      "kind": "reject",
+      "label": "测试发现设计/体验问题",
+      "rules": "功能可用但设计 / 交互 / 视觉不达标，需要重做设计。",
+      "to": "ui-design"
+    },
+    {
+      "from": "qa-testing",
+      "id": "qa-testing-req-review",
+      "kind": "reject",
+      "label": "测试发现需求缺口",
+      "rules": "需求缺失、验收标准不清或与 PRD 冲突。",
+      "to": "req-review"
+    },
+    {
+      "from": "user-acceptance",
+      "id": "user-acceptance-merge",
+      "kind": "forward",
+      "label": "用户验收通过，允许合并",
+      "rules": "用户本人已确认当前预览 commit 通过。",
+      "to": "merge"
+    },
+    {
+      "from": "user-acceptance",
+      "id": "user-acceptance-dev-backend",
+      "kind": "reject",
+      "label": "验收不通过，打回开发修复",
+      "rules": "功能或缺陷问题需要在同一工单分支修复。",
+      "to": "dev-backend"
+    },
+    {
+      "from": "user-acceptance",
+      "id": "user-acceptance-dev-frontend",
+      "kind": "reject",
+      "label": "验收不通过，前端修复",
+      "rules": "前端实现或交互缺陷需要在同一工单分支修复。",
+      "to": "dev-frontend"
+    },
+    {
+      "from": "user-acceptance",
+      "id": "user-acceptance-ui-design",
+      "kind": "reject",
+      "label": "验收不通过，设计/体验问题",
+      "rules": "原因是设计 / 交互 / 视觉体验问题，需要重做设计。",
+      "to": "ui-design"
+    },
+    {
+      "from": "user-acceptance",
+      "id": "user-acceptance-req-review",
+      "kind": "reject",
+      "label": "验收不通过，需求变更",
+      "rules": "原因是需求 / 范围变更，需要重新评审。",
+      "to": "req-review"
+    },
+    {
+      "from": "merge",
+      "id": "merge-pending-release",
+      "kind": "forward",
+      "label": "已合入 main，进入待发版",
+      "rules": "验收 commit 已无冲突合入并推送 origin/main；本票不再自行部署，等待发版票装车。",
+      "to": "pending-release"
+    },
+    {
+      "from": "merge",
+      "id": "merge-code-review",
+      "kind": "reject",
+      "label": "合并冲突/需要修复",
+      "rules": "合并时发现冲突、编译失败或需要代码修复。",
+      "to": "code-review"
+    }
+  ],
+  "completionModes": [
+    {
+      "id": "released",
+      "name": "已上线",
+      "requiresVersion": true
+    },
+    {
+      "id": "unreleased",
+      "name": "未发布"
+    }
+  ]
+}

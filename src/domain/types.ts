@@ -1,5 +1,6 @@
 // AlFlow 个人版领域类型。
 // 任务状态 = workflow 节点 id（或系统态），不硬编码状态名。
+import { cleanDocPath } from './doc-links'
 
 export type Priority = 'urgent' | 'high' | 'medium' | 'low' | 'none'
 export type Status = string
@@ -198,7 +199,16 @@ export interface WorkflowDef {
   edges: WorkflowEdge[]
   /** 本流程声明的完成方式；缺省 = 不接受完成方式。 */
   completionModes?: CompletionModeDef[]
+  /**
+   * L-S6：流程类别的显式标记。只有 `kind: 'release'` 的流程算「发版流程」——
+   * 用它建票 / 迁入时会把 `releaseTicket: true` 快照到票上；普通流程（哪怕含待发版 /
+   * 发布审批节点，例如 req-flow / software-dev-standard）不算。不改节点 / 边语义。
+   */
+  kind?: WorkflowKind
 }
+
+/** 流程类别（显式标记）：目前只有 'release' = 发版流程。 */
+export type WorkflowKind = 'release'
 
 export interface Project {
   id: string
@@ -437,6 +447,17 @@ export type RoundState =
   | 'superseded'
   | 'settled'
 
+/** #40：把真实子会话挂到当前轮（adoptNodeChildSession*）的结果。 */
+export type NodeChildAdoptionOutcome =
+  | 'adopted'
+  | 'already'
+  | 'not_current'
+  | 'bound_alive'
+  | 'name_mismatch'
+  /** #40 R1：无父会话时同一 agentName 命中多张票（跨项目同号）→ 不猜，不改绑。 */
+  | 'ambiguous'
+  | 'short_name'
+
 export interface NodeSessionRef {
   agentName: string
   sessionId: string
@@ -454,6 +475,11 @@ export interface NodeSessionRef {
   stuckReason?: string
   /** 已派发但还没绑定真实 session id（bindPending=true 时 sessionId 应为空）。 */
   bindPending?: boolean
+  /**
+   * #40：被纠正过的旧绑定 id（审计用，只追加不改写；缺省 = 无）。
+   * 旧版本插件读到多出的字段直接忽略；不参与任何权限 / 结算判定。
+   */
+  sessionAliases?: string[]
   /** 宿主已自动重派过这个占位轮次的时间；防止启动/定时修复反复创建子代理。 */
   hostDispatchAttemptedAt?: number
   /** 宿主自动重派失败原因，供详情与 main 队列展示。 */
@@ -992,6 +1018,39 @@ export interface TicketReleaseRecord {
   at: number
 }
 
+/** #102：发版事实对账结果（宿主演生；只读校验、只告警，不参与任何拒绝判定）。 */
+export interface TicketReleaseVerification {
+  /** 票面期望版本（completion.version / releaseRecord.version / 标题里的版本号）。 */
+  expectedVersion?: string
+  /** 公网事实源观测到的版本。 */
+  observedVersion?: string
+  /** 公网事实源观测到的 sha256（插件 update.json / 站点版本接口的 commit / sha）。 */
+  observedSha?: string
+  /** 最近一次版本匹配的时间（mismatch 时不写）。 */
+  matchedAt?: number
+  /** 观测版本与期望版本不一致。 */
+  mismatch?: boolean
+  checkedAt?: number
+  /** 事实源：update.json URL 或站点版本接口 URL / docs-only。 */
+  source?: string
+  /** 无法比对 / 检查失败的原因（只告警）。 */
+  detail?: string
+  /** 文档票（无 update.json）— 跳过版本比对。 */
+  docsOnly?: boolean
+  /** 版本匹配后自动 record_release 的时间。 */
+  autoRecordedAt?: number
+  autoRecordError?: string
+}
+
+/** #102：`record_release` / `move_ticket` 返回里的持久化回读提示（仅提示，不阻塞返回）。 */
+export interface PersistCheckHint {
+  afterMs: number
+  ticketId: string
+  expectedStatus: string
+  /** #102 审查 M1：本次写入前的状态；回读既不是 expected 也不是 from 时，票已被更新的合法流转推进（不重放、不告警）。 */
+  fromStatus?: string
+}
+
 /**
  * #30 父任务集成记录：子任务分支逐个 `git merge --no-ff` 并入父任务分支的结果（只写在父任务上）。
  * - deferred：父任务 worktree 有已跟踪改动，等提交 / 丢弃后重算；或本机没有仓库 / worktree（同步的第二台设备）；
@@ -1004,7 +1063,8 @@ export interface TicketIntegration {
   merged: Array<{ ticketId: string; number: number; branch: string; commit: string; at: number; repositoryId?: string }>
   skipped: Array<{ ticketId: string; number: number; reason: string }>
   /** 冲突所在仓库：primary = 主仓库；缺省（旧记录）按主仓库处理。 */
-  conflict?: { ticketId: string; number: number; branch: string; files: string[]; at: number; repositoryId?: string }
+  conflict?: { ticketId: string; number: number; branch: string; files: string[]; at: number; repositoryId?: string; aborted?: boolean }
+  /** conflict.aborted（#43 QA-2）：alflow_merge 阶段一冲突后已 `git merge --abort`、主干不变；与「留置冲突」区分——宿主下次推进会重新集成并留置，此时还没有可供 concludeMerge 的进行中 merge。 */
   deferredReason?: string
   head?: string
   /**
@@ -1036,6 +1096,15 @@ export interface Ticket {
   completion?: TicketCompletion
   /** 发布记录：版本号 + 发版票 id + 时间；与完成方式无关，任何票都能写。 */
   releaseRecord?: TicketReleaseRecord
+  /**
+   * L-S6：发版票身份（显式标记）。建票 / 换流程时按流程的 `kind === 'release'` 快照；
+   * 只有它为 true 的票才能当 alflow_record_release 的发版票（老票不回迁）。
+   */
+  releaseTicket?: boolean
+  /** 发布记录历史（#24 FR-10.1）：最新在前，最多 20 条；releaseRecord 仍是最新一条。 */
+  releaseRecords?: TicketReleaseRecord[]
+  /** #102：发版事实对账结果（宿主演生，只读校验）。 */
+  releaseVerification?: TicketReleaseVerification
   agentOutput?: string
   labels: string[]
   /** 任务编排会话 id。 */
@@ -1287,7 +1356,7 @@ export interface Activity {
   outputs?: string[]
 }
 
-/** 节点声明产出的收敛规则：最多 50 条、每条 ≤1024 字，去空去重。 */
+/** 节点声明产出的收敛规则：最多 50 条、每条 ≤1024 字，去空去重；路径先过 #73 C 清洗（去说明文字 / 引号 / 分支前缀）。 */
 export const RESULT_OUTPUTS_MAX = 50
 export const RESULT_OUTPUT_LENGTH_MAX = 1024
 
@@ -1297,7 +1366,7 @@ export function normalizeResultOutputs(outputs: unknown): string[] | undefined {
   const seen = new Set<string>()
   for (const item of outputs) {
     if (typeof item !== 'string') continue
-    const text = item.trim().slice(0, RESULT_OUTPUT_LENGTH_MAX)
+    const text = cleanDocPath(item).slice(0, RESULT_OUTPUT_LENGTH_MAX)
     if (!text || seen.has(text)) continue
     seen.add(text)
     out.push(text)

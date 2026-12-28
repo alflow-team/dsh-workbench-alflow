@@ -19,7 +19,7 @@ export const EXEC_BADGE_STYLE: Record<TicketExecutionKind, { color: string; bg: 
 const OPEN_DELAY = 120
 const CLOSE_DELAY = 160
 const TOOLTIP_WIDTH = 288
-const TOOLTIP_ESTIMATED_HEIGHT = 180
+const VIEWPORT_MARGIN = 8
 
 export const statusOpenLabel = (kind: TicketExecutionKind): string =>
   kind === 'waiting_feedback'
@@ -32,6 +32,17 @@ export const statusOpenLabel = (kind: TicketExecutionKind): string =>
           ? '打开父任务'
           : '打开任务'
 
+/** 浮层垂直位置：优先放下方，放不下就翻到上方；始终夹在视口内（top ≥ 8）。 */
+export function tooltipTop(anchor: { top: number; bottom: number }, height: number, viewportHeight: number): number {
+  const below = anchor.bottom + 6 + height <= viewportHeight - VIEWPORT_MARGIN
+  return below ? anchor.bottom + 6 : Math.max(VIEWPORT_MARGIN, anchor.top - 6 - height)
+}
+
+/** 浮层水平位置：左对齐锚点，但不超出右边界 / 左边界。 */
+export function tooltipLeft(anchorLeft: number, viewportWidth: number): number {
+  return Math.max(VIEWPORT_MARGIN, Math.min(anchorLeft, viewportWidth - TOOLTIP_WIDTH - VIEWPORT_MARGIN))
+}
+
 export function StatusBadge(props: {
   badge: TicketExecutionBadge
   children?: ReactNode
@@ -43,8 +54,10 @@ export function StatusBadge(props: {
   const { badge, children, onOpen, openLabel = '打开任务', block, maxWidth } = props
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+  const [anchor, setAnchor] = useState<{ top: number; bottom: number; left: number } | null>(null)
   const [portalRoot, setPortalRoot] = useState<HTMLElement | null>(null)
   const ref = useRef<HTMLSpanElement>(null)
+  const tipRef = useRef<HTMLDivElement>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const style = EXEC_BADGE_STYLE[badge.kind]
   const detail = usefulStatusDetail(badge)
@@ -56,10 +69,10 @@ export function StatusBadge(props: {
     timer.current = setTimeout(() => {
       const rect = ref.current?.getBoundingClientRect()
       if (!rect) return
-      const top = rect.bottom + 6 + TOOLTIP_ESTIMATED_HEIGHT > window.innerHeight
-        ? Math.max(8, rect.top - TOOLTIP_ESTIMATED_HEIGHT - 6)
-        : rect.bottom + 6
-      setPos({ top, left: Math.max(8, Math.min(rect.left, window.innerWidth - TOOLTIP_WIDTH - 8)) })
+      const left = tooltipLeft(rect.left, window.innerWidth)
+      setAnchor({ top: rect.top, bottom: rect.bottom, left })
+      // 先放在锚点下方；渲染后按实际高度校正（#85：子任务全量清单会变高，不能再用固定 180 估算）。
+      setPos({ top: rect.bottom + 6, left })
       // .af 的 CSS 变量只在工作台根节点里定义；挂到 body 会变成透明背景。
       setPortalRoot((ref.current?.closest('.af') as HTMLElement | null) ?? document.body)
       setOpen(true)
@@ -70,6 +83,17 @@ export function StatusBadge(props: {
     timer.current = setTimeout(() => setOpen(false), CLOSE_DELAY)
   }
   useEffect(() => () => clearTimeout(timer.current), [])
+  // 浮层渲染后按实际高度（受 maxHeight 约束）决定放下方还是上方，并夹在视口内。
+  // 不用依赖数组：子任务运行状态刷新 / 清单变高时也会重新校正位置。
+  useEffect(() => {
+    if (!open || !anchor) return
+    const height = tipRef.current?.offsetHeight ?? 0
+    if (!height) return
+    const top = tooltipTop(anchor, height, window.innerHeight)
+    setPos((previous) => (previous && previous.top === top && previous.left === anchor.left
+      ? previous
+      : { top, left: anchor.left }))
+  })
 
   const pill = block ? (
     <span
@@ -132,6 +156,8 @@ export function StatusBadge(props: {
         pos &&
         createPortal(
           <div
+            ref={tipRef}
+            data-alflow-status-tooltip
             onClick={(event) => event.stopPropagation()}
             onMouseEnter={enter}
             onMouseLeave={leave}
@@ -142,7 +168,9 @@ export function StatusBadge(props: {
               zIndex: 10000,
               width: TOOLTIP_WIDTH,
               maxWidth: 'calc(100vw - 16px)',
-              maxHeight: TOOLTIP_ESTIMATED_HEIGHT,
+              maxHeight: 'calc(100vh - 16px)',
+              display: 'flex',
+              flexDirection: 'column',
               overflow: 'hidden',
               background: 'var(--af-surface, #ffffff)',
               color: 'var(--af-text, #0f1115)',
@@ -154,7 +182,7 @@ export function StatusBadge(props: {
               lineHeight: 1.45,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4, flexShrink: 0 }}>
               <span style={{ width: 8, height: 8, borderRadius: 4, background: style.color, flexShrink: 0 }} />
               <strong>{badge.label}</strong>
             </div>
@@ -163,6 +191,7 @@ export function StatusBadge(props: {
                 style={{
                   opacity: 0.75,
                   overflow: 'hidden',
+                  flexShrink: 0,
                   overflowWrap: 'anywhere',
                   display: '-webkit-box',
                   WebkitLineClamp: 3,
@@ -173,10 +202,24 @@ export function StatusBadge(props: {
               </div>
             )}
             {children !== undefined && children !== null && (
-              <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--af-border-soft)' }}>{children}</div>
+              <div
+                data-alflow-status-tooltip-children
+                style={{
+                  marginTop: 6,
+                  paddingTop: 6,
+                  borderTop: '1px solid var(--af-border-soft)',
+                  flex: '0 1 auto',
+                  minHeight: 0,
+                  maxHeight: 'min(50vh, 320px)',
+                  overflowY: 'auto',
+                  overscrollBehavior: 'contain',
+                }}
+              >
+                {children}
+              </div>
             )}
             {onOpen && (
-              <div style={{ marginTop: 6 }}>
+              <div style={{ marginTop: 6, flexShrink: 0 }}>
                 <span
                   style={{ color: 'var(--af-accent)', cursor: 'pointer' }}
                   onClick={() => {

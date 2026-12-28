@@ -54,7 +54,7 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-sub' })
   projectId = project.id
-  await service.setMainSession(projectId, 'main-1')
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set())
 })

@@ -773,3 +773,26 @@ describe('P0-3 alflow_commit_worktree：节点子代理在所属 worktree 提交
     expect(after.nodeSessions?.['dev-backend']).toMatchObject({ state: 'settled', resultSource: 'node', resultStatus: 'completed' })
   })
 })
+
+describe('#41 B2 非当前节点派发（工具层）', () => {
+
+  it('#41 AC-B2-1 工具层：票不在该节点时 alflow_dispatch 返回 node_not_current，而不是 queued；force 同样', async () => {
+    const ticket = await ticketAt('#41 非当前节点派发', 'user-acceptance')
+    const before = (await service.read()).state.obligations?.length ?? 0
+    const tools = new FakeTools()
+    registerAlflowTools(tools, service, new Set(['main-1']), undefined, { hostRunsWorkQueue: true })
+    const dispatch = tools.registered.get('alflow_dispatch')!
+    for (const force of [false, true]) {
+      const result = await dispatch.execute(
+        { ticketId: ticket.id, nodeId: 'dev-backend', extraBrief: '补一段', force },
+        exec(),
+      )
+      const text = JSON.stringify(result)
+      expect(text).toContain('node_not_current')
+      expect(text).toContain('user-acceptance')
+      expect(text).toContain('alflow_move_ticket')
+      expect(text).not.toContain('"queued":true')
+    }
+    expect((await service.read()).state.obligations).toHaveLength(before)
+  })
+})

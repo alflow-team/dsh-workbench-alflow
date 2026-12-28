@@ -70,8 +70,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  // 宿主的异步灌模板 / 记账可能在 rm 的同时往 hostRoot 里写文件（Linux CI 上偶发 ENOTEMPTY）→
+  // fs.rm 的 maxRetries 会对 ENOTEMPTY 线性退避重试。
   await rm(dir, { recursive: true, force: true })
-  await rm(hostRoot, { recursive: true, force: true })
+  await rm(hostRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
 
 describe('util.resolvePath：绝对路径的密钥文件名规则', () => {

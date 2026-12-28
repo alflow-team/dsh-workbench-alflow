@@ -372,6 +372,25 @@ export interface ModeStatusView {
   }>
 }
 
+/** #102 · C（PRD D4）：执行记录里一轮的状态标签配色——终态票一律中性色，非终态票保持原配色。 */
+export function roundStatusColor(input: {
+  ticketStatus: string
+  isStuck: boolean
+  isSuperseded: boolean
+  isInterrupted: boolean
+  isStopped: boolean
+  isRunning: boolean
+  isUnbound: boolean
+  isRecordOnly: boolean
+}): string {
+  if (input.ticketStatus === 'done' || input.ticketStatus === 'cancelled') return 'var(--af-text-2)'
+  if (input.isStuck) return 'var(--af-danger)'
+  if (input.isSuperseded || input.isInterrupted || input.isStopped) return 'var(--af-warn)'
+  if (input.isRunning || input.isUnbound) return 'var(--af-accent)'
+  if (input.isRecordOnly) return 'var(--af-text-2)'
+  return 'var(--af-ok)'
+}
+
 /** 该票有没结束的轮次（含还没绑定会话的）：用来决定要不要轮询 liveNodes，真正在不在跑看 liveNodes 的 running。 */
 export function hasRunningNode(ticket: Ticket): boolean {
   return Object.values(ticket.nodeSessions ?? {}).some(
@@ -546,7 +565,7 @@ export function boardColumns(tickets: Ticket[], workflows: WorkflowDef[], projec
   const cols: string[] = []
   // 看板按流程切换：列只来自所选流程的模板 + 这套流程上的票快照，不同流程的列不混在一起（#18）。
   const selected = workflowId ?? resolveFlowTemplateId(project, workflows)
-  const sources = ticketsOfWorkflow(tickets, selected).map((t) => t.workflowSteps)
+  const sources = ticketsOfWorkflow(tickets, selected, project, workflows).map((t) => t.workflowSteps)
   // 始终并入所选模板的节点：模板改版后新列立即出现（NFR-WF-4），老票保留自己的快照不受影响。
   const wf = workflows.find((w) => w.templateId === selected) ?? (workflowId ? undefined : workflows[0])
   if (wf) sources.unshift(wf.steps)
@@ -559,10 +578,22 @@ export function boardColumns(tickets: Ticket[], workflows: WorkflowDef[], projec
   return [...cols, ...SYSTEM_COLUMNS.filter((c) => !cols.includes(c))]
 }
 
-/** 这套流程上的票（老票没有 workflowId 时不排除）。 */
-export function ticketsOfWorkflow(tickets: Ticket[], workflowId: string): Ticket[] {
+/**
+ * 这套流程上的票（#24 FR-12）。有 workflowId 的票按 workflowId 匹配；
+ * 无 workflowId 的老票归到 resolveFlowTemplateId(project, workflows)（项目默认流程，项目缺省时第一套模板），
+ * 只在默认流程的看板 / 筛选里出现。纯视图层归属，不写数据。
+ */
+export function ticketsOfWorkflow(
+  tickets: Ticket[],
+  workflowId: string,
+  project?: Pick<Project, 'defaultWorkflowId'> | undefined,
+  workflows?: WorkflowDef[],
+): Ticket[] {
   if (!workflowId) return tickets
-  return tickets.filter((t) => !t.workflowId || t.workflowId === workflowId)
+  const defaultId = project || (workflows && workflows.length)
+    ? resolveFlowTemplateId(project, workflows ?? [])
+    : ''
+  return tickets.filter((t) => (t.workflowId ? t.workflowId === workflowId : !defaultId || defaultId === workflowId))
 }
 
 /** 项目登记过的流程（默认流程排第一）；老项目只有默认流程。 */
@@ -584,7 +615,7 @@ export function columnLabel(steps: Ticket['workflowSteps'], id: string): string 
 export function labelSteps(tickets: Ticket[], workflows: WorkflowDef[], project?: Project, workflowId?: string): Ticket['workflowSteps'] {
   const selected = workflowId ?? resolveFlowTemplateId(project, workflows)
   const wf = workflows.find((w) => w.templateId === selected) ?? (workflowId ? undefined : workflows[0])
-  const same = ticketsOfWorkflow(tickets, selected)
+  const same = ticketsOfWorkflow(tickets, selected, project, workflows)
   return [...(wf?.steps ?? []), ...(same[0]?.workflowSteps ?? [])]
 }
 
@@ -671,8 +702,13 @@ export interface TicketListFilters {
   node?: string
 }
 
-export function filterTickets(tickets: Ticket[], filters: TicketListFilters): Ticket[] {
-  let out = filters.workflowId ? ticketsOfWorkflow(tickets, filters.workflowId) : tickets
+export function filterTickets(
+  tickets: Ticket[],
+  filters: TicketListFilters,
+  project?: Pick<Project, 'defaultWorkflowId'> | undefined,
+  workflows?: WorkflowDef[],
+): Ticket[] {
+  let out = filters.workflowId ? ticketsOfWorkflow(tickets, filters.workflowId, project, workflows) : tickets
   if (filters.node) out = out.filter((t) => t.status === filters.node)
   return out
 }

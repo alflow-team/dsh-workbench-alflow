@@ -30,6 +30,7 @@ const releaseFlow: WorkflowDef = {
   templateId: 't-release',
   name: '发版流程',
   version: '1',
+  kind: 'release',
   steps: [
     { id: 'dev', title: '开发' },
     { id: 'release-wait', title: '待发版', awaitingRelease: true },
@@ -59,8 +60,8 @@ beforeEach(async () => {
   await service.importWorkflow(releaseFlow)
   projectP = (await service.createProject({ name: 'P', defaultWorkflowId: 't-release' })).id
   projectQ = (await service.createProject({ name: 'Q', defaultWorkflowId: 't-release' })).id
-  await service.setMainSession(projectP, 'main-p')
-  await service.setMainSession(projectQ, 'main-q')
+  await service.setMainSession(projectP, 'main-p', { hostAuthorized: true })
+  await service.setMainSession(projectQ, 'main-q', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-p', 'main-q', 'bound-p', 'bound-q', 'stranger']))
 })
@@ -75,9 +76,9 @@ const setupRelease = async () => {
   const member = await service.createTicket({ projectId: projectP, title: '待发版成员', workflowId: 't-release' })
   await service.moveTicket({ ticketId: member.id, to: 'release-wait', actor: 'main' })
   const boundTicket = await service.createTicket({ projectId: projectP, title: 'bound-p 绑定的票', workflowId: 't-release' })
-  await service.bindSession(boundTicket.id, 'bound-p')
+  await service.bindSession(boundTicket.id, 'bound-p', { hostAuthorized: true })
   const qTicket = await service.createTicket({ projectId: projectQ, title: 'bound-q 绑定的票', workflowId: 't-release' })
-  await service.bindSession(qTicket.id, 'bound-q')
+  await service.bindSession(qTicket.id, 'bound-q', { hostAuthorized: true })
   return { release, member, boundTicket, qTicket }
 }
 

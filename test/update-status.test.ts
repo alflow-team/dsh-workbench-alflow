@@ -138,11 +138,31 @@ describe('AlFlow 顶部更新提示', () => {
     await expect(restartDshHarness({
       desktopNext: { command: async () => false },
     })).resolves.toEqual({ ok: false, error: 'DSH NEXT 没有开始退出重启。' })
-    await expect(restartDshHarness({})).resolves.toMatchObject({ ok: false })
+    await expect(restartDshHarness({})).resolves.toEqual({
+      ok: false,
+      retryable: false,
+      error: '当前 DSH 不支持自动重启，请完整退出后重新打开。',
+    })
     await expect(restartDshHarness({ dshDesktop: { restartHarness: async () => ({ ok: false, error: 'no' }) } }))
       .resolves.toEqual({ ok: false, error: 'no' })
     await expect(restartDshHarness({ dshDesktop: { restartHarness: async () => false } }))
       .resolves.toEqual({ ok: false, error: 'DSH 没有开始自动重启。' })
+  })
+
+  it('Desktop 壳在但版本没有 restartHarness 桥 → 明确要求 ⌘Q 完整退出重开，且不可重试', async () => {
+    // DeepSeek Harness 0.3.0-rc.4 / 0.4.0-rc.1：preload 只暴露 fileActions/browser/…/updates，整个 asar 没有重启桥。
+    await expect(restartDshHarness({ dshDesktop: {} })).resolves.toEqual({
+      ok: false,
+      retryable: false,
+      error: '当前 DSH Desktop 版本未提供重启桥（restartHarness），无法自动重启；请用 ⌘Q（Windows 用退出菜单）完整退出 DSH 后重新打开，已安装的更新会在重启后生效。',
+    })
+    // 有 desktopNext.command 时仍优先走 DSH NEXT 官方退出重启，不会被上面的分支截走。
+    let commandType: string | undefined
+    await expect(restartDshHarness({
+      dshDesktop: {},
+      desktopNext: { command: async (input) => { commandType = input.type } },
+    })).resolves.toEqual({ ok: true })
+    expect(commandType).toBe('restart-app')
   })
 
   it('DSH 重启桥一直不返回时按超时失败处理，不会永久卡在正在重启', async () => {

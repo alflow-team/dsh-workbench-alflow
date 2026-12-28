@@ -378,6 +378,8 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
       },
     }
     registerAlflowTools(runtime, service, new Set(), undefined, { worktreesRoot: wtRoot })
+    // #23 阻断-1：create_ticket 校验调用方归属——先把 main-demo 登记为项目 main。
+    await service.setMainSession(projectId, 'main-demo', { hostAuthorized: true })
     const call = (name: string, args: Record<string, unknown>) =>
       reg.get(name)!.execute(args, { agent: { sessionId: 'main-demo' }, signal: new AbortController().signal })
 

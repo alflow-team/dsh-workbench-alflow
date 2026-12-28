@@ -5,6 +5,7 @@ import type {
   Ticket,
   TicketExecutionKind,
 } from './types'
+import { isFinalStatus } from './system-states'
 
 export const EXECUTION_RECORD_LIMIT = 300
 export const EXECUTION_RECORD_TEXT_MAX = 1600
@@ -191,6 +192,9 @@ export function appendExecutionRecords(
 }
 
 export function applyRemoteExecutionStatus(ticket: Ticket, incoming: RemoteExecutionStatus): boolean {
+  // #102 · B（PRD D3 b）：终态票不再接收迟到的执行状态（实时 execution.status 与 execution.snapshot 回放都走这里）。
+  // 守卫按当前票态判定：票从 done 打回重开（迁回流程节点）后，新的状态能照常写入。
+  if (isFinalStatus(ticket.status)) return false
   const status = normalizeRemoteExecutionStatus(incoming)
   if (!status) return false
   const current = ticket.remoteExecutionStatus

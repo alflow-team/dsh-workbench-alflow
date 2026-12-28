@@ -7,6 +7,12 @@ import { tooltipChildren } from './status-tooltip'
 
 export function Kanban(props: {
   tickets: Ticket[]
+  /**
+   * #85：子任务派生（父任务进度摘要 / 状态标签 hover 完整清单）用的全量项目票，不受列表页搜索词
+   * 过滤（panel 的 allTickets）。只影响子任务派生，不改变看板 / 列表展示哪些票（仍由 tickets +
+   * showSubtasks / revealSubtasks 决定）；缺省回退 tickets。
+   */
+  allTickets?: Ticket[]
   workflows: WorkflowDef[]
   project?: Project
   selectedId: string
@@ -32,7 +38,7 @@ export function Kanban(props: {
   /** 搜索中临时显示子任务（搜到可打开详情），不改偏好。 */
   revealSubtasks?: boolean
 }) {
-  const { tickets, workflows, project, selectedId, onSelect, onMove, unreadByTicket = {}, unreadInbox = [], roleLabel = {}, live, onOpenSession, executionStatuses, deviceNames = {}, highlight, viewRequest, showSubtasks = false, revealSubtasks = false } = props
+  const { tickets, allTickets = tickets, workflows, project, selectedId, onSelect, onMove, unreadByTicket = {}, unreadInbox = [], roleLabel = {}, live, onOpenSession, executionStatuses, deviceNames = {}, highlight, viewRequest, showSubtasks = false, revealSubtasks = false } = props
   // #16 open_board(子任务) 定位到被隐藏的子任务：本次会话临时展开（不写偏好）。
   const [forcedIds, setForcedIds] = useState<ReadonlySet<string>>(() => new Set())
   const highlightId = highlight?.id
@@ -68,25 +74,25 @@ export function Kanban(props: {
   }
   const columns = useMemo(() => boardColumns(visible, workflows, project, boardWorkflowId), [visible, workflows, project, boardWorkflowId])
   const stepsForLabel = useMemo(() => labelSteps(visible, workflows, project, boardWorkflowId), [visible, workflows, project, boardWorkflowId])
-  const boardTickets = useMemo(() => ticketsOfWorkflow(visible, boardWorkflowId), [visible, boardWorkflowId])
+  const boardTickets = useMemo(() => ticketsOfWorkflow(visible, boardWorkflowId, project, workflows), [visible, boardWorkflowId, project, workflows])
   const otherWorkflowCount = visible.length - boardTickets.length
   const liveFor = useMemo(() => {
     const map: Record<string, Array<[string, LiveNode]>> = {}
-    for (const t of tickets) {
+    for (const t of allTickets) {
       const rows = runningNodes(t, live)
       if (rows.length) map[t.id] = rows
     }
     return map
-  }, [tickets, live])
+  }, [allTickets, live])
   // 停了但没回写结果的轮次：DSH 退出 / 重启、一次性子代理跑完、崩溃都会这样。看板要能一眼看出来。
   const stoppedFor = useMemo(() => {
     const map: Record<string, Array<[string, LiveNode]>> = {}
-    for (const t of tickets) {
+    for (const t of allTickets) {
       const rows = stoppedNodes(t, live)
       if (rows.length) map[t.id] = rows
     }
     return map
-  }, [tickets, live])
+  }, [allTickets, live])
   // 列表与看板统一显示的停止/异常状态徽章（待用户反馈 / 等待环境 / 异常阻塞 / 已停止）。
   const stopBadgeFor = useMemo(() => {
     const inboxByTicket: Record<string, InboxEvent[]> = {}
@@ -95,20 +101,21 @@ export function Kanban(props: {
       ;(inboxByTicket[e.ticketId] ??= []).push(e)
     }
     const map: Record<string, TicketStopBadge> = {}
-    for (const t of tickets) {
+    for (const t of allTickets) {
       const badge = ticketStopBadge(t, live?.[t.id], inboxByTicket[t.id])
       if (badge) map[t.id] = badge
     }
     return map
-  }, [tickets, live, unreadInbox])
+  }, [allTickets, live, unreadInbox])
+  // #85：子任务家谱 / 进度 / hover 清单按全量项目票派生，搜索词只过滤看板与列表的展示集合，不裁子任务。
   const familyOf = useMemo(() => {
     const map: Record<string, Ticket[]> = {}
-    for (const t of tickets) {
+    for (const t of allTickets) {
       if (!t.parentId || t.archived) continue
       ;(map[t.parentId] ??= []).push(t)
     }
     return map
-  }, [tickets])
+  }, [allTickets])
   const progressFor = useMemo(
     () => Object.fromEntries(Object.entries(familyOf).map(([parentId, list]) => [parentId, childProgress(list)])) as Record<string, ChildProgress>,
     [familyOf],
@@ -161,7 +168,7 @@ export function Kanban(props: {
       // #30 父卡片徽标（§4.2）：集成冲突 → 子任务阻塞 → 待集成 → 子任务等待回复 → 等待子任务完成；与 stop-status.deriveExecutionStatus 同序。
       const progress = progressFor[t.id]
       if (progress) {
-        const family = tickets.filter((c) => c.parentId === t.id && !c.archived)
+        const family = familyOf[t.id] ?? []
         const parentBadge = parentDeliveryBadge(t, family)
         if (parentBadge) {
           map[t.id] = parentBadge
@@ -216,19 +223,31 @@ export function Kanban(props: {
       if (badge && !badge.label.includes(progress.text)) map[parentId] = { ...badge, label: `${badge.label} · ${progress.text}` }
     }
     return map
-  }, [tickets, stopBadgeFor, liveFor, stoppedFor, executionStatuses, progressFor])
+  }, [tickets, stopBadgeFor, liveFor, stoppedFor, executionStatuses, progressFor, familyOf])
   // M20 / #30 父子关系：卡片上不再标「↳ 父任务 #N」（AC9），父任务的子任务进度「x/y 完成 · 分桶」并入运行徽标文案；byId 供 hover 列表派生交付文案。
-  const byId = useMemo(() => new Map(tickets.map((t) => [t.id, t])), [tickets])
+  const byId = useMemo(() => new Map(allTickets.map((t) => [t.id, t])), [allTickets])
   // 状态 hover 卡片里的子任务列表：可直接点「打开」跳到对应子任务。
   const childHover = (t: Ticket) => {
-    const { visible: children, remaining } = tooltipChildren(tickets, t.id)
+    // #85：全部未归档子任务（无条数上限）；浮层内滚动看全，标题换行不省略。
+    const children = tooltipChildren(allTickets, t.id)
     if (!children.length) return undefined
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      <div
+        data-alflow-subtask-hover-list
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 3,
+          maxHeight: 'min(50vh, 320px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          paddingRight: 2,
+        }}
+      >
         {children.map((c) => (
-          <div key={c.id} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
+          <div key={c.id} data-alflow-subtask-hover-row={c.id} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
             <span style={{ opacity: 0.5, whiteSpace: 'nowrap' }}>↳ #{c.number}</span>
-            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+            <span style={{ flex: 1, minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{c.title}</span>
             <span
               style={{
                 fontSize: 10,
@@ -263,9 +282,6 @@ export function Kanban(props: {
             </span>
           </div>
         ))}
-        {remaining > 0 && (
-          <div style={{ opacity: 0.55, paddingLeft: 2 }}>另 {remaining} 个子任务…</div>
-        )}
       </div>
     )
   }
@@ -273,7 +289,7 @@ export function Kanban(props: {
   const [over, setOver] = useState('')
   // 列表：显示全部票 + 两个筛选（流程 / 当前节点），可叠加。
   const [filters, setFilters] = useState<TicketListFilters>({})
-  const listTickets = useMemo(() => filterTickets(visible, filters), [visible, filters])
+  const listTickets = useMemo(() => filterTickets(visible, filters, project, workflows), [visible, filters, project, workflows])
   const listCols = useMemo(
     () => (filters.workflowId
       ? boardColumns(listTickets, workflows, project, filters.workflowId)
@@ -288,7 +304,7 @@ export function Kanban(props: {
   }, [workflowOptions, visible])
   // 节点选项只来自流程筛选后还看得见的票（不随节点筛选收窄，否则选了就没法换）。
   const nodeOptions = useMemo(() => {
-    const scoped = filters.workflowId ? ticketsOfWorkflow(visible, filters.workflowId) : visible
+    const scoped = filters.workflowId ? ticketsOfWorkflow(visible, filters.workflowId, project, workflows) : visible
     const options = nodeFilterOptions(scoped, workflows, project)
     // 选中的节点暂时没有票（例如刚被移走）：保留这个选项，筛选不会悄悄失效。
     if (filters.node && !options.some((option) => option.id === filters.node)) {

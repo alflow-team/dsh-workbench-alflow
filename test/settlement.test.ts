@@ -28,9 +28,12 @@ beforeEach(async () => {
   service = new WorkbenchService(createStore(root))
   await service.importWorkflow(flow)
   const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-d3' })
+  // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——这些用例的 main-1 是项目 main。
+  await service.setMainSession(p.id, 'main-1', { hostAuthorized: true })
   ticketId = (await service.createTicket({ projectId: p.id, title: '票' })).id
   await service.importWorkflow(gateFlow)
   const gp = await service.createProject({ name: 'G', defaultWorkflowId: 't-gate' })
+  await service.setMainSession(gp.id, 'main-1', { hostAuthorized: true })
   gateTicketId = (await service.createTicket({ projectId: gp.id, title: '门禁票' })).id
 })
 afterEach(async () => {
@@ -155,6 +158,7 @@ describe('service：兜底回写幂等 / 未回写列表 / 按短名绑定 / 缺
   it('bindNodeChildByAgentName 带 parentSessionId：跨项目同名短名只绑对应 main 的票', async () => {
     await service.dispatch({ ticketId, nodeId: 'impl', orchestratorSessionId: 'main-1' })
     const p2 = await service.createProject({ name: 'P2', defaultWorkflowId: 't-d3' })
+    await service.setMainSession(p2.id, 'main-2', { hostAuthorized: true })
     const t2 = await service.createTicket({ projectId: p2.id, title: '第二项目票' })
     await service.dispatch({ ticketId: t2.id, nodeId: 'impl', orchestratorSessionId: 'main-2' })
     expect(await service.bindNodeChildByAgentName('t-1-impl-1', 'child-2', 'main-2')).toBe(true)

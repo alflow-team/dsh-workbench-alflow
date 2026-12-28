@@ -323,6 +323,8 @@ describe('工具层', () => {
 
   it('get_workflow 列表与详情；edit_workflow 走 service；可见性：get 开放、edit main 专属', async () => {
     const tools = new FakeTools()
+    // SR-M2：edit_workflow 现在校验调用方归属——t-edit 登记在这个项目的默认流程里，先把 main-1 登记为项目 main。
+    await service.setMainSession((await service.read()).state.projects[0]!.id, 'main-1', { hostAuthorized: true })
     registerAlflowTools(tools, service, new Set(['main-1']))
     expect(tools.guardFn!({ name: 'alflow_get_workflow' })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_edit_workflow', agent: { sessionId: 'x' } })).toMatch(/main 会话/)

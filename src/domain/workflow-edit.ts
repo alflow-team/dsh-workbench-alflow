@@ -4,6 +4,19 @@
 import type { CompletionModeDef, WorkflowDef, WorkflowEdge, WorkflowStepDef } from './types'
 import { stepIdOf, validateWorkflow } from './workflow'
 import { normalizeCompletionModes } from './completion'
+import {
+  MAX_ID,
+  MAX_NAME,
+  ProblemBag,
+  WORKFLOW_EDGE_FIELDS,
+  WORKFLOW_IMPORT_LIMITS,
+  WORKFLOW_STEP_FIELDS,
+  checkCompletionModes,
+  checkFields,
+  checkString,
+  isPlainObject,
+  jsonBytes,
+} from './workflow-spec'
 
 export type WorkflowOperation =
   | {
@@ -35,6 +48,8 @@ export type WorkflowOperation =
   | { op: 'rename_workflow'; name: string }
   /** 整体替换完成方式声明；传空数组 = 不接受完成方式。 */
   | { op: 'set_completion_modes'; modes: CompletionModeDef[] }
+  /** #24 FR-3.3：一次性解除内置保护（只接受 false；本次运行内允许 import(overwrite) 覆盖）。 */
+  | { op: 'set_builtin'; builtin: false }
 
 export class WorkflowEditError extends Error {
   constructor(
@@ -62,6 +77,34 @@ export function stepIds(def: Pick<WorkflowDef, 'steps'>): string[] {
   return def.steps.map(stepIdOf)
 }
 
+/** 错误里带操作序号与 op 标识（#24 FR-1.5）。 */
+function opLabel(op: WorkflowOperation, index: number): string {
+  const stepId = (op as { step_id?: unknown }).step_id
+  const suffix = typeof stepId === 'string' && stepId ? `(${stepId})` : ''
+  return `operations[${index}] ${op.op}${suffix}`
+}
+
+function failBag(bag: ProblemBag, where: string): void {
+  if (!bag.size) return
+  const failed = bag.fail('invalid_workflow')
+  if (failed.ok) return
+  throw new WorkflowEditError(`${where}：${failed.message.replace(/^模板不合法：/, '')}`, 'invalid_workflow')
+}
+
+/** 编辑后的整份模板规模（#24 FR-1.4）：只拒绝「比编辑前更大且越过上限」的情况（老模板不因历史超限锁死）。 */
+function checkEditSize(before: WorkflowDef, next: WorkflowDef): void {
+  const tooLarge = (what: string, now: number, was: number, limit: number): void => {
+    if (now > limit && now > was) {
+      throw new WorkflowEditError(
+        `编辑后的流程过大：${what} ${now} 超过上限 ${limit}`, 'workflow_too_large', 413,
+      )
+    }
+  }
+  tooLarge('steps', next.steps.length, before.steps.length, WORKFLOW_IMPORT_LIMITS.maxSteps)
+  tooLarge('edges', next.edges.length, before.edges.length, WORKFLOW_IMPORT_LIMITS.maxEdges)
+  tooLarge('整份模板 JSON', jsonBytes(next), jsonBytes(before), WORKFLOW_IMPORT_LIMITS.maxBytes)
+}
+
 function nextStepId(steps: WorkflowStepDef[]): string {
   const used = new Set(stepIds({ steps }))
   let i = 1
@@ -86,50 +129,80 @@ function renumber(steps: WorkflowStepDef[]): void {
  */
 export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation[]): { def: WorkflowDef; applied: number } {
   const next: WorkflowDef = structuredClone({ ...def, revision: (def.revision ?? 1) })
-  for (const op of ops) {
+  for (let index = 0; index < ops.length; index++) {
+    const op = ops[index] as WorkflowOperation | undefined
+    if (!op || typeof op !== 'object' || typeof (op as { op?: unknown }).op !== 'string') {
+      throw new WorkflowEditError(`operations[${index}] 必须是带 op 的操作对象。`, 'invalid_workflow')
+    }
+    const where = opLabel(op, index)
     switch (op.op) {
       case 'add_step': {
-        const name = op.name.trim()
-        if (!name) throw new WorkflowEditError('add_step 需要节点名。')
+        // #24 FR-1.3：add_step 的全部入参按 STEP_FIELDS 校验类型与长度（拒绝，不截断）。
+        const bag = new ProblemBag()
+        const raw = { ...(op as unknown as Record<string, unknown>) }
+        delete raw.op
+        delete raw.after
+        checkFields('', raw, WORKFLOW_STEP_FIELDS, bag)
+        if (op.after !== undefined) checkString('after', op.after, MAX_ID, bag, true)
+        if (typeof op.name === 'string' && !op.name.trim()) bag.add('name', '不能为空')
+        if (op.id !== undefined && (typeof op.id !== 'string' || !op.id.trim())) bag.add('id', '必须是非空字符串')
+        failBag(bag, where)
+        const name = (op.name as string).trim()
         const id = op.id ?? nextStepId(next.steps)
         if (stepIds(next).includes(id)) throw new WorkflowEditError(`节点 id 已存在：${id}`, 'duplicate_step')
+        const given: Record<string, unknown> = {}
+        for (const key of Object.keys(WORKFLOW_STEP_FIELDS)) {
+          if (key === 'id') continue
+          const value = raw[key]
+          if (value !== undefined) given[key] = value
+        }
         const node: WorkflowStepDef = {
+          ...(given as Partial<WorkflowStepDef>),
           id,
           name,
-          title: name,
-          color: op.color ?? '#4f6ef7',
-          description: op.description ?? '',
-          assigneeRole: op.assigneeRole,
-          action: op.action ?? '',
-          gate: op.gate === true,
-          timeoutMinutes: op.timeoutMinutes,
-          ...(op.critical !== undefined ? { critical: op.critical } : {}),
-          ...(op.independent !== undefined ? { independent: op.independent } : {}),
-          ...(op.evidence !== undefined ? { evidence: op.evidence } : {}),
-          ...(op.requiredRoles !== undefined ? { requiredRoles: op.requiredRoles } : {}),
-          ...(op.skippable !== undefined ? { skippable: op.skippable } : {}),
-          ...(op.isStart !== undefined ? { isStart: op.isStart } : {}),
-          ...(op.x !== undefined ? { x: op.x } : {}),
-          ...(op.y !== undefined ? { y: op.y } : {}),
+          title: (given.title as string | undefined) ?? name,
+          color: (given.color as string | undefined) ?? '#4f6ef7',
+          description: (given.description as string | undefined) ?? '',
+          action: (given.action as string | undefined) ?? '',
+          gate: given.gate === true,
         }
         if (op.after) next.steps.splice(findIdx(next.steps, op.after) + 1, 0, node)
         else next.steps.push(node)
         break
       }
       case 'rename_step': {
-        const name = op.name.trim()
-        if (!name) throw new WorkflowEditError('rename_step 需要新名字。')
+        const bag = new ProblemBag()
+        checkString('name', op.name, MAX_NAME, bag, true)
+        if (typeof op.name === 'string' && !op.name.trim()) bag.add('name', '不能为空')
+        failBag(bag, where)
+        const name = (op.name as string).trim()
         const s = next.steps[findIdx(next.steps, op.step_id)]!
         s.name = name
         s.title = name
         break
       }
       case 'update_step': {
+        if (!isPlainObject(op.fields)) throw new WorkflowEditError(`${where}：fields 必须是对象。`, 'invalid_workflow')
+        const bag = new ProblemBag()
+        const patch: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(op.fields)) {
+          if (!STEP_FIELDS.includes(k as keyof WorkflowStepDef)) {
+            throw new WorkflowEditError(`${where}：不允许更新字段：${k}`, 'invalid_workflow')
+          }
+          // null / undefined = 删除该键（UI 草稿清字段）；不落盘 null / undefined。
+          if (v === null || v === undefined) continue
+          patch[k] = v
+        }
+        // 只校验本次写入的字段（#24 FR-1.4）：历史脏字段不重校验。
+        checkFields('', patch, WORKFLOW_STEP_FIELDS, bag, Object.keys(patch))
+        if (typeof patch.name === 'string' && !patch.name.trim()) bag.add('name', '不能为空')
+        if (typeof patch.title === 'string' && !patch.title.trim()) bag.add('title', '不能为空')
+        failBag(bag, where)
         const s = next.steps[findIdx(next.steps, op.step_id)]!
         for (const [k, v] of Object.entries(op.fields)) {
-          if (!STEP_FIELDS.includes(k as keyof WorkflowStepDef)) throw new WorkflowEditError(`不允许更新字段：${k}`)
-          ;(s as unknown as Record<string, unknown>)[k] = v
+          if (v === null || v === undefined) delete (s as unknown as Record<string, unknown>)[k]
         }
+        for (const [k, v] of Object.entries(patch)) (s as unknown as Record<string, unknown>)[k] = v
         if (s.name && s.title === undefined) s.title = s.name
         break
       }
@@ -142,6 +215,9 @@ export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation
         break
       }
       case 'add_edge': {
+        const bag = new ProblemBag()
+        checkFields('', op as unknown as Record<string, unknown>, WORKFLOW_EDGE_FIELDS, bag)
+        failBag(bag, where)
         const ids = stepIds(next)
         if (!ids.includes(op.from) || !ids.includes(op.to)) throw new WorkflowEditError(`边的端点不存在：${op.from} → ${op.to}`)
         if (op.from === op.to) throw new WorkflowEditError('不能连向自己。', 'self_edge')
@@ -157,11 +233,22 @@ export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation
         break
       }
       case 'update_edge': {
+        const bag = new ProblemBag()
+        const checkRaw: Record<string, unknown> = { from: op.from, to: op.to }
+        for (const k of ['rules', 'label', 'kind']) {
+          const value = (op as unknown as Record<string, unknown>)[k]
+          if (Object.hasOwn(op, k) && value !== null && value !== undefined) checkRaw[k] = value
+        }
+        checkFields('', checkRaw, WORKFLOW_EDGE_FIELDS, bag)
+        failBag(bag, where)
         const e = next.edges.find((x) => x.from === op.from && x.to === op.to)
         if (!e) throw new WorkflowEditError(`边不存在：${op.from} → ${op.to}`, 'edge_not_found', 404)
-        if (op.rules !== undefined) e.rules = op.rules
-        if (op.label !== undefined) e.label = op.label
-        if (op.kind !== undefined) e.kind = op.kind
+        for (const k of ['rules', 'label', 'kind'] as const) {
+          if (!Object.hasOwn(op, k)) continue
+          const value = (op as unknown as Record<string, unknown>)[k]
+          if (value === null || value === undefined) delete e[k]
+          else (e as unknown as Record<string, unknown>)[k] = value
+        }
         break
       }
       case 'remove_edge': {
@@ -171,21 +258,36 @@ export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation
         break
       }
       case 'rename_workflow': {
-        const name = op.name.trim()
-        if (!name) throw new WorkflowEditError('workflow 名字不能为空。')
-        next.name = name
+        const bag = new ProblemBag()
+        checkString('name', op.name, MAX_NAME, bag, true)
+        if (typeof op.name === 'string' && !op.name.trim()) bag.add('name', '不能为空')
+        failBag(bag, where)
+        next.name = (op.name as string).trim()
         break
       }
       case 'set_completion_modes': {
-        if (!Array.isArray(op.modes)) throw new WorkflowEditError('set_completion_modes 需要 modes 数组。')
-        const modes = normalizeCompletionModes(op.modes)
+        const bag = new ProblemBag()
+        if (op.modes === undefined) bag.add('completionModes', '必须是数组（当前是undefined）')
+        const modes = checkCompletionModes(op.modes, bag)
+        failBag(bag, where)
         if (modes.length) next.completionModes = modes
         else delete next.completionModes
         break
       }
+      case 'set_builtin': {
+        // #24 FR-3.3：只清不设；真正的 builtin 清除与活动在 service.editWorkflow 里做。
+        if ((op as { builtin?: unknown }).builtin !== false) {
+          throw new WorkflowEditError('builtin 只能传 false（内置标记只能由 seed 打上，这里只允许解除）。', 'builtin_not_settable')
+        }
+        break
+      }
+      default: {
+        throw new WorkflowEditError(`${where}：不支持的操作。`, 'invalid_operation')
+      }
     }
   }
   renumber(next.steps)
+  checkEditSize(def, next)
   const check = validateWorkflow(next)
   if (!check.ok) throw new WorkflowEditError(`编辑后的流程不合法：${check.errors.join('；')}`, 'invalid_workflow')
   next.revision = (def.revision ?? 1) + 1
@@ -194,7 +296,12 @@ export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation
 
 /** 操作里被删除的节点 id（供引用保护）。 */
 export function removedStepIds(ops: WorkflowOperation[]): string[] {
-  return ops.filter((o): o is Extract<WorkflowOperation, { op: 'remove_step' }> => o.op === 'remove_step').map((o) => o.step_id)
+  // L-1：operations 可能混进 null / 非对象（脏输入）——这里先跳过，交给 applyWorkflowOperations 统一报 invalid_workflow。
+  return ops
+    .filter((o): o is Extract<WorkflowOperation, { op: 'remove_step' }> => (
+      !!o && typeof o === 'object' && (o as { op?: unknown }).op === 'remove_step'
+    ))
+    .map((o) => o.step_id)
 }
 
 /**

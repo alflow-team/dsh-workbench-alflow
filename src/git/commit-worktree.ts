@@ -137,8 +137,19 @@ export function normalizeWorktreePaths(worktreePath: string, paths: readonly str
     if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new CommitWorktreeError(`路径越出本票 worktree：${text}`, 'path_outside_worktree', 422)
     }
+    // #43 S1-R1：`\` → `/` 后字面名里的 `..\` 变成真正的 `..` 段，必须对归一化结果再复核一次
+    // （POSIX 上文件名可以含 `\`，第一道检查把它当成普通字符）。
     const normalized = normalize(rel).replace(/\\/g, '/')
-    if (normalized.startsWith('../')) throw new CommitWorktreeError(`路径越出本票 worktree：${text}`, 'path_outside_worktree', 422)
+    const recheck = relative(root, resolve(root, normalized))
+    if (
+      normalized.startsWith('../') ||
+      !recheck ||
+      recheck === '..' ||
+      recheck.startsWith(`..${sep}`) ||
+      isAbsolute(recheck)
+    ) {
+      throw new CommitWorktreeError(`路径越出本票 worktree：${text}`, 'path_outside_worktree', 422)
+    }
     out.push(normalized)
   }
   return [...new Set(out)]

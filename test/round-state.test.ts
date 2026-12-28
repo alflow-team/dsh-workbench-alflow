@@ -74,9 +74,14 @@ describe('轮次状态与流转守卫', () => {
     const ref = moved.ticket.nodeSessions!.dev!
     expect(ref.state).toBe('superseded')
     expect(ref.supersededAt).toBeDefined()
+    expect(ref.finishedAt).toBe(ref.supersededAt)
+    expect(ref.settledAt).toBe(ref.supersededAt)
     const again = await service.recordResult({ ticketId, nodeId: 'dev', status: 'completed', summary: '迟到的结果' })
-    expect(again.skipped).toBe(true)
-    expect(ref.summary).toContain('本地交付')
+    // #102：main 对 superseded 轮次的回写不再 skipped——只补结算时间，不写内容。
+    expect(again.settledAs).toBe('superseded')
+    expect(again.skipped).toBeUndefined()
+    expect(again.ticket.nodeSessions!.dev!.summary).toContain('本地交付')
+    expect(again.ticket.nodeSessions!.dev!.summary).not.toContain('迟到的结果')
   })
 
   it('allowOpenRound=true 也能带走未结算轮次，并标 superseded', async () => {

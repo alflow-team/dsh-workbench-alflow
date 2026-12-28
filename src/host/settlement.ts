@@ -2,7 +2,8 @@
 // 解析 <<<ALFLOW_RESULT>>> 自动 record_result（source=fallback，幂等），解析不到就记一条「需用户决策」收件箱提醒。
 // 启动后补扫一次「已绑定子会话、未回写、已运行超过宽限期」的节点，覆盖 Harness 重启丢事件的情况。
 import type { WorkbenchService } from '../domain/service'
-import type { NodeSessionRef } from '../domain/types'
+import type { NodeSessionRef, Ticket } from '../domain/types'
+import { agentIsRunning, type AgentsLike, type SubagentsLike } from './platform-services'
 import { parseAlflowResult, textOfContent } from '../domain/result-parse'
 import { stepIdOf } from '../domain/workflow'
 import {
@@ -27,6 +28,12 @@ export interface SettlementDeps {
   service: WorkbenchService
   /** 平台 ctx.on；headless 环境没有就不监听。返回取消函数。 */
   on?: (handler: (info: SubagentEndInfo) => void) => () => void
+  /**
+   * #40 F2：平台 agents / subagents 目录。有了才能判断「已绑定的会话是否还存活」并按平台短名纠正确绑；
+   * 不传时已绑定的轮次一律不改绑（拿不到证据不放宽），只沿用原来的短名回填补空位。
+   */
+  agents?: AgentsLike
+  subagents?: SubagentsLike
   /** 读子代理 surface（补扫用；事件自带 lastAssistantMessage 时不走这里）。 */
   readSurface?: (sessionId: string) => Promise<unknown>
   /** 读子代理原始事件（补扫用）：最后一个 turn/* 事件是 turn/end 才算结束，避免对还在跑的子代理误判。 */
@@ -86,6 +93,16 @@ export function lastAssistantText(surface: unknown): string | undefined {
     if (text.trim()) return text
   }
   return undefined
+}
+
+function canListDescendants(subagents: SubagentsLike, ticket: Ticket | undefined): boolean {
+  if (!ticket?.sessionId) return false
+  return typeof subagents.listDescendants === 'function' || typeof subagents.listChildren === 'function'
+}
+
+async function listCatalog(subagents: SubagentsLike, ticket: Ticket): Promise<Array<{ id?: string; name?: string; label?: string }>> {
+  if (typeof subagents.listDescendants === 'function') return subagents.listDescendants(ticket.sessionId!)
+  return subagents.listChildren!(ticket.sessionId!)
 }
 
 /** 只看 turn/start、turn/end：最后一个是 turn/end → 这一轮已经跑完。 */
@@ -196,7 +213,8 @@ export function createSettlementWatcher(deps: SettlementDeps) {
     // subagent/end already carries the closing assistant text. Reading the
     // complete raw session for usage alone can allocate far more memory than
     // the whole plugin needs, especially for long-running sessions.
-    if (!events && text === undefined) {
+    // #40 F3：closing message 里没有结果块时仍读事件——子代理可能把结果放在 send_message 入参里（assistant 正文没有）。
+    if (!events && (text === undefined || !parseAlflowResult(text))) {
       try {
         events = (await deps.readSession?.(sessionId))?.events
       } catch {
@@ -382,19 +400,77 @@ export function createSettlementWatcher(deps: SettlementDeps) {
     }
   }
 
+  const isBoundAlive = (sessionId: string) => (deps.agents ? agentIsRunning(deps.agents.get(sessionId)) : true)
+
+  /**
+   * #40 F2：结束事件到达时先把错绑纠正过来。宿主派发拿到的 childSessionId 可能不是真实子会话（#30 第 3 轮），
+   * 只按 `ref.sessionId === 事件 id` 找轮次会永远匹配不到、兜底从不触发。这里按「平台短名 = 当前轮 agentName +
+   * 父会话属于本票 + 原绑定会话不存活」改绑（旧 id 记入 sessionAliases），再沿用原有的短名回填补空位。
+   */
+  const correctBindingOnEnd = async (info: SubagentEndInfo): Promise<void> => {
+    const id = typeof info?.id === 'string' ? info.id : ''
+    const name = typeof info.name === 'string' ? info.name : ''
+    if (!id || !name) return
+    const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : undefined
+    try {
+      const adopted = await deps.service.adoptNodeChildSessionByAgentName({
+        agentName: name,
+        childSessionId: id,
+        ...(parent ? { parentSessionId: parent } : {}),
+        isBoundAlive,
+      })
+      if (adopted.outcome === 'adopted') {
+        log(`结算 ${adopted.nodeId ?? '?'}：结束事件纠正绑定 ${String(adopted.previousSessionId).slice(0, 8)} → ${id.slice(0, 8)}（第 ${adopted.round} 轮）`)
+      }
+      // #40 R1：无父会话且短名命中多张票 → 不纠绑；也不再去填空位（bindNodeChildByAgentName 同口径会拒绝），直接结束。
+      if (adopted.outcome === 'ambiguous') {
+        warn(`结束事件 ${name}(${id.slice(0, 8)}) 无父会话且命中多张票，不纠正绑定、不结算`)
+        return
+      }
+    } catch (error) {
+      warn(`结束事件纠正绑定失败：${(error as Error).message}`)
+    }
+    await deps.service.bindNodeChildByAgentName(name, id, parent).catch(() => false)
+  }
+
+  /**
+   * #40 F2 补扫：事件丢失（Harness 重启）时，对「已绑定但绑定会话不存活、仍未结算」的当前轮，
+   * 用平台目录里同名（agentName）的后代把绑定纠正过来，否则补扫读不到会话、这一轮永远结不了。
+   */
+  const repairMisbound = async (targets: Array<{ ticketId: string; nodeId: string; ref: NodeSessionRef }>): Promise<void> => {
+    if (!deps.agents || !deps.subagents) return
+    const { state } = await deps.service.snapshot()
+    for (const { ticketId, nodeId, ref } of targets) {
+      if (!ref.sessionId || isBoundAlive(ref.sessionId)) continue
+      const ticket = state.tickets.find((t) => t.id === ticketId)
+      if (!canListDescendants(deps.subagents, ticket)) continue
+      let entries: Array<{ id?: string; name?: string; label?: string }> = []
+      try {
+        entries = await listCatalog(deps.subagents!, ticket!)
+      } catch {
+        continue
+      }
+      const matches = entries.filter((e) => (e.name ?? e.label ?? '') === ref.agentName && e.id !== ref.sessionId)
+      // 同名多条（历史轮次的子代理）不猜：只认目录里还找得到、且唯一的那一个。
+      if (matches.length !== 1) continue
+      const adopted = await deps.service
+        .adoptNodeChildSession({ ticketId, nodeId, childSessionId: matches[0]!.id!, reason: 'end-event', isBoundAlive })
+        .catch(() => undefined)
+      if (adopted?.outcome === 'adopted') {
+        log(`结算 ${nodeId}(${ref.agentName})：补扫纠正绑定 ${String(adopted.previousSessionId).slice(0, 8)} → ${matches[0]!.id!.slice(0, 8)}`)
+        ref.sessionId = matches[0]!.id!
+      }
+    }
+  }
+
   let handler: ((info: SubagentEndInfo) => void) | undefined
   let unsubscribe: (() => void) | undefined
   if (deps.on) {
     handler = (info) => {
       const id = typeof info?.id === 'string' ? info.id : ''
       if (!id) return
-      // main 还没 bind 时先按平台短名回填 sessionId，兜底才能找到引用。
-      const bindPromise =
-        typeof info.name === 'string' && info.name
-          ? deps.service
-              .bindNodeChildByAgentName(info.name, id, typeof info.parentSessionId === 'string' ? info.parentSessionId : undefined)
-              .catch(() => false)
-          : Promise.resolve(false)
+      // #40 F2：先纠正确绑；main 还没 bind 时再按平台短名回填 sessionId，兜底才能找到引用。
+      const bindPromise = correctBindingOnEnd(info).catch(() => undefined)
       const text = messageText(info.lastAssistantMessage) || undefined
       const previous = pending.get(id)
       if (previous) clearTimeout(previous)
@@ -420,6 +496,7 @@ export function createSettlementWatcher(deps: SettlementDeps) {
   const sweep = async () => {
     if (!deps.readSession) return
     const targets = await deps.service.listUnsettledNodeSessions({ olderThanMs: graceMs })
+    await repairMisbound(targets).catch(() => undefined)
     for (const { ref } of targets) {
       if (!ref.sessionId || pending.has(ref.sessionId)) continue
       const session = await deps.readSession!(ref.sessionId).catch(() => undefined)

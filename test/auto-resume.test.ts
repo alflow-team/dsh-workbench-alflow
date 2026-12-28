@@ -54,6 +54,8 @@ beforeEach(async () => {
   store = (service as any).store
   await service.importWorkflow(flow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-resume' })).id
+  // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——测试里的 main-1 是项目 main。
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   seq = 0
 })
 afterEach(async () => {
@@ -102,7 +104,10 @@ async function stalledAt(nodeId: string, options: { sessionId?: string | null; t
   await service.moveTicket({ ticketId: created.id, to: nodeId, actor: 'u' })
   await store.update((state: any) => {
     const ticket = state.tickets.find((t: any) => t.id === created.id)!
-    if (options.sessionId !== null) ticket.sessionId = options.sessionId ?? 'main-1'
+    // 项目 main 已登记（#23 r6 的调用方归属前提）后 createTicket 会默认写 sessionId；
+    // sessionId:null 的语义仍是「这张票没有编排会话」，要显式删掉。
+    if (options.sessionId === null) delete ticket.sessionId
+    else ticket.sessionId = options.sessionId ?? 'main-1'
     if (options.updatedAt !== undefined) ticket.updatedAt = options.updatedAt
   })
   return (await service.read()).state.tickets.find((t) => t.id === created.id)!

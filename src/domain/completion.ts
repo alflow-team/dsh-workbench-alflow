@@ -55,8 +55,18 @@ const MAX_VERSION = 120
 
 const text = (value: unknown, max: number): string => (typeof value === 'string' ? value.trim().slice(0, max) : '')
 
-/** 控制字符（含换行 / 回车 / 制表符 / NUL）。版本号会原样进活动文本，带这些字符就能在活动流里伪造一行。 */
-const CONTROL_CHARS = /[\u0000-\u001F\u007F]/
+/**
+ * 审计文本控制字符集（#24 FR-7.1，单一常量）：C0 控制字符 + DEL / C1（含 U+0085 NEL）+ 行 / 段分隔符
+ * U+2028 / U+2029 + bidi override U+202A–U+202E + bidi isolate U+2066–U+2069。
+ * 这些字符会原样进活动文本 / 下拉 / 看板列标题，带换行就能伪造一行，bidi 还能视觉倒序。
+ */
+export const AUDIT_CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/
+const AUDIT_CONTROL_CHARS_GLOBAL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]+/g
+
+/** 把控制字符折叠成单个空格（#24 FR-7.3：落盘 / 同步入站 / 审计 reason 用清洗而不是拒绝）。 */
+export function foldAuditText(value: string): string {
+  return value.replace(AUDIT_CONTROL_CHARS_GLOBAL, ' ').trim()
+}
 
 export type VersionCheck = { ok: true; version: string } | { ok: false; message: string }
 
@@ -69,19 +79,22 @@ export type VersionCheck = { ok: true; version: string } | { ok: false; message:
  */
 export function normalizeVersion(value: unknown): VersionCheck {
   if (typeof value !== 'string') return { ok: true, version: '' }
-  if (CONTROL_CHARS.test(value)) return { ok: false, message: '版本号不能包含换行或控制字符。' }
+  if (AUDIT_CONTROL_CHARS.test(value)) return { ok: false, message: '版本号不能包含换行或控制字符。' }
   return { ok: true, version: value.trim().slice(0, MAX_VERSION) }
 }
 
-/** 归一化模板里的完成方式声明：去空、去重、截断；不做合法性判定。 */
+/**
+ * 归一化模板里的完成方式声明：去空、去重、截断；不做合法性判定。
+ * 落盘 / 同步入站也走这里，所以 id / name 的控制字符在这里折叠成空格（写入路径的校验是另一层，会先拒绝）。
+ */
 export function normalizeCompletionModes(raw: unknown): CompletionModeDef[] {
   if (!Array.isArray(raw)) return []
   const out: CompletionModeDef[] = []
   const seen = new Set<string>()
   for (const item of raw) {
     const o = (item ?? {}) as Record<string, unknown>
-    const id = text(o.id, MAX_ID)
-    const name = text(o.name, MAX_NAME)
+    const id = text(typeof o.id === 'string' ? foldAuditText(o.id) : o.id, MAX_ID)
+    const name = text(typeof o.name === 'string' ? foldAuditText(o.name) : o.name, MAX_NAME)
     if (!id || !name || seen.has(id)) continue
     seen.add(id)
     out.push({ id, name, ...(o.requiresVersion === true ? { requiresVersion: true } : {}) })
@@ -187,6 +200,24 @@ export function isAwaitingReleaseStep(step: WorkflowStepDef | null | undefined):
 }
 
 /**
+ * 发版票身份（L-S6 / #24 安全整改 S-10）：**读时派生** —— 按票冻结的 workflowId 查本机当前流程模板，
+ * 只有 `WorkflowDef.kind === 'release'` 才是发版票。票上的 `releaseTicket` 布尔只是快照缓存，
+ * 不再作为授权依据（同步入站给普通票打 releaseTicket:true 不能把它变成发版票；只改 kind 的覆盖导入
+ * 也无需逐票刷新，下一次判定自然用新 kind，R2-M1 / R2-M2）。
+ *
+ * - 子任务永不单独发版（R2-L2）：有 parentId 直接 false。
+ * - 模板缺失 → false（fail-closed）。
+ * - 不再按「流程里有待发版 / 发布审批节点」推断：req-flow / software-dev-standard 都带这类节点。
+ */
+export function isReleaseTicket(
+  ticket: Pick<Ticket, 'workflowId' | 'parentId'>,
+  workflows: readonly Pick<WorkflowDef, 'templateId' | 'kind'>[],
+): boolean {
+  if (ticket.parentId) return false
+  return workflows.some((workflow) => workflow.templateId === ticket.workflowId && workflow.kind === 'release')
+}
+
+/**
  * 票当前是否停在「待发版」节点。
  * #30：子任务永远不单独发版（随父任务级联写发布记录），即使流程把它挪到待发版节点也不算。
  */
@@ -223,11 +254,19 @@ export function completionLabel(
  * 列表「已上线」筛选：有发布记录，或完成方式是「已上线」（id=released / 名称「已上线」）。
  * 流程没声明完成方式、但发版回写写了发布记录的票也算已上线。
  */
-export function isReleasedTicket(ticket: Pick<Ticket, 'status' | 'completion' | 'releaseRecord'>): boolean {
+export function isReleasedTicket(
+  ticket: Pick<Ticket, 'status' | 'completion' | 'releaseRecord' | 'workflowCompletionModes' | 'workflowId'>,
+  workflow?: Pick<WorkflowDef, 'completionModes'> | undefined,
+): boolean {
   if (ticket.status !== 'done') return false
   if (ticket.releaseRecord) return true
   const completion = ticket.completion
-  return !!completion && (completion.modeId === RELEASED_MODE_ID || completion.modeName === RELEASED_MODE_NAME)
+  if (!completion) return false
+  // #24 FR-11：统一按本票声明里被 pickReleasedMode 选中的那个方式判定（id=released 优先，其次 name=已上线）。
+  const picked = pickReleasedMode(declaredCompletionModes(ticket, workflow))
+  if (picked) return completion.modeId === picked.id
+  // 声明被改过的老票没有可选项时回落旧规则。
+  return completion.modeId === RELEASED_MODE_ID || completion.modeName === RELEASED_MODE_NAME
 }
 /** 校验一次发布记录写入：版本号必填；发版票 id 给了就必须存在。 */
 export function resolveReleaseRecord(

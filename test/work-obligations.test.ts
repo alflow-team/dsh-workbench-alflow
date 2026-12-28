@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { createStore } from '../src/store/json-store'
-import { WorkbenchService } from '../src/domain/service'
+import { ServiceError, WorkbenchService } from '../src/domain/service'
 import type { WorkflowDef } from '../src/domain/types'
 import type { AgentLike, SubagentsLike } from '../src/host/platform-services'
 import { createWorkObligationWorker } from '../src/host/work-obligation-worker'
@@ -1020,5 +1020,100 @@ describe('宿主持久工作项', () => {
     expect(state.tickets.find((entry) => entry.id === decisionTicket.id)?.waitReason).toBe('waiting_human')
     expect(state.inbox?.some((event) => event.ticketId === decisionTicket.id && /合并前缺少用户验收/u.test(event.detail))).toBe(true)
     expect(state.obligations?.find((entry) => entry.id === 'decision-1')?.state).toBe('waiting_user')
+  })
+})
+
+describe('#41 B2 非当前节点派发', () => {
+  /** 把票直接挪到 review 节点（不走门禁记录），模拟「票停在别的节点」。 */
+  async function parkAt(ticketId: string, status: string): Promise<void> {
+    await store.update((state) => {
+      const ticket = state.tickets.find((item) => item.id === ticketId)!
+      ticket.status = status
+      // 原节点的自动派发项一并收掉，避免它干扰计数。
+      for (const item of state.obligations ?? []) {
+        if (item.ticketId === ticketId && item.state === 'pending') { item.state = 'done'; item.completedAt = Date.now() }
+      }
+    })
+  }
+
+  it('AC-B2-1 票在 review，对 dev 调 queueDispatch：抛 422 node_not_current（含当前 / 目标节点与打回提示），不入队；force=true 结果相同', async () => {
+    const ticket = await service.createTicket({ projectId, title: '非当前节点', creatorSessionId: 'session-main' })
+    await parkAt(ticket.id, 'review')
+    const before = (await service.read()).state.obligations?.length ?? 0
+    for (const force of [false, true]) {
+      const error = await service.queueDispatch({ ticketId: ticket.id, nodeId: 'dev', orchestratorSessionId: 'main-1', force }).catch((e) => e)
+      expect(error).toBeInstanceOf(ServiceError)
+      expect(error.code).toBe('node_not_current')
+      expect(error.status).toBe(422)
+      expect(error.message).toContain('review')
+      expect(error.message).toContain('dev')
+      expect(error.message).toContain('alflow_move_ticket')
+      expect(error.message).toContain(`to=dev`)
+      expect(error.message).toContain('alflow_reply_ticket')
+    }
+    const after = (await service.read()).state.obligations ?? []
+    expect(after).toHaveLength(before)
+    expect(after.filter((item) => item.ticketId === ticket.id && item.nodeId === 'dev' && item.state !== 'done')).toEqual([])
+    // 没有写入派发事件 / 活动
+    const { state } = await service.read()
+    expect(state.activities.filter((activity) => activity.ticketId === ticket.id && activity.type === 'dispatch')).toEqual([])
+  })
+
+  it('AC-B2-2 对当前节点派发：照常入队并返回 queued，不误伤', async () => {
+    const ticket = await service.createTicket({ projectId, title: '当前节点', creatorSessionId: 'session-main' })
+    await parkAt(ticket.id, 'review')
+    const queued = await service.queueDispatch({ ticketId: ticket.id, nodeId: 'review', orchestratorSessionId: 'main-1', extraBrief: '补一段' })
+    expect(queued.queued).toBe(true)
+    expect(queued).toMatchObject({ kind: 'dispatch', state: 'pending' })
+    const item = (await service.read()).state.obligations!.find((entry) => entry.id === queued.itemId)
+    expect(item).toMatchObject({ nodeId: 'review', extraBrief: '补一段', state: 'pending' })
+  })
+
+  it('AC-B2-3 遗留 pending dispatch / recover 项属于非当前节点：worker 一次处理后 done + closedReason=node_not_current + 票评论；不启动子代理、attempts 不变', async () => {
+    const ticket = await service.createTicket({ projectId, title: '遗留项收口', creatorSessionId: 'session-main' })
+    await parkAt(ticket.id, 'review')
+    await store.update((state) => {
+      const base = {
+        engineVersion: 5, ticketId: ticket.id, projectId, nodeId: 'dev', state: 'pending', attempts: 0,
+        availableAt: 0, createdAt: 1, updatedAt: 1, extraBrief: '给 dev 的补充要求',
+      } as const
+      state.obligations!.push(
+        { ...base, id: 'legacy-dispatch', dedupeKey: 'dispatch:legacy:1', kind: 'dispatch', reason: '修复前入队' },
+        { ...base, id: 'legacy-recover', dedupeKey: 'recover:legacy:2', kind: 'recover', reason: '修复前 force 重派', force: true },
+      )
+    })
+    let started = 0
+    const worker = createWorkObligationWorker({
+      service,
+      getAgents: () => undefined,
+      getSessionController: () => ({ start: async () => { started++; return { sessionId: 'x' } } }) as never,
+      getSubagents: () => ({ start: async () => { started++; return { id: 'child' } } }) as never,
+      bootAfterMs: null,
+      intervalMs: null,
+      log: () => undefined,
+      warn: () => undefined,
+    })
+    await worker.runOnce(1)
+    worker.dispose()
+    const { state } = await service.read()
+    const items = state.obligations!.filter((item) => ['legacy-dispatch', 'legacy-recover'].includes(item.id))
+    expect(items).toHaveLength(2)
+    for (const item of items) {
+      expect(item).toMatchObject({ state: 'done', closedReason: 'node_not_current', attempts: 0 })
+      expect(item.state).not.toBe('pending')
+    }
+    expect(started).toBe(0)
+    const comments = state.activities.filter((activity) => activity.ticketId === ticket.id && activity.type === 'comment' && activity.actor === 'host')
+    expect(comments).toHaveLength(2)
+    for (const comment of comments) expect(comment.text).toContain('当前 review')
+    expect(comments.map((comment) => comment.nodeId).sort()).toEqual(['dev', 'dev'])
+    // 再跑一次不重复写评论（幂等）
+    const again = createWorkObligationWorker({
+      service, getAgents: () => undefined, getSessionController: () => undefined, getSubagents: () => undefined,
+      bootAfterMs: null, intervalMs: null, log: () => undefined, warn: () => undefined,
+    })
+    await again.runOnce(1)
+    again.dispose()
+    expect((await service.read()).state.activities.filter((activity) => activity.ticketId === ticket.id && activity.type === 'comment')).toHaveLength(2)
   })
 })

@@ -14,6 +14,7 @@ const releaseFlow: WorkflowDef = {
   templateId: 't-release',
   name: '发版流程',
   version: '1',
+  kind: 'release',
   steps: [
     { id: 'dev', title: '开发' },
     { id: 'release-wait', title: '待发版', awaitingRelease: true },

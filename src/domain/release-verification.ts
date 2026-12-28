@@ -1,0 +1,79 @@
+// #102 · C：发版事实对账的纯数据层（normalize + 期望版本推导）。
+// 只读校验：这里的任何结果都不参与拒绝判定。
+import type { Ticket, TicketReleaseVerification } from './types'
+
+const text = (value: unknown, max = 300): string | undefined => {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed
+}
+
+const timestamp = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+
+export function normalizeReleaseVerification(value: unknown): TicketReleaseVerification | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const out: TicketReleaseVerification = {}
+  const expectedVersion = text(raw.expectedVersion, 120)
+  const observedVersion = text(raw.observedVersion, 120)
+  const observedSha = text(raw.observedSha, 160)
+  const source = text(raw.source, 500)
+  const detail = text(raw.detail, 1000)
+  if (expectedVersion) out.expectedVersion = expectedVersion
+  if (observedVersion) out.observedVersion = observedVersion
+  if (observedSha) out.observedSha = observedSha
+  if (source) out.source = source
+  if (detail) out.detail = detail
+  const matchedAt = timestamp(raw.matchedAt)
+  if (matchedAt !== undefined) out.matchedAt = matchedAt
+  const checkedAt = timestamp(raw.checkedAt)
+  if (checkedAt !== undefined) out.checkedAt = checkedAt
+  if (raw.mismatch === true) out.mismatch = true
+  if (raw.docsOnly === true) out.docsOnly = true
+  const autoRecordedAt = timestamp(raw.autoRecordedAt)
+  if (autoRecordedAt !== undefined) out.autoRecordedAt = autoRecordedAt
+  const autoRecordError = text(raw.autoRecordError, 500)
+  if (autoRecordError) out.autoRecordError = autoRecordError
+  return Object.keys(out).length ? out : undefined
+}
+
+export function cleanVersion(value: string | undefined | null): string | undefined {
+  const trimmed = text(value, 120)
+  if (!trimmed) return undefined
+  return trimmed.replace(/^v/i, '').trim() || undefined
+}
+
+/** 版本相等（忽略首尾空白 / 前导 v）。只做事实比对，从不作为拒绝依据。 */
+export function versionsMatch(expected: string | undefined, observed: string | undefined): boolean {
+  const a = cleanVersion(expected)
+  const b = cleanVersion(observed)
+  return !!a && !!b && a.toLowerCase() === b.toLowerCase()
+}
+
+function versionFromText(value: string | undefined, preferLabelled = false): string | undefined {
+  if (!value) return undefined
+  // 描述：「版本号：1.36.44」或「**1.36.43**」
+  const labelled = value.match(/版本号?\s*[：:]\s*v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  // 标题：「发版 1.36.44：…」「发版 1.36.43（hotfix #81）…」
+  const titled = value.match(/(?:^|[\s（(：:])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  // #102 审查 L1：描述里可能先提到别的版本（「基于 1.36.42 修复，版本号：1.36.43」）——描述优先取标注「版本号」的。
+  if (preferLabelled) return labelled?.[1] ?? titled?.[1]
+  return titled?.[1] ?? labelled?.[1]
+}
+
+/** 发版票的期望版本：完成方式 / 发布记录优先，其次标题 / 描述里的版本号。 */
+export function expectedReleaseVersion(
+  ticket: Pick<Ticket, 'title' | 'description' | 'completion' | 'releaseRecord'>,
+): string | undefined {
+  return cleanVersion(ticket.completion?.version)
+    ?? cleanVersion(ticket.releaseRecord?.version)
+    ?? versionFromText(ticket.title)
+    ?? versionFromText(ticket.description, true)
+}
+
+/** 文档票（无 update.json / 无公网产物）：只记 docs-only，跳过版本比对。 */
+export function isDocsOnlyReleaseTicket(ticket: Pick<Ticket, 'title' | 'description'>): boolean {
+  return /docs-only|无公网产物|文档票/i.test(`${ticket.title}\n${ticket.description}`)
+}

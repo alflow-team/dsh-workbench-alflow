@@ -10,7 +10,7 @@ import { SkipRemainingDialog } from './skip-dialog'
 import { Kanban } from './kanban'
 import { Detail } from './detail'
 import { WorkflowEditor } from './editor'
-import { TemplateRegisterChecks, projectWorkflowsInput, type TemplateRegisterChoice } from './flow-templates'
+import { ProjectWorkflowsSection, TemplateRegisterChecks, projectWorkflowsInput, type TemplateRegisterChoice } from './flow-templates'
 import { RolesPanel } from './roles'
 import { InboxPanel } from './inbox'
 import { AutomationPanel } from './automation'
@@ -307,7 +307,9 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   const [exportJson, setExportJson] = useState('')
   const [exportPath, setExportPath] = useState('')
   // 「导入 workflow 模板…」弹窗的两个勾选：登记到当前项目 / 设为项目默认（#28）。
-  const [importChoice, setImportChoice] = useState<TemplateRegisterChoice>({ register: false, setDefault: false })
+  const [importChoice, setImportChoice] = useState<TemplateRegisterChoice>({ register: true, setDefault: false })
+  // #24 FR-14：导入成功后登记失败时保持弹窗打开，重试只登记、不重复导入。
+  const [importedTemplateId, setImportedTemplateId] = useState('')
   // 运行中节点子代理的实时输出（tickets.liveNodes 轮询）；看板卡片显示「节点 · 运行中 + 最新一行」。
   const [live, setLive] = useState<Record<string, Record<string, LiveNode>>>({})
   // 列表 / 看板 / 详情共用的执行状态（tickets.executionStatuses 轮询）。
@@ -1098,24 +1100,43 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     } catch (e) {
       return setError(`JSON 解析失败：${(e as Error).message}`)
     }
-    // 模板导入成功后再按勾选登记到项目 / 设默认（与工具层 alflow_import_workflow 同口径）。
-    let registerError = ''
     if (dataModal === 'importTemplate') {
-      const r = await command<{ templateId: string }>({ op: 'workflow.import', input: parsed })
-      if (!r.ok) return setError(r.error?.message ?? '导入失败')
-      const registerInput = projectWorkflowsInput(project, r.result?.templateId ?? '', importChoice)
+      // 模板导入成功后再按勾选登记到项目 / 设默认（与工具层 alflow_import_workflow 同口径）。
+      // 登记失败：弹窗保持打开、提示可去项目设置手动登记；已生成的 templateId 记下来，重试时不再重复导入。
+      let templateId = importedTemplateId
+      if (!templateId) {
+        const r = await command<{ templateId?: string }>({ op: 'workflow.import', input: parsed })
+        if (!r.ok) return setError(r.error?.message ?? '导入失败')
+        templateId = r.result?.templateId ?? ''
+        setImportedTemplateId(templateId)
+      }
+      const registerInput = projectWorkflowsInput(project, templateId, importChoice)
       if (registerInput) {
         const r2 = await command({ op: 'project.workflows', input: registerInput })
-        if (!r2.ok) registerError = r2.error?.message ?? '登记到项目失败'
+        if (!r2.ok) {
+          return setError(
+            `模板已创建（${templateId}），但登记到项目失败：${r2.error?.message ?? '登记到项目失败'}。可到「项目设置 → 项目流程」手动登记。`,
+          )
+        }
+        setDataModal(null)
+        setDataText('')
+        setImportedTemplateId('')
+        await reload()
+        setNotice(`已导入并登记到项目「${project?.name ?? ''}」`)
+        return
       }
-    } else {
-      const r = await command({ op: 'store.import', input: parsed })
-      if (!r.ok) return setError(r.error?.message ?? '导入失败')
+      setDataModal(null)
+      setDataText('')
+      setImportedTemplateId('')
+      await reload()
+      setNotice('已导入模板（未登记到项目）')
+      return
     }
+    const r = await command({ op: 'store.import', input: parsed })
+    if (!r.ok) return setError(r.error?.message ?? '导入失败')
     setDataModal(null)
     setDataText('')
     await reload()
-    if (registerError) setError(`模板已导入，但登记到项目失败：${registerError}`)
   }
 
   const takeSnapshot = async () => {
@@ -1379,7 +1400,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               )}
               <div style={{ borderTop: '1px solid rgba(127,127,127,0.2)', margin: '4px 0' }} />
               <div style={{ fontSize: 10, opacity: 0.5, padding: '4px 8px 2px' }}>数据</div>
-              <MenuItem onClick={fromMenu(() => { setDataText(''); setImportChoice({ register: false, setDefault: false }); setDataModal('importTemplate') })}>导入 workflow 模板…</MenuItem>
+              <MenuItem onClick={fromMenu(() => { setDataText(''); setImportedTemplateId(''); setImportChoice({ register: true, setDefault: false }); setDataModal('importTemplate') })}>导入 workflow 模板…</MenuItem>
               <MenuItem onClick={fromMenu(openExport)}>导出 JSON</MenuItem>
               <MenuItem onClick={fromMenu(() => { setDataText(''); setDataModal('importJson') })}>导入 JSON…</MenuItem>
               <MenuItem onClick={fromMenu(takeSnapshot)}>快照备份</MenuItem>
@@ -1532,7 +1553,15 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
 
       {/* ③ 内容区 */}
       {tab === 'flow' ? (
-        <WorkflowEditor workflows={workflows} roles={roles} project={project} workflowId={resolveFlowTemplateId(project, workflows)} onChanged={reload} onError={setError} />
+        <WorkflowEditor
+          workflows={workflows}
+          roles={roles}
+          project={project}
+          workflowId={resolveFlowTemplateId(project, workflows)}
+          actorSessionId={currentSessionId || service?.currentSession() || undefined}
+          onChanged={reload}
+          onError={setError}
+        />
       ) : tab === 'inbox' ? (
         <InboxPanel
           inbox={inbox}
@@ -1649,6 +1678,18 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             </div>
 
             <div style={{ marginTop: 18, minWidth: 0 }}>
+              <ProjectWorkflowsSection
+                key={project.id}
+                project={project}
+                workflows={workflows}
+                tickets={allTickets}
+                onChanged={reload}
+                onNotice={setNotice}
+                onError={setError}
+              />
+            </div>
+
+            <div style={{ marginTop: 18, minWidth: 0 }}>
               <EnvTemplatePanel projectId={project.id} template={project.envTemplate} onChanged={reload} onError={setError} />
             </div>
 
@@ -1684,7 +1725,8 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             void reloadRuntime()
             void reload()
           }}
-          relatedTickets={tickets}
+          // #85：详情页子任务清单必须取不受搜索词过滤的全量项目票（子任务自己过滤 archived）。
+          relatedTickets={allTickets}
           onOpenTicket={openTicketFromUi}
           roundFocus={roundFocus}
         />
@@ -1693,6 +1735,8 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           <div style={{ height: '100%', minHeight: 0, overflow: 'auto' }}>
             <Kanban
               tickets={tickets}
+              // #85：子任务进度摘要 / 状态标签 hover 清单按全量项目票派生，不受搜索词过滤（展示仍看 tickets）。
+              allTickets={allTickets}
               workflows={workflows}
               project={project}
               selectedId={openTicket}
@@ -1741,7 +1785,11 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             <textarea
               readOnly={dataModal === 'export'}
               value={dataModal === 'export' ? exportJson : dataText}
-              onChange={(e) => setDataText(e.target.value)}
+              onChange={(e) => {
+                setDataText(e.target.value)
+                // L-4：登记失败后若改了模板 JSON，重试重新导入新内容，不再只重试登记旧模板。
+                if (dataModal === 'importTemplate' && importedTemplateId) setImportedTemplateId('')
+              }}
               placeholder={dataModal === 'export' ? '' : '{ ... }'}
               spellCheck={false}
               style={{ width: '100%', height: 260, fontSize: 11, padding: 6, boxSizing: 'border-box', ...mono, resize: 'vertical' }}

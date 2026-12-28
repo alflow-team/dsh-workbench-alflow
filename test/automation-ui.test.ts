@@ -18,6 +18,7 @@ const item = (over: Partial<AutomationItem>): AutomationItem => ({
 const render = (state: AutomationState | null, over: Record<string, unknown> = {}) => renderToStaticMarkup(
   React.createElement(AutomationListView, {
     state,
+    projectId: 'p1',
     workflowIds,
     workflowNames,
     onToggle: () => undefined,
@@ -34,11 +35,12 @@ describe('自动化页', () => {
     expect(render({ supported: true, automations: [] })).toContain('宿主里还没有定时任务')
   })
 
-  it('每条显示名称、下次触发、启停按钮和绑定流程；prompt / 任务 id / 上次触发只在 hover', () => {
+  it('每条显示名称、下次触发、启停按钮和绑定流程；prompt 预览 / 任务 id / 上次触发只在 hover', () => {
     const active = item({
       id: 'sched-1',
       title: '每周发版班车',
-      prompt: '建一张发版票',
+      promptPreview: '建一张发版票',
+      promptTruncated: false,
       scheduledAt: '2026-12-27T02:00:00.000Z',
       lastDeliveredAt: '2026-12-20T02:00:00.000Z',
       status: 'active',
@@ -55,10 +57,11 @@ describe('自动化页', () => {
     expect(html).toContain('<option value="t2" selected="">发版流程</option>')
     expect(html).toContain('项目默认流程')
     expect(html).toContain('不绑定')
-    // 技术细节只在 title（hover）里，主行不堆解释性文字。
-    expect(html).toContain('title="建一张发版票')
+    // 技术细节只在 title（hover）里，主行不堆解释性文字；绑定条目有「查看全文」。
+    expect(html).toContain('prompt 预览：建一张发版票')
     expect(html).toContain('任务 id：sched-1')
     expect(html).toContain('上次触发：')
+    expect(html).toContain('查看全文')
     expect(html).not.toContain('>建一张发版票<')
   })
 
@@ -76,6 +79,22 @@ describe('自动化页', () => {
     expect(html).toContain('<option value="__none__" selected="">不绑定</option>')
     // 绑定的流程已不在登记列表里：仍显示出来，不会变成空白下拉。
     expect(html).toContain('（未登记）')
+  })
+
+  it('未绑定条目的 hover 不含 prompt；绑定条目才有摘录与「查看全文」', () => {
+    const html = render({
+      supported: true,
+      automations: [
+        item({ id: 'u', bound: false }),
+        item({ id: 'b', bound: true, promptPreview: '预览', promptTruncated: true }),
+      ],
+    })
+    const unboundPart = html.split('id="')[0]
+    expect(html).toContain('prompt 预览：预览…')
+    expect(html).toContain('查看全文')
+    expect(html.match(/查看全文/g)?.length).toBe(1)
+    // 未绑定条目的 title 里没有 prompt 相关文字（整页只出现一次预览）。
+    expect((html.match(/prompt 预览：/g) ?? []).length).toBe(1)
   })
 
   it('读取失败显示错误态（不显示列表），刷新按钮仍在', () => {

@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   FlowTemplateField,
   NewTemplateDialog,
+  ProjectWorkflowsSection,
   TemplateRegisterChecks,
   flowTemplateGroups,
   hasTemplateChoice,
@@ -280,5 +281,49 @@ describe('新建模板弹窗 / 导入弹窗勾选（静态渲染）', () => {
     )
     expect(asDefault).toContain('<input type="checkbox" disabled="" checked=""/>')
     expect(asDefault.match(/type="checkbox"[^>]*checked=""/g)).toHaveLength(2)
+  })
+})
+
+
+describe('项目设置「项目流程」区（#24 FR-14）', () => {
+  it('AC-52：列出全部模板（名称 / id / 节点数 / 内置标记）、默认行禁用、给出设为默认与在途票提示', () => {
+    const tickets = [
+      { id: 't1', workflowId: 'req-flow', archived: false, status: 'dev' },
+      { id: 't2', workflowId: 'req-flow', archived: false, status: 'done' },
+      { id: 't3', workflowId: 'second-flow', archived: false, status: 'dev' },
+    ]
+    const html = renderToStaticMarkup(React.createElement(ProjectWorkflowsSection, {
+      project: { id: 'p', defaultWorkflowId: 'second-flow', workflowIds: ['second-flow'] },
+      workflows,
+      tickets: tickets as never,
+      onChanged: () => undefined,
+      onNotice: () => undefined,
+      onError: () => undefined,
+    }))
+    expect(html).toContain('项目流程')
+    expect(html).toContain('建票只能选登记过的流程；取消登记不影响已在该流程上的票')
+    expect(html).toContain('需求交付流程')
+    expect(html).toContain('req-flow')
+    expect(html).toContain('2 节点')
+    expect(html).toContain('内置')
+    expect(html).toContain('（默认）')
+    expect(html).toContain('设为默认')
+    // 默认流程行勾选且禁用（默认流程始终在允许集合里）
+    expect(html).toContain('aria-label="登记 第二套流程"')
+    expect(html).toMatch(/<input[^>]*disabled=""[^>]*aria-label="登记 第二套流程"/)
+    // 未登记的 req-flow 有 1 张在途票（done 不算）
+    expect(html).toContain('1 张在途票在此流程上')
+  })
+
+  it('AC-55 空库时给出空态文案', () => {
+    const html = renderToStaticMarkup(React.createElement(ProjectWorkflowsSection, {
+      project: { id: 'p' },
+      workflows: [],
+      tickets: [],
+      onChanged: () => undefined,
+      onNotice: () => undefined,
+      onError: () => undefined,
+    }))
+    expect(html).toContain('还没有模板')
   })
 })

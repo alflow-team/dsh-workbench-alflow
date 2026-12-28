@@ -334,7 +334,7 @@ describe('ticket-session：任务级回复与模式', () => {
     service = new WorkbenchService(createStore(root))
     await service.importWorkflow(flow)
     const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-reply' })
-    await service.setMainSession(project.id, 'main-1')
+    await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
     const ticket = await service.createTicket({ projectId: project.id, title: '登录页', description: '要能扫码登录' })
     ticketId = ticket.id
     await service.dispatch({ ticketId, nodeId: 'spec', orchestratorSessionId: 'main-1' })
@@ -439,13 +439,17 @@ describe('ticket-session：任务级回复与模式', () => {
   it('回复只投给创建这张票的 main，不退到项目当前 main', async () => {
     const { state } = await service.read()
     const project = state.projects[0]!
-    await service.setMainSession(project.id, 'main-2')
+    await service.setMainSession(project.id, 'main-2', { hostAuthorized: true })
     agents['main-2'] = fakeAgent('main-2', 'running')
     const r = await replyToTicket(deps(), { ticketId, text: '换人了', target: 'ticket' })
     expect(r.sessionId).toBe('main-1')
   })
 
   it('派发会改编排会话，但不会改掉创建会话', async () => {
+    // #23 r6：dispatch 只接受属于本票项目的 orchestratorSessionId——main-9 绑了本项目的另一张票。
+    const project = (await service.read()).state.projects[0]!
+    const other = await service.createTicket({ projectId: project.id, title: 'main-9 的票' })
+    await service.bindSession(other.id, 'main-9', { hostAuthorized: true })
     await service.dispatch({ ticketId, nodeId: 'spec', orchestratorSessionId: 'main-9', force: true })
     const { state } = await service.read()
     const ticket = state.tickets.find((t) => t.id === ticketId)!
@@ -458,7 +462,7 @@ describe('ticket-session：任务级回复与模式', () => {
   it('建票时用调用方会话作为创建者，而不是项目当前 main', async () => {
     const { state } = await service.read()
     const project = state.projects[0]!
-    await service.setMainSession(project.id, 'main-2')
+    await service.setMainSession(project.id, 'main-2', { hostAuthorized: true })
     const created = await service.createTicket({ projectId: project.id, title: '工具建的票', creatorSessionId: 'main-1' })
     expect(created.creatorSessionId).toBe('main-1')
     const r = await replyToTicket(deps(), { ticketId: created.id, text: '发给创建者', target: 'ticket' })
@@ -468,7 +472,10 @@ describe('ticket-session：任务级回复与模式', () => {
   it('PTC 模式（exec.agent 为空）建票与派发：通过 agents.currentInitiator() 拿到真实调用方会话，不被 project.mainSessionId 污染', async () => {
     const p2 = await service.createProject({ name: 'P-PTC', defaultWorkflowId: 't-reply' })
     // 模拟面板当前停在另一个无关会话（如安装插件会话），把 project.mainSessionId 顶成了 main-other
-    await service.setMainSession(p2.id, 'main-other')
+    await service.setMainSession(p2.id, 'main-other', { hostAuthorized: true })
+    // #23 阻断-1 后 create_ticket 校验调用方归属：给 main-real-creator 种一张它建的票，
+    // 让它成为 p2 的「绑定了该项目票的编排会话」——项目 main 仍是无关的 main-other，本用例的测试点不变。
+    await service.createTicket({ projectId: p2.id, title: 'PTC 归属种子票', creatorSessionId: 'main-real-creator' })
     const reg = new Map<string, { execute(args: any, exec: any): Promise<any> }>()
     const ptcHost = {
       get(name: string) {
@@ -504,7 +511,7 @@ describe('ticket-session：任务级回复与模式', () => {
   it('启动修复给老票补创建者；详情也可以手动绑定', async () => {
     const p2 = await service.createProject({ name: 'P3', defaultWorkflowId: 't-reply' })
     const old = await service.createTicket({ projectId: p2.id, title: '老票' })
-    await service.bindSession(old.id, 'main-7')
+    await service.bindSession(old.id, 'main-7', { hostAuthorized: true })
     const repaired = await service.repairLegacyRounds()
     expect(repaired.creators).toBeGreaterThanOrEqual(1)
     const { state } = await service.read()
@@ -615,6 +622,7 @@ describe('alflow_* 工具：回复任务与执行模式', () => {
       const service = new WorkbenchService(createStore(root))
       await service.importWorkflow(flow)
       const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-reply' })
+      await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
       const ticket = await service.createTicket({ projectId: project.id, title: '登录页' })
       await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
 

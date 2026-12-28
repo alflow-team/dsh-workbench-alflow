@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 import type { Ticket } from '../src/domain/types'
-import { MAX_TOOLTIP_CHILDREN, tooltipChildren, usefulStatusDetail } from '../client/status-tooltip'
+import { tooltipChildren, usefulStatusDetail } from '../client/status-tooltip'
 
 function ticket(id: string, number: number, patch: Partial<Ticket> = {}): Ticket {
   return {
@@ -46,7 +46,7 @@ describe('任务状态 tooltip', () => {
     expect(detail?.endsWith('…')).toBe(true)
   })
 
-  it('列出每个子任务的完成情况，未完成项优先，最多 3 条并返回剩余数量', () => {
+  it('列出全部子任务：未完成项优先、超过 3 条也不截断、不返回剩余数量', () => {
     const parent = ticket('parent', 1)
     const children = [
       ticket('done', 2, { parentId: parent.id, status: 'done' }),
@@ -55,23 +55,46 @@ describe('任务状态 tooltip', () => {
       ticket('run-2', 5, { parentId: parent.id }),
       ticket('human', 6, { parentId: parent.id, waitReason: 'waiting_human' }),
       ticket('run-3', 7, { parentId: parent.id }),
+      ticket('no-agent', 8, { parentId: parent.id, waitReason: 'no_agent' }),
+      ticket('cancelled', 9, { parentId: parent.id, status: 'cancelled' }),
+      ticket('archived', 10, { parentId: parent.id, archived: true }),
     ]
     const result = tooltipChildren([parent, ...children], parent.id)
-    expect(result.visible).toHaveLength(MAX_TOOLTIP_CHILDREN)
-    expect(result.visible.map((item) => item.id)).toEqual(['human', 'env-1', 'run-1'])
-    expect(result.remaining).toBe(3)
+    expect(Array.isArray(result)).toBe(true)
+    expect(result.map((item) => item.id)).toEqual([
+      'human',
+      'env-1',
+      'no-agent',
+      'run-1',
+      'run-2',
+      'run-3',
+      'done',
+      'cancelled',
+    ])
   })
 
-  it('子任务不超过 3 个时，已完成和已取消项也全部保留', () => {
+  it('已完成和已取消的子任务也全部保留（终态不丢、排序在同档按 #number 升序）', () => {
     const parent = ticket('parent', 1)
     const children = [
-      ticket('done', 2, { parentId: parent.id, status: 'done' }),
       ticket('running', 3, { parentId: parent.id }),
-      ticket('cancelled', 4, { parentId: parent.id, status: 'cancelled' }),
+      ticket('done-2', 4, { parentId: parent.id, status: 'done' }),
+      ticket('cancelled', 5, { parentId: parent.id, status: 'cancelled' }),
+      ticket('done-1', 2, { parentId: parent.id, status: 'done' }),
     ]
     const result = tooltipChildren([parent, ...children], parent.id)
-    expect(result.visible.map((item) => item.id)).toEqual(['running', 'done', 'cancelled'])
-    expect(result.remaining).toBe(0)
+    expect(result.map((item) => item.id)).toEqual(['running', 'done-1', 'done-2', 'cancelled'])
+  })
+
+  it('状态标签 hover 不再有 3 条上限或「另 N 个子任务…」提示，标题不再单行省略', async () => {
+    const kanban = await readFile(new URL('../client/kanban.tsx', import.meta.url), 'utf8')
+    const tooltip = await readFile(new URL('../client/status-tooltip.ts', import.meta.url), 'utf8')
+    expect(tooltip).not.toContain('MAX_TOOLTIP_CHILDREN')
+    expect(kanban).not.toContain('MAX_TOOLTIP_CHILDREN')
+    expect(kanban).not.toContain('remaining')
+    expect(kanban).not.toContain('个子任务…')
+    expect(kanban).toContain('tooltipChildren(allTickets, t.id)')
+    expect(kanban).toContain('overflowY: \'auto\'')
+    expect(kanban).toContain('overflowWrap: \'anywhere\'')
   })
 
   it('列表和看板整行不再触发状态 hover；只有 StatusBadge 自身接收鼠标事件', async () => {

@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  NAVIGATION_NEXT_WAIT_MS,
   NAVIGATION_NOTICE_MS,
   agentNavigationNotice,
   commitNavigation,
@@ -298,6 +299,28 @@ describe('轮询器：字段齐全 / 单飞 / 去重 / dispose', () => {
       workspaceId: 'w1',
       waitMs: 1000,
     })
+    stop()
+  })
+
+  it('不传 waitMs 时默认长轮询 = NAVIGATION_NEXT_WAIT_MS（5000，≤5s），不给 DSH 官方更新 10s 排空添堵', async () => {
+    // DSH Desktop 安装官方更新前 update-tasks lock 以 10s 为上限排空在途 /api；
+    // 客户端入口层无条件常驻这条长轮询，默认值必须远小于 10s。
+    expect(NAVIGATION_NEXT_WAIT_MS).toBe(5000)
+    expect(NAVIGATION_NEXT_WAIT_MS).toBeLessThanOrEqual(5000)
+    const f = fakeSource()
+    const runtime = createNavigationRuntime({
+      source: f.source,
+      clientId: 'client-test',
+      shell: 'sidebar',
+      retryMs: 5,
+      watchPageEvents: false,
+    })
+    const { target } = applyTarget()
+    runtime.setTarget(target)
+    const stop = runtime.start()
+    await until(() => f.nextCalls.length >= 1)
+    expect(f.nextCalls[0]!.input.waitMs).toBe(5000)
+    expect(f.nextCalls[0]!.input.waitMs).toBeLessThanOrEqual(5000)
     stop()
   })
 

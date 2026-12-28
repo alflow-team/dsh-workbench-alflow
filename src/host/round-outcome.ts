@@ -105,6 +105,48 @@ export function assistantTexts(events: RoundEvent[] | undefined): AssistantText[
   return out
 }
 
+/**
+ * #40 F3：assistant 文本 + send_message 入参，按事件先后排列（两者可能都没有 seq / time，所以不排序、按索引归并）。
+ * 子代理按 DSH 约定「用 send_message 把结果发给父代理、随后结束」时，结果块只在工具入参里，assistant 正文可能没有。
+ * 事件形状（DSH SessionEvent）：`tool/call: { turn, step, callId, name, arguments: string(JSON) }`；兼容 arguments 为对象。
+ */
+export function resultTexts(events: RoundEvent[] | undefined): AssistantText[] {
+  const out: AssistantText[] = []
+  const list = events ?? []
+  let lastTurnStart = -1
+  for (let i = 0; i < list.length; i++) if (list[i]?.type === 'turn/start') lastTurnStart = i
+  const push = (e: RoundEvent, i: number, text: string) => {
+    if (text.trim()) out.push({ text, seq: e.seq, at: e.time, afterLastTurnStart: lastTurnStart >= 0 && i > lastTurnStart })
+  }
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i]!
+    if (e.type === 'assistant/message') {
+      const m = (e.data as { message?: unknown } | undefined)?.message ?? e.message
+      const msg = m as { role?: string; content?: unknown } | undefined
+      if (msg?.role === 'assistant') push(e, i, eventMessageText(msg.content))
+    } else if (e.type === 'tool/call') {
+      push(e, i, sendEventMessage(e))
+    }
+  }
+  return out
+}
+
+/** tool/call 事件里 send_message 的 message 入参文本；不是 send_message / 解析不出 → 空串。 */
+function sendEventMessage(e: RoundEvent): string {
+  const d = e.data as { name?: unknown; arguments?: unknown; args?: unknown; input?: unknown } | undefined
+  if (d?.name !== 'send_message') return ''
+  let args: unknown = d.arguments ?? d.args ?? d.input
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args)
+    } catch {
+      args = undefined
+    }
+  }
+  const message = (args as { message?: unknown } | undefined)?.message
+  return typeof message === 'string' ? message : ''
+}
+
 /** 最后一条非空 assistant 文本。 */
 export function lastAssistantText(events: RoundEvent[] | undefined): string {
   const texts = assistantTexts(events)
@@ -192,7 +234,8 @@ export function resultFromEvents(
   events: RoundEvent[] | undefined,
   fallbackText?: string,
 ): { parsed?: ParsedResult; hasSentinel: boolean; fromCurrentTurn: boolean } {
-  const texts = assistantTexts(events)
+  // #40 F3：assistant 文本与 send_message 入参按事件顺序合并后同一套优先级（最后一次 turn/start 之后 → 回退文本 → 更早）。
+  const texts = resultTexts(events)
   const current = texts.filter((t) => t.afterLastTurnStart)
   for (let i = current.length - 1; i >= 0; i--) {
     const parsed = parseAlflowResult(current[i]!.text)

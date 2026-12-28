@@ -148,9 +148,9 @@ beforeEach(async () => {
   await service.importWorkflow(unregisteredFlow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 'software-dev-standard' })).id
   await service.setProjectWorkflows({ projectId, workflowIds: ['software-dev-standard', 'req-flow'] })
-  await service.setMainSession(projectId, 'main-p')
+  await service.setMainSession(projectId, 'main-p', { hostAuthorized: true })
   otherProjectId = (await service.createProject({ name: 'Q', defaultWorkflowId: 'software-dev-standard' })).id
-  await service.setMainSession(otherProjectId, 'main-q')
+  await service.setMainSession(otherProjectId, 'main-q', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-p', 'main-q', 'bound-p', 'bound-q', 'stranger']))
 })
@@ -422,7 +422,7 @@ describe('换流程迁移：拒绝条件（失败时票完全不变）', () => {
   it('调用方不是该项目 main 会话 / 绑在别的项目票上的会话 → workflow_caller_project_mismatch', async () => {
     const ticketId = await legacyTicketAt('code-review')
     const otherTicket = await service.createTicket({ projectId: otherProjectId, title: 'Q 的票' })
-    await service.bindSession(otherTicket.id, 'bound-q')
+    await service.bindSession(otherTicket.id, 'bound-q', { hostAuthorized: true })
     for (const sessionId of ['main-q', 'bound-q', 'stranger']) {
       await expectRejectedUnchanged(ticketId, 'workflow_caller_project_mismatch', () =>
         service.migrateTicketWorkflow(ticketId, { targetWorkflowId: 'req-flow', targetNodeId: 'code-review' }, sessionId),
@@ -451,7 +451,7 @@ describe('换流程迁移：调用方归属放行', () => {
     expect(mainResult.activity.text).toContain('由项目 main 会话 main-p 发起')
 
     const viaBound = await legacyTicketAt('merge')
-    await service.bindSession(viaBound, 'bound-p')
+    await service.bindSession(viaBound, 'bound-p', { hostAuthorized: true })
     const boundResult = await service.migrateTicketWorkflow(
       viaBound,
       { targetWorkflowId: 'req-flow', targetNodeId: 'merge' },

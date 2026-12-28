@@ -7,7 +7,9 @@ import { command, projectWorkflowIds, type Project, type WorkflowDef } from './a
 export interface AutomationItem {
   id: string
   title: string
-  prompt?: string
+  /** #24 FR-13：绑定条目才带 200 字预览（换行已折叠）；未绑定条目没有任何 prompt 字段。 */
+  promptPreview?: string
+  promptTruncated?: boolean
   /** 下次触发时间（宿主给的 ISO 字符串）。 */
   scheduledAt?: string
   status: 'active' | 'paused' | 'ended' | 'unknown'
@@ -46,10 +48,10 @@ function formatTime(iso: string | undefined): string {
   return Number.isNaN(at.getTime()) ? iso : at.toLocaleString()
 }
 
-/** hover 里的技术细节：prompt、任务 id、上次触发时间。 */
+/** hover 里的技术细节：绑定条目显示 prompt 预览，未绑定条目没有任何 prompt。 */
 function detailOf(item: AutomationItem): string {
   return [
-    item.prompt,
+    item.bound && item.promptPreview ? `prompt 预览：${item.promptPreview}${item.promptTruncated ? '…' : ''}` : '',
     `任务 id：${item.id}`,
     item.lastDeliveredAt ? `上次触发：${formatTime(item.lastDeliveredAt)}` : '',
   ].filter(Boolean).join('\n')
@@ -58,6 +60,7 @@ function detailOf(item: AutomationItem): string {
 /** 纯展示：读到的定时任务 + 绑定关系；数据读取和写操作在 AutomationPanel。 */
 export function AutomationListView(props: {
   state: AutomationState | null
+  projectId: string
   workflowIds: string[]
   workflowNames: Map<string, string>
   busyId?: string
@@ -65,7 +68,30 @@ export function AutomationListView(props: {
   onBind: (item: AutomationItem, value: string) => void
   onRefresh: () => void
 }) {
-  const { state, workflowIds, workflowNames, busyId, onToggle, onBind, onRefresh } = props
+  const { state, projectId, workflowIds, workflowNames, busyId, onToggle, onBind, onRefresh } = props
+  const [fullPrompts, setFullPrompts] = useState<Record<string, { open: boolean; loading?: boolean; text?: string; error?: string }>>({})
+  const toggleFullPrompt = async (item: AutomationItem) => {
+    const current = fullPrompts[item.id]
+    if (current?.open) {
+      setFullPrompts((prev) => ({ ...prev, [item.id]: { ...current, open: false } }))
+      return
+    }
+    if (current?.text !== undefined) {
+      setFullPrompts((prev) => ({ ...prev, [item.id]: { ...current, open: true } }))
+      return
+    }
+    setFullPrompts((prev) => ({ ...prev, [item.id]: { open: true, loading: true } }))
+    try {
+      const r = await command<{ prompt?: string }>({ op: 'automation.prompt', input: { projectId, scheduleId: item.id } })
+      if (!r.ok || !r.result) {
+        setFullPrompts((prev) => ({ ...prev, [item.id]: { open: true, error: r.error?.message ?? '读取失败' } }))
+        return
+      }
+      setFullPrompts((prev) => ({ ...prev, [item.id]: { open: true, text: r.result?.prompt ?? '' } }))
+    } catch (error) {
+      setFullPrompts((prev) => ({ ...prev, [item.id]: { open: true, error: (error as Error).message || '读取失败' } }))
+    }
+  }
   return (
     <div style={{ flex: 1, minHeight: 0, overflow: 'auto', fontSize: 12 }} data-testid="automation-panel">
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
@@ -109,11 +135,18 @@ export function AutomationListView(props: {
                 background: 'var(--af-surface-2)',
               }}
             >
-              <span
-                title={detailOf(item)}
-                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 }}
-              >
-                {item.title}
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <span
+                  title={detailOf(item)}
+                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 }}
+                >
+                  {item.title}
+                </span>
+                {item.bound && (
+                  <button type="button" style={btn} onClick={() => void toggleFullPrompt(item)}>
+                    {fullPrompts[item.id]?.open ? '收起全文' : '查看全文'}
+                  </button>
+                )}
               </span>
               <span
                 title={item.scheduledAt}
@@ -148,6 +181,15 @@ export function AutomationListView(props: {
                   <option value={item.workflowId}>{workflowNames.get(item.workflowId) ?? item.workflowId}（未登记）</option>
                 )}
               </select>
+              {fullPrompts[item.id]?.open && (
+                <div style={{ gridColumn: '1 / -1', whiteSpace: 'pre-wrap', fontSize: 12, opacity: 0.85 }}>
+                  {fullPrompts[item.id]?.loading
+                    ? '读取中…'
+                    : fullPrompts[item.id]?.error
+                      ? `读取失败：${fullPrompts[item.id]!.error}`
+                      : fullPrompts[item.id]?.text}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -195,7 +237,7 @@ export function AutomationPanel(props: {
     try {
       const r = await command<{ ok: boolean; message?: string }>({
         op: 'automation.setActive',
-        input: { scheduleId: item.id, active: item.status !== 'active' },
+        input: { projectId: project.id, scheduleId: item.id, active: item.status !== 'active' },
       })
       if (!r.ok) return onError(r.error?.message ?? '启停失败')
       // 宿主拒绝时外层 ok 仍为 true，失败原因在 result 里。
@@ -233,6 +275,7 @@ export function AutomationPanel(props: {
   return (
     <AutomationListView
       state={state}
+      projectId={project.id}
       workflowIds={workflowIds}
       workflowNames={workflowNames}
       busyId={busyId}
