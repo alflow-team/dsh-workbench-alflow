@@ -1,0 +1,312 @@
+// 从宿主 Context 取平台服务的最小访问器（03 §10 已知坑）。
+// Cordis 规则：插件没有 inject 某服务时，属性访问 ctx.xxx 会抛 "cannot get property ... without inject"，
+// 只能走 ctx.get(name)；strict=true 只返回已 active 的服务，取不到再用 strict=false 试一次。
+
+export interface HostLike {
+  get?(name: string, strict?: boolean): unknown
+}
+
+export interface CatalogEvent {
+  type: string
+  data?: { childId?: string; label?: string; name?: string }
+}
+
+export interface SessionQueryLike {
+  readSurface(sessionId: string): Promise<unknown>
+  readSession?(sessionId: string): Promise<{ events: CatalogEvent[] }>
+}
+
+export interface SubagentsLike {
+  /**
+   * DSH 的正式子代理启动接口。`delivery: 'parent'` 会把完成结果通知给
+   * 原 main；同时平台会在该 main 的 catalog 中占用 `name`，同名二次启动
+   * 会被拒绝，因此它也是崩溃重试时的幂等边界。
+   */
+  startActivation?(spec: {
+    provider: string
+    parent: AgentLike
+    name?: string
+    label: string
+    cwd?: string
+    prompt: Array<{ type: 'text'; text: string }>
+    signal: AbortSignal
+    delivery: 'parent'
+  }): Promise<{
+    childId: string
+    name: string
+    messageId?: string
+    result?: Promise<unknown>
+    dispose(): Promise<void>
+  }>
+  listChildren?(parentSessionId: string): Promise<{ id: string; label?: string }[]>
+  /** DSH 0.3：不创建 live Agent，只遍历可达的子会话目录。 */
+  listDescendants?(
+    rootSessionId: string,
+    signal?: AbortSignal,
+  ): Promise<Array<{ id: string; kind?: 'child' | 'diagnostic'; name?: string; label?: string; parentId?: string }>>
+  interruptByParent?(child: string, parent: string, mode: 'continuable'): unknown
+  interruptByUser?(childSessionId: string): unknown
+  interrupt?(targetSessionId: string, authority: { kind: 'user' }): unknown
+  /**
+   * 浏览器侧「给子代理发一条消息」的正式通道（0.2.2-rc.5 起）：常驻子代理直接投递，
+   * 不常驻的按 catalog 冷恢复后再投递；一次性（one-shot）子代理会抛 subagent/not-resumable。
+   */
+  prompt?(
+    request: { requestId: string; childSessionId: string; delivery: 'steer' | 'queue'; content: Array<{ type: 'text'; text: string }> },
+    /** 必传：平台在投递前会 signal.throwIfAborted()。 */
+    signal: AbortSignal,
+  ): Promise<{ messageId: string }>
+}
+
+/** 投给 agent 的一条用户消息（平台 createUserMessage 的同构体：id 用 uuid，运行时只做透传）。 */
+export interface UserMessageLike {
+  id: string
+  role: 'user'
+  content: Array<{ type: 'text'; text: string }>
+  /** DSH message sources are merge-extensible. The workbench uses alflow-recovery for host controls. */
+  source: { kind: string } & Record<string, unknown>
+}
+
+/** 平台 Agent 句柄的最小面（ctx.agents.get 的返回值）。 */
+export interface AgentLike {
+  readonly id: string
+  readonly status: 'idle' | 'running'
+  steer(message: UserMessageLike): void
+  followup(message: UserMessageLike): void
+  inject?(message: UserMessageLike): void
+  /** DSH 按会话切模型接口（可选，不同宿主版本可能不存在）。 */
+  model?: {
+    select?(selection: { provider: string; model: string; reasoningEffort?: string }): void
+  }
+  /** 平台会话元数据（用于 agent/created 时识别子代理与父会话）。 */
+  session?: {
+    id?: string
+    header?: {
+      id?: string
+      origin?: string
+      parentSession?: string
+      /** 会话创建时的工作目录（P1-8 认领时用来匹配本票 worktree）。 */
+      cwd?: string
+    }
+  }
+  /** Agent 作用域 Context（当子代理未挂载 agent.model.select 时，可通过 agent/request 钩子切模型）。 */
+  ctx?: {
+    on?(event: string, listener: (...args: any[]) => any): () => void
+    /** Agent 作用域的工具可见性：节点子代理只保留执行所需工具，减少 schema token。 */
+    tools?: {
+      restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): unknown
+    }
+  }
+}
+
+export interface AgentsLike {
+  get(id: string): AgentLike | undefined
+  /** DSH AgentRegistry exposes all live agents; older hosts may omit it. */
+  list?(): AgentLike[]
+  /** DSH AsyncLocalStorage 发起方 Agent：PTC（run_code）嵌套工具调用时 exec.agent 为空，靠它拿真实调用方会话 id。 */
+  currentInitiator?(): AgentLike | undefined
+}
+
+/** ctx.workingDirectory：DSH 会话当前真实工作目录（不是可能滞后的 Session header cwd）。 */
+export interface WorkingDirectoryLike {
+  get?(session: unknown): string | undefined
+  ensure?(agent: AgentLike, signal?: AbortSignal): Promise<string>
+}
+
+/** ctx.workspaceRegistry：项目 workspaceId → 本机路径。旧云项目只有 workspaceId，靠它判断当前 cwd。 */
+export interface WorkspaceRegistryLike {
+  get?(id: string): { id?: string; path?: string; sessionIds?: string[] } | undefined
+  list?(): Array<{ id?: string; workspaceId?: string; path?: string; sessionIds?: string[] }>
+}
+
+/** 宿主工具执行面：用于不经模型直接调用平台 `subagent` 工具。 */
+export interface ToolsLike {
+  execute(input: {
+    calls: ReadonlyArray<{
+      type: 'tool-call'
+      id: string
+      name: string
+      arguments: string
+    }>
+    signal: AbortSignal
+    agent?: AgentLike
+  }): Promise<{
+    results?: Array<{
+      callId?: string
+      result?: {
+        isError?: boolean
+        value?: unknown
+        error?: { message?: string }
+        content?: Array<{ type?: string; text?: string }>
+      }
+    }>
+  }>
+}
+
+/**
+ * 宿主是否真的在执行。
+ *
+ * 旧版 DSH 的 agents.get 只返回 live 会话，没有 status；新版会保留已冷恢复但
+ * 当前空闲的 Agent。后者不能因为“对象还在”就被当成 running。
+ */
+export function agentIsRunning(agent: unknown): boolean {
+  if (!agent || typeof agent !== 'object') return false
+  const status = (agent as { status?: unknown }).status
+  if (status === 'running') return true
+  if (status === 'idle') return false
+  // 兼容没有 status 字段的旧宿主：能 get 到即视为常驻执行中。
+  return true
+}
+
+export interface ModelCatalogGroupLike {
+  id: string
+  name: string
+  models: Array<{
+    id: string
+    name: string
+    description?: string
+    reasoning?: {
+      efforts?: Array<{ id: string; name: string }>
+      defaultEffort?: string
+    }
+  }>
+}
+
+export interface ModelCatalogLike {
+  groups?: ModelCatalogGroupLike[]
+  default?: { provider: string; model: string; reasoningEffort?: string }
+}
+
+/** ctx.modelController：DSH 0.3+ 的全局模型目录服务（`ctx.remote.models.catalog` 的宿主实现）。 */
+export interface ModelControllerLike {
+  catalog?(): Promise<ModelCatalogLike> | ModelCatalogLike
+}
+
+/** ctx.llm：模型目录的底层注册表；modelController 不可用时由宿主兼容层直接读取。 */
+export interface LlmLike {
+  listProviders?(): Array<{ id: string; name: string }> | Promise<Array<{ id: string; name: string }>>
+  listModels?(provider: string): Promise<Array<{ id: string; name: string; description?: string }>>
+  resolveModelInfo?(provider: string, model: string): Promise<{
+    reasoning?: {
+      efforts?: Array<{ id: string; name: string }>
+      defaultEffort?: string
+    }
+  }>
+}
+
+/** ctx.agentDefaultModel：目录里没有显式默认项时，从这里读当前选择。 */
+export interface AgentDefaultModelLike {
+  currentSelection?(): { provider: string; model: string; reasoningEffort?: string } | undefined
+}
+
+/** ctx.sessionController：普通会话（含冷恢复）的正式投递通道；子代理会话会被它拒绝。 */
+export interface SessionControllerLike {
+  /**
+   * 宿主面 SessionController.prompt(request, signal)：第二个参数是 AbortSignal，
+   * source（kind=user + rpcId=requestId + principal）由平台自己构造，不能从外面传。
+   */
+  prompt?(
+    request: { sessionId: string; requestId: string; mode: 'steer' | 'queue'; content: Array<{ type: 'text'; text: string }> },
+    signal: AbortSignal,
+  ): Promise<{ accepted: boolean }>
+  /** DSH 模型目录（供按角色选模型与切换前校验）。 */
+  modelCatalog?(): Promise<ModelCatalogLike>
+  /**
+   * DSH 0.3+ 的会话级选模型入口。空闲 / 冷会话不保证有 live agent，
+   * 这个方法仍能按 sessionId 持久化模型选择，是新会话选模型的可靠兜底。
+   */
+  selectModel?(request: {
+    sessionId: string
+    provider: string
+    model: string
+    reasoningEffort?: string
+  }): Promise<{ selected?: { provider: string; model: string; reasoningEffort?: string } } | unknown>
+  /** 解析并拿到任意会话的 Agent 句柄。 */
+  resolveAgent?(sessionId: string): Promise<{ agent?: AgentLike; error?: unknown }>
+  /** 会话创建 / 创建后设置侧栏显示标题。 */
+  rename?(request: { sessionId: string; title: string }): Promise<unknown>
+}
+
+export interface CommandResultLike {
+  commandId?: string
+  result: { kind: 'success' | 'error'; text?: string }
+}
+
+/**
+ * ctx.commands：按 agent 解析命令（preset 里的 /plan 就靠它）。
+ * 桌面 profile 把 plan-mode 放在 agent preset 的隔离域里，宿主 ctx 拿不到 ctx.planMode，
+ * 所以进出 plan 模式统一走 `/plan`、`/plan off`。
+ */
+export interface CommandsLike {
+  execute(agent: AgentLike, line: string, attachments: unknown[], signal: AbortSignal): Promise<CommandResultLike | undefined>
+}
+
+export interface GoalViewLike {
+  id: string
+  revision: number
+  objective: string
+  phase: 'active' | 'paused' | 'blocked' | 'complete'
+  roundsStarted: number
+  maxGoalRounds: number
+  activation: 'armed' | 'disarmed'
+}
+
+/** ctx.goals：目标服务留在宿主面（web-app 只把 command-goal / tool-goal 挪进 preset）。 */
+export interface GoalsLike {
+  get(agent: AgentLike): GoalViewLike | undefined
+  create(agent: AgentLike, request: { objective: string; maxGoalRounds?: number }): GoalViewLike
+  edit(agent: AgentLike, ref: { id: string; revision: number }, request: { objective?: string; maxGoalRounds?: number }): GoalViewLike
+  pause(agent: AgentLike, ref: { id: string; revision: number }): GoalViewLike
+  resume(agent: AgentLike, ref: { id: string; revision: number }): GoalViewLike
+  clear(agent: AgentLike, ref: { id: string; revision: number }): unknown
+}
+
+function lookup(ctx: HostLike | undefined, name: string): unknown {
+  if (typeof ctx?.get !== 'function') return undefined
+  try {
+    const value = ctx.get(name)
+    if (value !== undefined && value !== null) return value
+  } catch {}
+  try {
+    const value = ctx.get(name, false)
+    if (value !== undefined && value !== null) return value
+  } catch {}
+  return undefined
+}
+
+export const PlatformServices = {
+  sessionQuery: (ctx?: HostLike): SessionQueryLike | undefined => lookup(ctx, 'sessionQuery') as SessionQueryLike | undefined,
+  subagents: (ctx?: HostLike): SubagentsLike | undefined => lookup(ctx, 'subagents') as SubagentsLike | undefined,
+  agents: (ctx?: HostLike): AgentsLike | undefined => lookup(ctx, 'agents') as AgentsLike | undefined,
+  workingDirectory: (ctx?: HostLike): WorkingDirectoryLike | undefined => lookup(ctx, 'workingDirectory') as WorkingDirectoryLike | undefined,
+  workspaceRegistry: (ctx?: HostLike): WorkspaceRegistryLike | undefined => lookup(ctx, 'workspaceRegistry') as WorkspaceRegistryLike | undefined,
+  sessionController: (ctx?: HostLike): SessionControllerLike | undefined => lookup(ctx, 'sessionController') as SessionControllerLike | undefined,
+  modelController: (ctx?: HostLike): ModelControllerLike | undefined => lookup(ctx, 'modelController') as ModelControllerLike | undefined,
+  llm: (ctx?: HostLike): LlmLike | undefined => lookup(ctx, 'llm') as LlmLike | undefined,
+  agentDefaultModel: (ctx?: HostLike): AgentDefaultModelLike | undefined => lookup(ctx, 'agentDefaultModel') as AgentDefaultModelLike | undefined,
+  commands: (ctx?: HostLike): CommandsLike | undefined => lookup(ctx, 'commands') as CommandsLike | undefined,
+  goals: (ctx?: HostLike): GoalsLike | undefined => lookup(ctx, 'goals') as GoalsLike | undefined,
+  tools: (ctx?: HostLike): ToolsLike | undefined => lookup(ctx, 'tools') as ToolsLike | undefined,
+  /** 宿主定时任务（schedule）；自动化入口用。类型在 host/automation.ts。 */
+  schedule: (ctx?: HostLike): import('./automation').ScheduleLike | undefined =>
+    lookup(ctx, 'schedule') as import('./automation').ScheduleLike | undefined,
+}
+
+/**
+ * 中断一个子代理。平台版本差异（真机 2026-12-02）：
+ * - npx 缓存的 @deepseek-ai/dsh-subagent 0.2.0-rc.2：interruptByParent(child, parent, 'continuable')；
+ * - 本机 Desktop 内置版本：没有 interruptByParent / listChildren，只有 interruptByUser(childSessionId)
+ *   （Remote 面，Gateway 授权，缺席目标为 no-op）和核心原语 interrupt(id, {kind:'user'})。
+ * 按新到旧依次尝试；UI 的「中断」是用户操作，语义上就是 {kind:'user'}。
+ */
+export function interruptChild(subagents: SubagentsLike, childSessionId: string, parentSessionId?: string): unknown {
+  if (typeof subagents.interruptByParent === 'function') {
+    return subagents.interruptByParent(childSessionId, parentSessionId ?? '', 'continuable')
+  }
+  if (typeof subagents.interruptByUser === 'function') return subagents.interruptByUser(childSessionId)
+  if (typeof subagents.interrupt === 'function') {
+    subagents.interrupt(childSessionId, { kind: 'user' })
+    return { accepted: true }
+  }
+  throw new Error('宿主没有提供子代理中断接口（interruptByParent / interruptByUser / interrupt）。')
+}

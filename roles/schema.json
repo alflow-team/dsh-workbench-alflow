@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AlFlow Role Templates Schema",
+  "description": "Schema for role template configuration files (default.json, user.json)",
+  "type": "object",
+  "required": ["version", "projectTypes"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "description": "Schema version"
+    },
+    "projectTypes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "roles"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]+$",
+            "description": "Unique project type identifier (lowercase, hyphens, underscores)"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Human-readable project type name"
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional description of the project type"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+            "required": ["role", "label", "systemPrompt"],
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,49}$",
+                  "description": "Canonical role name (lowercase, max 50 chars, must start with letter)"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Human-readable role display name"
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Role description"
+                },
+                "aliases": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Short aliases for backward-compatible query params"
+                },
+                "systemPrompt": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "System prompt for this role"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

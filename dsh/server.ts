@@ -1,0 +1,2128 @@
+/**
+ * host 侧入口（在 Harness 进程里跑，有文件 IO）。
+ *
+ * - 注入 `connection`，用 `ctx.connection.fetch.register` 暴露 HTTP 风格路由（已验证：不是 Typert）。
+ * - 数据目录由 cordis.patch.yml 的 `root: !!js dshHomePath('alflow-workbench')` 注入，
+ *   与插件安装目录分离，卸载不删数据。
+ * - 所有写操作走 `/api/alflow/command`，对应 WorkbenchService 的唯一写入口。
+ */
+import Schema from '@deepseek-ai/schemastery'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { access, readdir, readFile, realpath, rm, stat, statfs } from 'node:fs/promises'
+import { homedir, release as osRelease } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { isAbsolute, join } from 'node:path'
+import { createStore, StoreError } from '../src/store/json-store'
+import { WorkbenchService, ServiceError, isOrphanNodeRound } from '../src/domain/service'
+import { ALFLOW_TOOLS, allowMergeNodeSession, isIntakeBlockedTool, orchestratorSessionIds, registerAlflowTools, type ToolRuntimeLike } from '../src/tools'
+import {
+  ALFLOW_WORKBENCH_SERVICE,
+  createAlflowWorkbenchService,
+  type NavigateAckInput,
+  type NavigateInput,
+  type NavigationClientInput,
+  type TicketStatusInput,
+} from '../src/host/alflow-workbench'
+import type { WorkflowOperation } from '../src/domain/workflow-edit'
+import { RoleRegistry, type RoleModelConfig } from '../src/roles/registry'
+import { createSecretStore } from '../src/store/secrets'
+import { readChildSurface, resolveChildByCatalog } from '../src/host/child-session'
+import { PlatformServices, agentIsRunning, interruptChild } from '../src/host/platform-services'
+import { readProjectAutomations, setAutomationActive } from '../src/host/automation'
+import { createSettlementWatcher } from '../src/host/settlement'
+import { createSessionEventWatcher, sessionIdOf } from '../src/host/session-events'
+import { createRoleModelHook } from '../src/host/role-model-hook'
+import { installRoleSkills, MAIN_ROLE_SKILL_NAME, type RuntimeSkillRegistryLike } from '../src/host/role-skills'
+import { createAlflowVisibilityManager, isAlflowVisible } from '../src/host/alflow-visibility'
+import { createWorkObligationWorker } from '../src/host/work-obligation-worker'
+import { repairUnboundCurrentRounds } from '../src/host/unbound-repair'
+import { shouldBlockDirectSubagentCall } from '../src/host/subagent-dispatch-context'
+import { applyRoleModelToSession, readPlatformModelCatalog, sendSessionReply } from '../src/host/agent-session'
+import { parseTranscript, type LiveNode } from '../src/host/surface'
+import { createNodeEnvRuntime } from '../src/env/runtime'
+import { backfillRounds, knownSessionIds, mergeExecutionRecordRounds, roundsWithLiveness } from '../src/host/rounds'
+import {
+  classifyStopStatus,
+  deriveExecutionStatus,
+  deriveRemoteExecutionStatus,
+  type TicketExecutionStatus,
+} from '../src/host/stop-status'
+import type { RoundEvent } from '../src/host/round-outcome'
+import { docsCacheRoot, docsCacheTicketDir, resolveLocalDocForTicket, secretRuleFor } from '../src/host/local-docs'
+import { applyModeToTicket, continueTicketNode, modeStatus, replyToTicket, setModeAndApply, syncTicketModes } from '../src/host/ticket-session'
+import type { ExecMode, Ticket, WorkflowDef } from '../src/domain/types'
+import { SESSION_CONTROL_OPERATIONS, sessionBridgePolicy } from '../src/domain/session-bridge'
+import { RuntimeStore } from '../src/runtime/store'
+import { compareVersions, HotUpdateManager, type HotUpdateHmr } from '../src/runtime/hot-update'
+import { AutoUpdateManager, hasActiveRuntimeWork } from '../src/runtime/auto-update'
+import { sanitizeGitCommandLineConfig } from '../src/runtime/git-environment'
+import { createHostRuntimeRecovery } from '../src/host/runtime-recovery'
+import type { ToolEffectExecution, ToolEffectResult } from '../src/runtime/effects'
+import { version as WORKBENCH_VERSION } from '../package.json'
+
+export const name = 'dsh-workbench-alflow'
+export const inject = ['connection']
+export const Config = Schema.object({
+  root: Schema.string().required(),
+})
+
+const PREFIX = '/api/alflow'
+
+
+// 只声明用到的最小结构，避免把 @deepseek-ai/cordis 拉进运行时依赖。
+interface FetchRoute {
+  path: string
+  methods?: string[]
+  requestBody?: 'buffered'
+  fetch(request: Request): Promise<Response> | Response
+}
+interface HostContext {
+  connection: { fetch: { register(route: FetchRoute): unknown } }
+  inject?(deps: string[], callback: (scoped: { tools: ToolRuntimeLike; skills?: unknown; get?(name: string): unknown }) => void): unknown
+  get?(name: string, strict?: boolean): unknown
+  /** cordis ctx.provide：把 alflowWorkbench 服务暴露给 bot adapter（#15）。 */
+  provide?(name: string, value: unknown): unknown
+  /** Cordis 事件订阅（subagent/end 等）；headless 测试环境没有。返回取消函数。 */
+  on?(name: string, handler: (...args: any[]) => unknown): () => void
+  effect?(fn: () => () => void): void
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  const reader = request.body?.getReader()
+  if (!reader) throw new ServiceError('请求需要一个 JSON 请求体。')
+  const chunks: Uint8Array[] = []
+  let length = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    length += value.length
+    if (length > 1024 * 1024) {
+      await reader.cancel()
+      throw new ServiceError('请求体过大。', 413)
+    }
+    chunks.push(value)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new ServiceError('请求体不是合法 JSON。')
+  }
+}
+
+export interface OperationErrorDisposition {
+  status: number
+  code: string
+  message: string
+  capture: boolean
+  source: 'plugin' | 'sync'
+}
+
+/**
+ * 业务错误和同步 API 错误必须保留原始 code / message。只有真正需要排查的
+ * 运行故障才进问题账本，避免把普通校验错误刷成事故。
+ */
+export function operationErrorDisposition(error: unknown): OperationErrorDisposition | undefined {
+  if (error instanceof ServiceError || error instanceof StoreError) {
+    return {
+      status: error.status,
+      code: error.code,
+      message: error.message,
+      capture:
+        error.status >= 500
+        || error.code === 'too_large'
+        || error.code === 'store_error'
+        || error.code === 'corrupt',
+      source: 'plugin',
+    }
+  }
+  return undefined
+}
+
+interface ResolvedFile {
+  path: string
+  size: number
+}
+
+function expandHomePath(path: string): string {
+  if (path === '~') return homedir()
+  if (path.startsWith('~/')) return join(homedir(), path.slice(2))
+  return path
+}
+
+/**
+ * 解析任务详情里引用的本地文件（util.open / util.resolvePath / util.image 共用）。
+ * 绝对路径直接用；相对路径 / 裸文件名复用 docs 的同一套解析：任务 worktree → 已合并主仓 → 裸文件名在 worktree 内搜索。
+ * 旧的「项目仓库任意路径 / .dsh-worktrees/* / 进程 cwd」兜底已删除：它们会把主干上的旧版本当成产出打开（#21 C12）。
+ * 只返回普通文件，目录交给打开命令自己处理。
+ * 绝对路径分支同样过密钥文件名规则：文档链路（href + realpath）本来就判，任务详情直接打开时不能比它更宽。
+ * 命中即按「不存在」返回（404），不确认文件是否存在。
+ */
+async function resolveTicketFile(service: WorkbenchService, rawPath: string, ticketId?: string): Promise<ResolvedFile | undefined> {
+  const rel = expandHomePath(rawPath.replace(/^file:\/\//, ''))
+  if (isAbsolute(rel)) {
+    if (secretRuleFor(rel)) return undefined
+    const info = await stat(rel).catch(() => undefined)
+    if (!info?.isFile()) return undefined
+    const canonical = await realpath(rel).catch(() => rel)
+    // 符号链接按真实目标再判一次（与 local-docs 的 found() 同一口径）。
+    if (secretRuleFor(canonical)) return undefined
+    return { path: canonical, size: info.size }
+  }
+  if (!ticketId) return undefined
+  const { state } = await service.snapshot()
+  const ticket = state.tickets.find((t) => t.id === ticketId)
+  if (!ticket) return undefined
+  const resolved = await resolveTicketDocPath(service, ticket, rel)
+  if (!resolved) return undefined
+  const info = await stat(resolved).catch(() => undefined)
+  if (!info?.isFile()) return undefined
+  // 旧路径可能是符号链接（迁移后旧目录指向新目录）；统一返回真实路径，
+  // 让 document preview 的 workspace-root 判断和 dsh-resource 地址都用规范路径。
+  const canonical = await realpath(resolved).catch(() => resolved)
+  return { path: canonical, size: info.size }
+}
+
+/** docs 模块的本机解析（绝对路径已在调用方处理）：相对路径按 worktree → 已合并主仓 → 缓存 → 裸文件名。 */
+async function resolveTicketDocPath(service: WorkbenchService, ticket: Ticket, rel: string): Promise<string | undefined> {
+  return await resolveLocalDocForTicket(service, ticket, rel)
+}
+
+/** 删除某票的文档缓存目录（<worktreesRoot>/<projectId>/docs-cache/<ticketId>）。 */
+async function dropDocsCache(service: WorkbenchService, projectId: string, ticketId: string): Promise<void> {
+  const { state } = await service.snapshot()
+  const project = state.projects.find((item) => item.id === projectId)
+  if (!project) return
+  const cacheRoot = docsCacheRoot({ worktreesRoot: project.worktreesRoot ?? service.worktreesRootForProject(project) }, project.id)
+  await rm(docsCacheTicketDir(cacheRoot, ticketId), { recursive: true, force: true }).catch(() => undefined)
+}
+
+/** 用系统默认应用打开文件 / URL（macOS open、Windows start、Linux xdg-open）。 */
+function openWithSystem(target: string): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const platform = process.platform
+    const command = platform === 'darwin' ? 'open' : platform === 'win32' ? 'cmd.exe' : 'xdg-open'
+    const args = platform === 'win32' ? ['/c', 'start', '', target] : [target]
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolvePromise()
+    })
+  })
+}
+
+/** 读取随包发布的内置模板。 */
+async function loadBuiltinTemplates(): Promise<WorkflowDef[]> {
+  const dir = fileURLToPath(new URL('../templates/', import.meta.url))
+  const out: WorkflowDef[] = []
+  const files = await readdir(dir).catch(() => [] as string[])
+  for (const file of files) {
+    if (!file.endsWith('.json')) continue
+    try {
+      out.push(JSON.parse(await readFile(`${dir}/${file}`, 'utf8')) as WorkflowDef)
+    } catch {
+      // 单个模板坏了不影响启动；导入时 validateWorkflow 还会再拦一次。
+    }
+  }
+  return out
+}
+
+type Command =
+  | { op: 'project.create'; input: Parameters<WorkbenchService['createProject']>[0] }
+  | { op: 'workflow.import'; input: WorkflowDef }
+  | { op: 'ticket.create'; input: Parameters<WorkbenchService['createTicket']>[0] }
+  | { op: 'ticket.move'; input: Parameters<WorkbenchService['moveTicket']>[0] }
+  | { op: 'ticket.targets'; input: { ticketId: string } }
+  | { op: 'ticket.comment'; input: { ticketId: string; text: string; actor?: string } }
+  | { op: 'session.bind'; input: { ticketId: string; sessionId: string } }
+  | { op: 'session.claimMain'; input: { projectId: string; sessionId: string } }
+  | { op: 'ticket.dispatch'; input: Parameters<WorkbenchService['dispatch']>[0] }
+  | { op: 'ticket.recordResult'; input: Parameters<WorkbenchService['recordResult']>[0] }
+  | { op: 'ticket.bindChild'; input: { ticketId: string; nodeId: string; childSessionId: string } }
+  | {
+      op: 'ticket.reply'
+      input: {
+        ticketId: string
+        text: string
+        target?: 'ticket' | 'node'
+        nodeId?: string
+        round?: number
+        delivery?: 'steer' | 'queue'
+        replyTo?: string
+        attachments?: Array<{ name: string; path: string }>
+      }
+    }
+  | { op: 'ticket.bindCreator'; input: { ticketId: string; sessionId: string } }
+  | { op: 'ticket.setMode'; input: { ticketId: string; mode: ExecMode; objective?: string } }
+  | { op: 'ticket.applyMode'; input: { ticketId: string; sessionId?: string } }
+  | { op: 'ticket.modeStatus'; input: { ticketId: string } }
+  | { op: 'project.update'; input: Parameters<WorkbenchService['updateProject']>[0] }
+  | { op: 'project.workflows'; input: Omit<Parameters<WorkbenchService['setProjectWorkflows']>[0], 'actorSessionId'> }
+  | { op: 'automation.list'; input: { projectId: string } }
+  | { op: 'automation.bind'; input: Omit<Parameters<WorkbenchService['setProjectAutomation']>[0], 'actorSessionId'> }
+  | { op: 'automation.setActive'; input: { scheduleId: string; active: boolean } }
+  | { op: 'project.migrateWorktrees'; input: { projectId: string } }
+  | { op: 'project.clone'; input: { projectId: string; parentDir?: string } }
+  | { op: 'ticket.mergeCheck'; input: { ticketId: string } }
+  | { op: 'ticket.merge'; input: { ticketId: string; mode?: 'no-ff' | 'squash'; force?: boolean } }
+  | { op: 'ticket.mergeAbort'; input: { ticketId: string } }
+  | { op: 'ticket.deployPreview'; input: { ticketId: string; device?: 'mumu' | 'real' | 'avd' | 'ios-simulator' | 'none' } }
+  | { op: 'ticket.decideAcceptance'; input: { ticketId: string; decision: 'pass' | 'fail'; note?: string; to?: string } }
+  | { op: 'ticket.prepareRelease'; input: { ticketId: string } }
+  | { op: 'ticket.decideReleaseApproval'; input: { ticketId: string; decision: 'pass' | 'fail'; note?: string; to?: string } }
+  | { op: 'ticket.executeRelease'; input: { ticketId: string } }
+  | { op: 'ticket.confirmReleaseTarget'; input: { ticketId: string; targetId: string; status: 'live' | 'failed'; evidence?: string } }
+  | { op: 'ticket.revertMerge'; input: { ticketId: string; reason: string } }
+  | { op: 'ticket.rollbackRelease'; input: { ticketId: string; reason: string } }
+  | { op: 'ticket.deployCheck'; input: { ticketId: string; rev?: string } }
+  | { op: 'ticket.recordDeploy'; input: { ticketId: string; summary: string; rev?: string; artifactMd5?: string; environment?: string } }
+  | {
+      op: 'ticket.update'
+      input: { ticketId: string; patch: Parameters<WorkbenchService['updateTicket']>[1] }
+    }
+  | { op: 'ticket.archive'; input: { ticketId: string; archived: boolean } }
+  | { op: 'ticket.delete'; input: { ticketId: string } }
+  | { op: 'ticket.readNodeSession'; input: { ticketId: string; nodeId: string; round?: number; raw?: boolean } }
+  | { op: 'ticket.nodeRounds'; input: { ticketId: string; snapshotRequest?: boolean } }
+  | { op: 'tickets.executionStatuses'; input: { ticketIds: string[] } }
+  | { op: 'ticket.redispatch'; input: { ticketId: string; nodeId: string } }
+  | { op: 'ticket.requestDispatch'; input: { ticketId: string; nodeId: string } }
+  | { op: 'ticket.requestDeploy'; input: { ticketId: string; targetId: string } }
+  | { op: 'device.list'; input: Record<string, never> }
+  | { op: 'device.discover'; input: { projectId?: string } }
+  | { op: 'device.register'; input: Parameters<WorkbenchService['registerDevice']>[0] }
+  | { op: 'device.remove'; input: { id: string } }
+  | { op: 'ticket.setWaitReason'; input: { ticketId: string; reason: 'waiting_human' | 'waiting_env' | null; note?: string } }
+  | { op: 'tickets.liveNodes'; input: { ticketIds: string[] } }
+  | { op: 'ticket.undo'; input: { ticketId: string } }
+  | { op: 'ticket.interruptNode'; input: { ticketId: string; nodeId: string } }
+  | { op: 'ticket.finishNode'; input: { ticketId: string; nodeId: string; note?: string } }
+  | { op: 'ticket.continueNode'; input: { ticketId: string; nodeId?: string; text?: string } }
+  | { op: 'ticket.setParent'; input: { ticketId: string; parentId?: string | null } }
+  | { op: 'project.archive'; input: { projectId: string; archived: boolean } }
+  | { op: 'store.import'; input: unknown }
+  | { op: 'store.exportFile'; input: Record<string, never> }
+  | { op: 'store.backup'; input: { label?: string } }
+  | { op: 'store.backups'; input: Record<string, never> }
+  | { op: 'store.restore'; input: { id: string; confirm: boolean } }
+  | { op: 'workflow.get'; input: { workflowId?: string } }
+  | { op: 'workflow.edit'; input: { workflowId: string; operations: WorkflowOperation[]; force?: boolean } }
+  | { op: 'ticket.remap'; input: { ticketId: string; to: string } }
+  | { op: 'roles.list'; input: { projectTypeId?: string } }
+  | { op: 'roles.create'; input: Parameters<RoleRegistry['create']>[0] }
+  | { op: 'roles.update'; input: { id: string; patch: Parameters<RoleRegistry['update']>[1] } }
+  | { op: 'roles.setModel'; input: { id: string; model: RoleModelConfig | null } }
+  | { op: 'roles.setExecution'; input: { id: string; newChildDefault: boolean } }
+  | { op: 'roles.delete'; input: { id: string } }
+  | { op: 'platform.modelCatalog'; input: Record<string, never> }
+  | { op: 'platform.applyModel'; input: { sessionId: string; model: RoleModelConfig } }
+  | { op: 'platform.renameSession'; input: { sessionId: string; title: string } }
+  | { op: 'platform.promptSession'; input: { sessionId: string; text: string } }
+  | { op: 'util.image'; input: { path: string; ticketId?: string } }
+  | { op: 'util.open'; input: { path: string; ticketId?: string } }
+  | { op: 'util.resolvePath'; input: { path: string; ticketId?: string } }
+  | { op: 'project.setSetup'; input: { projectId: string; setupCommands: string[] } }
+  | { op: 'secrets.list'; input: { projectId: string } }
+  | { op: 'secrets.set'; input: { projectId: string; values: Record<string, string | null> } }
+  | { op: 'secrets.delete'; input: { projectId: string } }
+  | {
+      op: 'ticket.prepareWorktree'
+      input: {
+        ticketId: string
+        confirmSetup?: boolean
+        syncBase?: boolean
+        allowStaleBase?: boolean
+        fromBranch?: string
+        expectedCommit?: string
+      }
+    }
+  | { op: 'inbox.list'; input: { unreadOnly?: boolean } }
+  | { op: 'inbox.markRead'; input: { ids?: string[] | 'all' } }
+  | { op: 'settings.get'; input: Record<string, never> }
+  | {
+      op: 'settings.update'
+      input: {
+        diskWarnBytes?: number | null
+        cleanupAfterDays?: number | null
+        syncEnabled?: boolean
+        syncServerUrl?: string | null
+        /** #9 D3：P0-1 未绑定超时（毫秒）；null 恢复默认 10 分钟。 */
+        unboundRoundExpireMs?: number | null
+        /** #9 D3：P1-6 孤儿监听对账模式；null 恢复默认 reclaim。 */
+        envReconcileMode?: 'report' | 'reclaim' | null
+      }
+    }
+  | { op: 'runtime.state'; input: Record<string, never> }
+  | { op: 'runtime.confirmSideEffect'; input: { effectId: string; outcome: 'executed' | 'not_executed'; evidence: string } }
+  | { op: 'runtime.installUpdate'; input: { tgzPath: string; expectedSha256?: string } }
+  | { op: 'workbench.checkUpdate'; input: Record<string, never> }
+  | { op: 'workbench.confirmUpdate'; input: Record<string, never> }
+  | { op: 'workbench.chooseRestart'; input: { mode: 'now' | 'when_idle' } }
+  | { op: 'workbench.retryRestart'; input: Record<string, never> }
+  | { op: 'workbench.restartFailed'; input: { message?: string } }
+  | { op: 'disk.scan'; input: Record<string, never> }
+  | { op: 'disk.candidates'; input: { projectId: string } }
+  | { op: 'disk.cleanup'; input: { ticketIds: string[]; force?: boolean } }
+  | { op: 'disk.cleanupAll'; input: { projectId?: string; force?: boolean } }
+  | { op: 'project.setEnvTemplate'; input: { projectId: string; template: unknown } }
+  | { op: 'ticket.setEnvTemplate'; input: { ticketId: string; template: unknown } }
+  | { op: 'project.setDelivery'; input: { projectId: string; config: unknown } }
+  | { op: 'ticket.verifyDelivery'; input: { ticketId: string; quiet?: boolean } }
+  | { op: 'env.acquire'; input: { ticketId: string; device?: 'mumu' | 'real' | 'none'; online?: boolean } }
+  | { op: 'env.release'; input: { ticketId: string } }
+  | { op: 'env.keep'; input: { ticketId: string; keep: boolean } }
+  | { op: 'env.status'; input: { ticketId?: string; projectId?: string } }
+  | { op: 'env.scan'; input: Record<string, never> }
+  | {
+      op: 'node.record'
+      input: Parameters<WorkbenchService['recordNodeSession']>[2] & { ticketId: string; nodeId: string }
+    }
+  | { op: 'ui.navigate'; input: NavigateInput & { source?: 'ui' | 'agent'; clientId?: string; waitMs?: number } }
+  | { op: 'ui.navigate.next'; input: NavigationClientInput }
+  | { op: 'ui.navigate.ack'; input: NavigateAckInput }
+  | { op: 'ui.status'; input: TicketStatusInput }
+
+export function apply(ctx: HostContext, config: { root: string }) {
+  const clearedGitEnvironment = sanitizeGitCommandLineConfig()
+  if (clearedGitEnvironment.length > 0) {
+    console.log(`[alflow-workbench] 已清理孤立的 Git command-line 环境变量：${clearedGitEnvironment.length} 项`)
+  }
+  const store = createStore(config.root)
+  const service = new WorkbenchService(store)
+  const builtinTemplatesPromise = loadBuiltinTemplates()
+  const runtimeStore = new RuntimeStore(config.root)
+  const roles = RoleRegistry.loadBuiltinSync(fileURLToPath(new URL('../roles/', import.meta.url)), join(config.root, 'roles', 'user.json'))
+  service.setRoles(roles)
+  const bundledRolesDir = fileURLToPath(new URL('../roles/', import.meta.url))
+  let roleSkills: ReturnType<typeof installRoleSkills> | undefined
+  let alflowVisibility: ReturnType<typeof createAlflowVisibilityManager> | undefined
+  const workspacePathsForVisibility = (): ReadonlyMap<string, string> | undefined => {
+    try {
+      const rows = PlatformServices.workspaceRegistry(ctx)?.list?.() ?? []
+      const paths = new Map<string, string>()
+      for (const row of rows) {
+        const id = row.workspaceId ?? (row.id ? String(row.id) : '')
+        if (id && row.path) paths.set(id, row.path)
+      }
+      return paths.size > 0 ? paths : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const activeWorkspaceIds = (): string[] | undefined => {
+    try {
+      const rows = PlatformServices.workspaceRegistry(ctx)?.list?.() ?? []
+      const ids = rows
+        .map((row) => row.workspaceId ?? (row.id ? String(row.id) : ''))
+        .filter((id): id is string => !!id)
+      return ids.length > 0 ? [...new Set(ids)] : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const modelCatalogServices = (host: HostContext | { get?(name: string, strict?: boolean): unknown } = ctx) => ({
+    sessionController: PlatformServices.sessionController(host),
+    modelController: PlatformServices.modelController(host),
+    llm: PlatformServices.llm(host),
+    agentDefaultModel: PlatformServices.agentDefaultModel(host),
+  })
+  const failedSessionReads = new Map<string, { until: number; message: string }>()
+  const cachedSessionEvents = new Map<string, { until: number; events: unknown[] }>()
+  const SESSION_READ_HEAP_LIMIT = 2_500 * 1024 * 1024
+  const hostUnderMemoryPressure = () => process.memoryUsage().heapUsed >= SESSION_READ_HEAP_LIMIT
+  const pruneSessionCaches = (now: number) => {
+    for (const [sessionId, entry] of failedSessionReads) if (entry.until <= now) failedSessionReads.delete(sessionId)
+    for (const [sessionId, entry] of cachedSessionEvents) if (entry.until <= now) cachedSessionEvents.delete(sessionId)
+    while (failedSessionReads.size > 600) failedSessionReads.delete(failedSessionReads.keys().next().value!)
+    while (cachedSessionEvents.size > 600) cachedSessionEvents.delete(cachedSessionEvents.keys().next().value!)
+  }
+  const readSessionCached = async (
+    query: ReturnType<typeof PlatformServices.sessionQuery>,
+    sessionId: string,
+    ttlMs = 0,
+  ): Promise<{ events?: unknown[] } | undefined> => {
+    if (!query?.readSession) return undefined
+    const now = Date.now()
+    const failed = failedSessionReads.get(sessionId)
+    if (failed && failed.until > now) throw new Error(failed.message)
+    if (ttlMs > 0) {
+      const hit = cachedSessionEvents.get(sessionId)
+      if (hit && hit.until > now) return { events: hit.events }
+    }
+    try {
+      if (hostUnderMemoryPressure()) {
+        const message = 'DSH 宿主内存接近上限，暂缓读取大型历史会话。'
+        failedSessionReads.set(sessionId, { until: now + 30_000, message })
+        pruneSessionCaches(now)
+        throw new Error(message)
+      }
+      const data = await query.readSession(sessionId)
+      failedSessionReads.delete(sessionId)
+      if (ttlMs > 0 && Array.isArray(data?.events)) {
+        cachedSessionEvents.set(sessionId, { until: now + ttlMs, events: data.events })
+      }
+      pruneSessionCaches(now)
+      return data
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // 损坏/早已删除的会话在 60 秒内直接复用失败结果，避免每 2~3 秒反复解压大日志。
+      failedSessionReads.set(sessionId, { until: now + 60_000, message })
+      pruneSessionCaches(now)
+      throw error
+    }
+  }
+  /** 本票 DSH 会话的工作区：归属设备侧作用域 ③（按 creatorSessionId / sessionId 在 workspaceRegistry 里反查）。 */
+  const sessionWorkspacePathFor = (ticket: Ticket): string | undefined => {
+    const sessionId = ticket.creatorSessionId ?? ticket.sessionId
+    if (!sessionId) return undefined
+    try {
+      const rows = PlatformServices.workspaceRegistry(ctx)?.list?.() ?? []
+      return rows.find((row) => row.sessionIds?.includes(sessionId) && row.path)?.path
+    } catch {
+      return undefined
+    }
+  }
+  const publishSharedRolesIfSynced = async () => {
+  }
+  // 08 Q6：清掉历史真机验证留下的测试角色（只动自定义角色）。
+  void roles
+    .pruneTestRoles(['security_reviewer', 'marker_reviewer', 'm13_smoke_role'])
+    .then(async (removed) => {
+      if (removed.length) console.log(`[alflow-workbench] 已清理测试角色：${removed.join('、')}`)
+      if (removed.length) await publishSharedRolesIfSynced()
+    })
+    .catch((error) => console.error('[alflow-workbench] 清理测试角色失败：', error))
+  const secrets = createSecretStore(config.root)
+  service.setPaths({ root: config.root })
+  service.setDiskProbe(async (path) => {
+    const st = await statfs(path)
+    return Number(st.bavail) * Number(st.bsize)
+  })
+  service.setSecretStore(secrets)
+  // M13：测试环境运行期（端口探测 / 命令 / 进程 / 健康检查）。headless 测试不注入，走假实现。
+  service.setEnvRuntime(createNodeEnvRuntime())
+  // P1-5：轮次被取代（流转带走 / 终态 / force 重派）时由宿主中断对应子代理（best-effort，失败只留痕）。
+  service.setInterruptNodeSession(async (sessionId, ticketId) => {
+    const { state } = await service.snapshot()
+    const ticket = state.tickets.find((item) => item.id === ticketId)
+    const subagents = PlatformServices.subagents(ctx)
+    if (!subagents) throw new Error('宿主没有提供 subagents 服务，无法中断子代理。')
+    return interruptChild(subagents, sessionId, ticket?.sessionId)
+  })
+  // AlFlow 的角色定义以 DSH scoped skill provider 暴露。新会话用 `/alflow-role-*`
+  // 触发真实 skill 注入，非 AlFlow scope 的 catalog 必须为空。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['skills'], (scoped) => {
+      const registry = (scoped.skills ?? scoped.get?.('skills') ?? ctx.get?.('skills')) as RuntimeSkillRegistryLike | undefined
+      if (typeof registry?.registerProvider !== 'function') {
+        console.warn('[alflow-workbench] DSH skills 不支持 scoped provider，角色 skill 未注册（不会回退到全局注入）')
+        return
+      }
+      roleSkills = installRoleSkills({
+        registry,
+        roles,
+        rolesDir: bundledRolesDir,
+        isScopeVisible: async (options) => {
+          const { state } = await service.snapshot()
+          return isAlflowVisible({
+            agent: options.scope,
+            ...(options.cwd ? { cwd: options.cwd } : {}),
+            workspacePaths: workspacePathsForVisibility(),
+          }, state)
+        },
+        log: (message) => console.log(`[alflow-workbench] ${message}`),
+        warn: (message) => console.warn(`[alflow-workbench] ${message}`),
+      })
+      void roleSkills.refresh().catch((error) => {
+        console.warn('[alflow-workbench] 注册角色 skill 失败：', error)
+      })
+    })
+    ctx.effect?.(() => () => roleSkills?.dispose())
+  }
+  const hotUpdates = new HotUpdateManager(config.root, fileURLToPath(new URL('..', import.meta.url)))
+  const hmrForUpdate = (): HotUpdateHmr | undefined => {
+    try {
+      return ctx.get?.('hmr') as HotUpdateHmr | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const autoUpdateSetting = String(process.env.ALFLOW_WORKBENCH_AUTO_UPDATE ?? '').trim().toLowerCase()
+  const autoUpdateFeed = process.env.ALFLOW_WORKBENCH_UPDATE_FEED?.trim()
+  const autoUpdates = new AutoUpdateManager({
+    hotUpdates,
+    currentVersion: WORKBENCH_VERSION,
+    ...(autoUpdateFeed ? { feedUrl: autoUpdateFeed } : {}),
+    enabled: !['0', 'false', 'off', 'disabled'].includes(autoUpdateSetting),
+    hasActiveWork: async () => {
+      // Do not race startup recovery: before agents are re-attached/resumed,
+      // an empty agents.list() is not evidence that the host is idle.
+      if (!runtimeRecovery.recoverySettled()) return true
+      try {
+        const agents = PlatformServices.agents(ctx)
+        if (agents?.list) return agents.list().some((agent) => agentIsRunning(agent))
+      } catch {}
+      try {
+        const state = await runtimeStore.read()
+        return hasActiveRuntimeWork(state)
+      } catch {
+        // 无法确认空闲时宁可延后，也不在可能运行任务时重启。
+        return true
+      }
+    },
+    log: (message) => console.log(`[alflow-workbench] ${message}`),
+  })
+  const runtimeRecovery = createHostRuntimeRecovery({
+    ctx,
+    service,
+    store: runtimeStore,
+    // Minimal host-test doubles have neither service lookup nor effects. A real
+    // DSH context exposes ctx.get even when its Cordis effect helper is absent.
+    ...(typeof ctx.get === 'function' || typeof ctx.effect === 'function'
+      ? {}
+      : { bootAfterMs: null, heartbeatMs: null }),
+    log: (message) => console.log(`[alflow-workbench] ${message}`),
+    warn: (message) => console.warn(`[alflow-workbench] ${message}`),
+  })
+  ctx.effect?.(() => () => runtimeRecovery.dispose())
+  ctx.effect?.(() => () => autoUpdates.dispose())
+  if (typeof ctx.inject === 'function') void autoUpdates.start()
+  // main 会话登记表：guard 是同步的，所以用内存集合，启动时从 store 预热，工具写入时同步更新。
+  // 一个会话对应一个任务：除了各项目的 main，绑定了任务的会话也能调 main 专属工具。
+  const mainSessions = new Set<string>()
+  const intakeSessions = new Set<string>()
+  void service
+    .read()
+    .then(({ state }) => {
+      for (const id of orchestratorSessionIds(state)) mainSessions.add(id)
+    })
+    .catch(() => undefined)
+  const resyncMainSessions = async () => {
+    const { state } = await service.snapshot()
+    mainSessions.clear()
+    for (const id of orchestratorSessionIds(state)) mainSessions.add(id)
+  }
+  const noStore = { 'cache-control': 'no-store' }
+  const json = (payload: unknown, status = 200) => Response.json(payload, { status, headers: noStore })
+  const fail = (
+    error: unknown,
+    fallback: string,
+  ) => {
+    const errorRecord = error && typeof error === 'object' ? error as { name?: unknown; code?: unknown; stack?: unknown } : {}
+    const errorName = typeof errorRecord.name === 'string' ? errorRecord.name.slice(0, 80) : 'Error'
+    const traceId = randomUUID().slice(0, 8)
+    const disposition = operationErrorDisposition(error)
+    if (disposition) {
+      if (disposition.capture) {
+        // ServiceError / StoreError 原先直接返回，导致“文件过大”等关键现场
+        // 根本不进问题账本。界面仍看到原始业务错误，同时留存操作上下文。
+        console.error(`[alflow-workbench] ${fallback}`, error)
+      }
+      return json({
+        ok: false,
+        error: { code: disposition.code, message: disposition.message },
+      }, disposition.status)
+    }
+    // 非业务错误（平台异常等）只给客户端一句兜底，详情进 harness 日志，否则真机排查无从下手。
+    console.error(`[alflow-workbench] ${fallback}`, error)
+    return json({
+      ok: false,
+      error: {
+        code: 'internal',
+        message: `${fallback}（追踪码 ${traceId}）`,
+        traceId,
+      },
+    }, 500)
+  }
+  // 平台服务自述：真机排查用（哪些服务在、长什么样），不暴露任何数据。
+  const describeService = (value: unknown): unknown => {
+    try {
+      if (!value || typeof value !== 'object') return typeof value
+      const proto = Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null
+      const protoKeys = proto ? Object.getOwnPropertyNames(proto) : []
+      const methods = protoKeys.filter((key) => typeof (value as Record<string, unknown>)[key] === 'function')
+      return { ctor: proto?.constructor?.name, ownKeys: Object.keys(value).slice(0, 20), protoKeys: protoKeys.sort().slice(0, 80), methods: methods.sort().slice(0, 60) }
+    } catch (error) {
+      return { error: String(error) }
+    }
+  }
+  const platformInfo = () => ({
+    sessionQuery: describeService(PlatformServices.sessionQuery(ctx)),
+    subagents: describeService(PlatformServices.subagents(ctx)),
+    agents: describeService(PlatformServices.agents(ctx)),
+    sessionController: describeService(PlatformServices.sessionController(ctx)),
+    commands: describeService(PlatformServices.commands(ctx)),
+    goals: describeService(PlatformServices.goals(ctx)),
+    // P1 spike：这两个服务不在 PlatformServices 的已知清单里，直接探测是否可取。
+    sessionProjectionCache: (() => {
+      try {
+        return describeService((ctx as unknown as { get(name: string): unknown }).get('sessionProjectionCache'))
+      } catch (error) {
+        return { error: String(error) }
+      }
+    })(),
+    sessionProjections: (() => {
+      try {
+        return describeService((ctx as unknown as { get(name: string): unknown }).get('sessionProjections'))
+      } catch (error) {
+        return { error: String(error) }
+      }
+    })(),
+  })
+
+  // 会话级操作（回复 / 执行模式）共用：宿主服务一律按需从 ctx 取，取不到由 ticket-session 报 503。
+  const sessionDeps = {
+    service,
+    ctx,
+    log: (message: string) => console.log(`[alflow-workbench] ${message}`),
+  }
+
+  /**
+   * 共享任务移交后，任务详情里的会话入口只能读取和回复。绑定、继续、重派、模式与
+   * 中断/结束轮次都会直接控制旧会话或任务状态，因此在宿主入口统一拒绝，避免只靠
+   * UI 隐藏而被其它调用绕过。
+   */
+  const assertSessionCommandAllowed = async (command: Command): Promise<void> => {
+    if (!SESSION_CONTROL_OPERATIONS.has(command.op)) return
+    const ticketId = (command.input as { ticketId?: unknown }).ticketId
+    if (typeof ticketId !== 'string' || !ticketId) return
+    const { state } = await service.snapshot()
+    const ticket = state.tickets.find((item) => item.id === ticketId)
+    if (!ticket) return
+    let bridgeDeviceId: string | undefined
+    const policy = sessionBridgePolicy(ticket, bridgeDeviceId ?? ticket.executionDeviceId)
+    if (!policy.readOnly) return
+    throw new ServiceError(
+      policy.transferred
+        ? '任务已经移交，会话入口只支持查看内容和回复消息。'
+        : '任务由其他设备执行，会话入口只支持查看内容和回复消息。',
+      409,
+      'session_bridge_read_only',
+    )
+  }
+
+  // #15：页面操作 Host 服务。一个操作两个调用方；只读 snapshot + 内存导航意图，零写入。
+  // bot adapter 通过 inject: ['alflowWorkbench'] 使用它的 navigate / ticketStatus / resolveTicket。
+  const alflowWorkbench = createAlflowWorkbenchService({
+    snapshot: () => service.snapshot(),
+    agents: () => PlatformServices.agents(ctx),
+    readSessionEvents: async (sessionId, ttlMs) => {
+      try {
+        const data = await readSessionCached(PlatformServices.sessionQuery(ctx), sessionId, ttlMs)
+        return data?.events as RoundEvent[] | undefined
+      } catch {
+        return undefined
+      }
+    },
+    version: WORKBENCH_VERSION,
+  })
+  try {
+    ctx.provide?.(ALFLOW_WORKBENCH_SERVICE, alflowWorkbench)
+  } catch (error) {
+    console.warn('[alflow-workbench] 提供 alflowWorkbench 服务失败：', error instanceof Error ? error.message : String(error))
+  }
+  ctx.effect?.(() => () => alflowWorkbench.dispose())
+
+  ctx.connection.fetch.register({
+    path: `${PREFIX}/meta`,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch() {
+      try {
+        return json({ plugin: name, ...(await service.meta()), platform: platformInfo() })
+      } catch (error) {
+        return fail(error, '无法读取数据目录。')
+      }
+    },
+  })
+
+  ctx.connection.fetch.register({
+    path: `${PREFIX}/runtime`,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch() {
+      try {
+        return json({
+          ok: true,
+          ...(await runtimeRecovery.state()),
+          update: await hotUpdates.current(),
+          autoUpdate: autoUpdates.status(),
+        })
+      } catch (error) {
+        return fail(error, '无法读取运行恢复状态。')
+      }
+    },
+  })
+
+  ctx.connection.fetch.register({
+    path: `${PREFIX}/state`,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const url = new URL(request.url)
+        const view = url.searchParams.get('view')
+        const workspaceId = url.searchParams.get('workspaceId') || undefined
+        const { revision, state: full } = await service.snapshot()
+        if (view === 'notify') {
+          return json({
+            ok: true,
+            revision,
+            state: {
+              ...full,
+              tickets: full.tickets.map((ticket) => ({
+                id: ticket.id,
+                number: ticket.number,
+                title: ticket.title,
+              })),
+              activities: full.activities.filter((activity) => activity.type === 'result'),
+            },
+          })
+        }
+        if (view === 'board') {
+          const projectId = url.searchParams.get('projectId')
+            || (workspaceId ? full.projects.find((project) => !project.archived && project.workspaceId === workspaceId)?.id : undefined)
+          const revisionParam = url.searchParams.get('revision')
+          const knownRevision = revisionParam === null ? Number.NaN : Number(revisionParam)
+          if (Number.isSafeInteger(knownRevision) && knownRevision === revision) {
+            return json({ ok: true, revision, unchanged: true, ...(projectId ? { projectId } : {}) })
+          }
+          const ticketProjects = new Map(full.tickets.map((ticket) => [ticket.id, ticket.projectId]))
+          const workflowSnapshots: Record<string, { steps: unknown; edges: unknown }> = {}
+          const workflowSnapshotIds = new Map<string, string>()
+          // 没有解析出当前项目时只返回项目目录供 UI 绑定工作区；不能为了一次首屏请求把所有项目的票全发一遍。
+          const tickets = (projectId ? full.tickets.filter((ticket) => ticket.projectId === projectId) : [])
+            .map(({ executionRecords: _executionRecords, nodeHistory: _nodeHistory, workflowSteps, workflowEdges, ...ticket }) => {
+              const key = JSON.stringify([workflowSteps, workflowEdges])
+              let snapshotId = workflowSnapshotIds.get(key)
+              if (!snapshotId) {
+                snapshotId = `wf-${workflowSnapshotIds.size + 1}`
+                workflowSnapshotIds.set(key, snapshotId)
+                workflowSnapshots[snapshotId] = { steps: workflowSteps, edges: workflowEdges }
+              }
+              const nodeSessions = ticket.nodeSessions
+                ? Object.fromEntries(Object.entries(ticket.nodeSessions).filter(([nodeId, ref]) => (
+                    !ref.finishedAt || nodeId === ticket.status
+                  )))
+                : undefined
+              return { ...ticket, ...(nodeSessions ? { nodeSessions } : {}), workflowSnapshotId: snapshotId }
+            })
+          const projectActivity = projectId
+            ? full.activities.filter((activity) => (
+                activity.projectId === projectId ||
+                (!!activity.ticketId && ticketProjects.get(activity.ticketId) === projectId)
+              ))
+            : []
+          const inbox = projectId
+            ? (full.inbox ?? []).filter((event) => (
+                event.projectId === projectId ||
+                (!!event.ticketId && ticketProjects.get(event.ticketId) === projectId)
+              ))
+            : []
+          return json({
+            ok: true,
+            revision,
+            ...(projectId ? { projectId } : {}),
+            state: {
+              ...full,
+              tickets,
+              // 详情页按票读取活动；看板只需要设置页用到的最近 secret 审计。
+              activities: projectActivity.filter((activity) => activity.type === 'secret').slice(-3),
+              ...(inbox ? { inbox } : {}),
+              ...(Object.keys(workflowSnapshots).length ? { workflowSnapshots } : {}),
+            },
+          })
+        }
+        return json({ ok: true, revision, state: full })
+      } catch (error) {
+        return fail(error, '无法读取数据。')
+      }
+    },
+  })
+
+  ctx.connection.fetch.register({
+    path: `${PREFIX}/export`,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch() {
+      try {
+        return json({ ok: true, ...(await service.exportAll()) })
+      } catch (error) {
+        return fail(error, '导出失败。')
+      }
+    },
+  })
+
+  // 一个路径只能注册一条路由，所以所有写操作共用一个入口、按 op 分发。
+  ctx.connection.fetch.register({
+    path: `${PREFIX}/command`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const command = (await readJson(request)) as Command
+        await assertSessionCommandAllowed(command)
+        let result: unknown
+        switch (command?.op) {
+          case 'project.create':
+            result = await service.createProject(command.input)
+            break
+          case 'workflow.import':
+            // 界面「导入模板 JSON」不传 overwrite：撞 id 直接 workflow_exists，内置模板 workflow_builtin_protected。
+            result = await service.importWorkflow(command.input)
+            break
+          case 'ticket.create':
+            result = await service.createTicket(command.input)
+            break
+          case 'ticket.move':
+            result = await service.moveTicket({
+              ticketId: command.input.ticketId,
+              to: command.input.to,
+              actor: command.input.actor || 'user',
+              ...(command.input.reason ? { reason: command.input.reason } : {}),
+              ...(command.input.verdict === 'pass' || command.input.verdict === 'fail' ? { verdict: command.input.verdict } : {}),
+              ...(command.input.expectedVersion !== undefined ? { expectedVersion: command.input.expectedVersion } : {}),
+              ...(command.input.skipRemaining ? { skipRemaining: true, skipReason: command.input.skipReason } : {}),
+              ...(command.input.allowOpenRound ? { allowOpenRound: true } : {}),
+              ...(command.input.completion ? { completion: command.input.completion } : {}),
+              ...(command.input.releaseRecord ? { releaseRecord: command.input.releaseRecord } : {}),
+            })
+            break
+          case 'project.workflows': {
+            // 与工具层 alflow_set_project_workflows 同一口径：模板必须已存在；默认流程必须在列表里。
+            // workflowIds 不是数组时交给 setProjectWorkflows 自己报 invalid_workflow_ids。
+            if (Array.isArray(command.input.workflowIds)) {
+              const { state } = await service.snapshot()
+              const ids = command.input.workflowIds.map((id) => String(id))
+              const missing = ids.filter((id) => !state.workflows.some((w) => w.templateId === id))
+              if (missing.length) throw new ServiceError(`流程模板不存在：${missing.join('、')}`, 404, 'workflow_not_found')
+              const defaultWorkflowId = command.input.defaultWorkflowId ? String(command.input.defaultWorkflowId) : ''
+              if (defaultWorkflowId && !ids.includes(defaultWorkflowId)) {
+                throw new ServiceError('defaultWorkflowId 必须包含在 workflowIds 里。', 422, 'workflow_not_registered')
+              }
+            }
+            // M-S2：面板命令不认调用会话——actorSessionId 只由工具层传，界面传什么都不能冒充归属。
+            const { actorSessionId: _workflowsActorSessionId, ...workflowsInput } =
+              command.input as Parameters<WorkbenchService['setProjectWorkflows']>[0]
+            result = await service.setProjectWorkflows({ ...workflowsInput, actor: command.input.actor || 'user' })
+            break
+          }
+          case 'automation.list': {
+            const { state } = await service.snapshot()
+            const project = state.projects.find((item) => item.id === command.input.projectId)
+            if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+            result = await readProjectAutomations(ctx, project)
+            break
+          }
+          case 'automation.bind':
+            // M-S2：同上，面板不能自带 actorSessionId。
+            {
+              const { actorSessionId: _automationActorSessionId, ...automationInput } =
+                command.input as Parameters<WorkbenchService['setProjectAutomation']>[0]
+              result = await service.setProjectAutomation({ ...automationInput, actor: command.input.actor || 'user' })
+            }
+            break
+          case 'automation.setActive':
+            result = await setAutomationActive(ctx, command.input.scheduleId, command.input.active === true)
+            break
+          case 'ticket.targets':
+            result = await service.legalTargets(command.input.ticketId)
+            break
+          case 'ticket.comment':
+            result = await service.comment(command.input.ticketId, command.input.text, command.input.actor)
+            break
+          case 'session.bind':
+            result = await service.bindSession(command.input.ticketId, command.input.sessionId)
+            if (command.input.sessionId) mainSessions.add(command.input.sessionId)
+            break
+          case 'session.claimMain':
+            result = await service.setMainSession(command.input.projectId, command.input.sessionId)
+            mainSessions.add(command.input.sessionId)
+            break
+          case 'ticket.dispatch':
+            result = await service.dispatch(command.input)
+            break
+          case 'ticket.recordResult':
+            result = await service.recordResult(command.input)
+            break
+          case 'ticket.bindChild':
+            result = await service.bindNodeChild(command.input.ticketId, command.input.nodeId, command.input.childSessionId)
+            // 子代理会话刚绑上：如果这张票设了执行模式（plan / 目标），立刻给它应用上。
+            void syncTicketModes(sessionDeps).catch((error) => console.error('[alflow-workbench] 执行模式应用失败：', error))
+            break
+          case 'ticket.reply':
+            {
+              let delivered = false
+              if (!delivered) result = await replyToTicket(sessionDeps, command.input)
+            }
+            break
+          case 'ticket.redispatch': {
+            const r = await service.redispatchNode(command.input.ticketId, command.input.nodeId)
+            const { state } = await service.snapshot()
+            const current = state.tickets.find((t) => t.id === r.ticket.id)
+            const step = current?.workflowSteps.find((s) => (s.id || s.name || s.title) === command.input.nodeId)
+            const nodeTitle = step?.title || step?.name || command.input.nodeId
+            try {
+              await replyToTicket(sessionDeps, {
+                ticketId: r.ticket.id,
+                target: 'ticket',
+                toBound: true,
+                text:
+                  `[AlFlow 用户操作 · 重新派发] 节点「${nodeTitle}」上一轮因 Plan 模式受限结束；` +
+                  `用户要求重新派发。请根据上一轮计划和当前会话能力自行选择执行模式，再用 alflow_dispatch 重新派发该节点；` +
+                  `选择 goal 时同时填写由你判断的 goalObjective。` +
+                  `extraBrief 带上一轮已经给出的实施计划，不要重做已完成的调研。`,
+              })
+            } catch {
+              // 指令投递失败不阻塞状态修改；详情页会提示用户检查 main 会话。
+            }
+            result = r
+            break
+          }
+          case 'ticket.requestDispatch': {
+            const r = await service.requestDispatch(command.input.ticketId, command.input.nodeId)
+            const { state } = await service.snapshot()
+            const current = state.tickets.find((t) => t.id === r.ticket.id)
+            const step = current?.workflowSteps.find((s) => (s.id || s.name || s.title) === command.input.nodeId)
+            const nodeTitle = step?.title || step?.name || command.input.nodeId
+            try {
+              await replyToTicket(sessionDeps, {
+                ticketId: r.ticket.id,
+                target: 'ticket',
+                text:
+                  `[AlFlow 用户操作 · 请求派发] 任务 #${r.ticket.number}「${r.ticket.title}」当前在节点「${nodeTitle}」，` +
+                  `但还没有子代理轮次。请用 alflow_dispatch 派发该节点；如果环境未准备好，先 alflow_prepare_worktree。`,
+              })
+            } catch {
+              // 投递失败不阻塞状态修改；详情页会提示用户检查 main 会话。
+            }
+            result = r
+            break
+          }
+          case 'ticket.requestDeploy': {
+            const r = await service.requestDeploy(command.input.ticketId, command.input.targetId)
+            const { state } = await service.snapshot()
+            const current = state.tickets.find((t) => t.id === r.ticket.id)
+            const project = state.projects.find((p) => p.id === current?.projectId)
+            const build = project?.delivery?.build
+            let notified = true
+            try {
+              await replyToTicket(sessionDeps, {
+                ticketId: r.ticket.id,
+                target: 'ticket',
+                text:
+                  `[AlFlow 用户操作 · 请求打包部署] 任务 #${r.ticket.number}「${r.ticket.title}」\n` +
+                  `目标：${r.target.label || r.target.id}（${r.target.kind}）\n` +
+                  `设备：${r.target.deviceSerial || '未配置'}\n` +
+                  `构建：${build?.command || '未配置'}${build?.artifact ? `（产物 ${build.artifact}）` : ''}\n` +
+                  `构建环境变量：${build?.env ? JSON.stringify(build.env) : '未配置'}\n` +
+                  `安装：${r.target.installCommand || '未配置'}\n` +
+                  `版本：${r.target.versionCommand || '未配置'}\n` +
+                  `这是用户真机 / 模拟器验证：构建时按上面的环境变量连线上（通常是 API_BASE / WEB_BASE），不要连本地。\n` +
+                  `如果还没有 worktree，先调用 alflow_prepare_worktree；` +
+                  `然后把这张票的代码打包并部署到该目标：先构建，构建后调用 alflow_record_build 记录 commit / 版本 / 产物 hash，再安装；` +
+                  `部署后读取版本/commit，确认是否包含本任务；完成后在任务详情点「重新验证」或调用 alflow_verify_delivery。` +
+                  `如果环境没准备好（worktree / 设备 / 构建命令缺失），先说明缺什么，不要假装部署成功。`,
+              })
+            } catch {
+              notified = false
+            }
+            result = { ...r, notified }
+            break
+          }
+          case 'ticket.setWaitReason':
+            result = await service.setWaitReason(
+              command.input.ticketId,
+              command.input.reason,
+              command.input.note ?? '',
+            )
+            break
+          case 'ticket.bindCreator':
+            result = await service.bindCreator(command.input.ticketId, command.input.sessionId)
+            break
+          case 'ticket.setMode':
+            result = await setModeAndApply(sessionDeps, { ...command.input, actor: 'user' })
+            break
+          case 'ticket.applyMode':
+            result = { applied: await applyModeToTicket(sessionDeps, { ...command.input, force: true }) }
+            break
+          case 'ticket.modeStatus':
+            result = await modeStatus(sessionDeps, command.input)
+            break
+          case 'project.update':
+            result = await service.updateProject(command.input)
+            break
+          case 'project.migrateWorktrees':
+            result = await service.migrateProjectWorktrees(command.input.projectId)
+            break
+          case 'project.clone':
+            result = await service.cloneProject(command.input.projectId, command.input.parentDir)
+            break
+          case 'ticket.prepareWorktree':
+            result = await service.prepareWorktree(command.input.ticketId, undefined, {
+              confirmSetup: command.input.confirmSetup,
+              syncBase: command.input.syncBase !== false,
+              allowStaleBase: command.input.allowStaleBase === true,
+              ...(command.input.fromBranch ? { fromBranch: command.input.fromBranch } : {}),
+              ...(command.input.expectedCommit ? { expectedCommit: command.input.expectedCommit } : {}),
+            })
+            break
+          case 'project.setSetup':
+            result = await service.updateProject({ id: command.input.projectId, setupCommands: command.input.setupCommands })
+            break
+          case 'secrets.list':
+            result = { keys: await secrets.keys(command.input.projectId) }
+            break
+          case 'secrets.set':
+            // UI 与工具共用 service 入口：写 secret 必有一条只记 key 的审计活动。
+            result = await service.setEnvSecrets(command.input.projectId, command.input.values, 'user')
+            break
+          case 'secrets.delete':
+            result = await service.deleteEnvSecrets(command.input.projectId, 'user')
+            break
+          case 'inbox.list':
+            result = await service.listInbox({ unreadOnly: command.input.unreadOnly === true })
+            break
+          case 'inbox.markRead':
+            result = await service.markInboxRead(command.input.ids ?? 'all')
+            break
+          case 'settings.get':
+            result = await service.getSettings()
+            break
+          case 'settings.update':
+            result = await service.updateSettings({
+              ...(command.input.diskWarnBytes !== undefined ? { diskWarnBytes: command.input.diskWarnBytes } : {}),
+              ...(command.input.cleanupAfterDays !== undefined ? { cleanupAfterDays: command.input.cleanupAfterDays } : {}),
+              ...(command.input.syncEnabled !== undefined ? { syncEnabled: command.input.syncEnabled } : {}),
+              ...(command.input.syncServerUrl !== undefined ? { syncServerUrl: command.input.syncServerUrl } : {}),
+              // #9 D3：P0-1 未绑定超时 / P1-6 对账模式（只告警不杀）原先没有写入通道。
+              ...(command.input.unboundRoundExpireMs !== undefined ? { unboundRoundExpireMs: command.input.unboundRoundExpireMs } : {}),
+              ...(command.input.envReconcileMode !== undefined ? { envReconcileMode: command.input.envReconcileMode } : {}),
+            })
+            break
+          case 'runtime.state':
+            result = {
+              ...(await runtimeRecovery.state()),
+              update: await hotUpdates.current(),
+              autoUpdate: autoUpdates.status(),
+            }
+            break
+          case 'workbench.checkUpdate':
+            result = await autoUpdates.checkNow()
+            break
+          case 'workbench.confirmUpdate':
+            result = await autoUpdates.confirmUpdate()
+            break
+          case 'workbench.chooseRestart': {
+            const mode = command.input.mode
+            if (mode !== 'now' && mode !== 'when_idle') {
+              throw new ServiceError('重启方式只能是 now 或 when_idle。', 422, 'invalid_restart_mode')
+            }
+            result = await autoUpdates.chooseRestart(mode)
+            break
+          }
+          case 'workbench.restartFailed':
+            result = autoUpdates.markRestartFailed(
+              typeof command.input.message === 'string' ? command.input.message.slice(0, 500) : undefined,
+            )
+            break
+          case 'workbench.retryRestart':
+            result = autoUpdates.retryRestart()
+            break
+          case 'runtime.confirmSideEffect': {
+            const effectId = String(command.input.effectId ?? '').trim()
+            const evidence = String(command.input.evidence ?? '').trim()
+            if (!effectId || !evidence) throw new ServiceError('确认副作用需要 effectId 和实际证据。', 422, 'runtime_confirmation_invalid')
+            if (command.input.outcome !== 'executed' && command.input.outcome !== 'not_executed') {
+              throw new ServiceError('确认结果只能是 executed 或 not_executed。', 422, 'runtime_confirmation_invalid')
+            }
+            const updated = await runtimeRecovery.confirmEffect(effectId, command.input.outcome, evidence)
+            if (!updated) throw new ServiceError('没有等待确认的副作用，或它已被其它操作处理。', 409, 'runtime_effect_not_pending')
+            result = updated
+            break
+          }
+          case 'runtime.installUpdate': {
+            const tgzPath = String(command.input.tgzPath ?? '').trim()
+            if (!tgzPath) throw new ServiceError('需要本地更新包的绝对路径。', 422, 'runtime_update_path_required')
+            const hmr = hmrForUpdate()
+            result = await hotUpdates.installFromPackage({
+              tgzPath,
+              ...(typeof command.input.expectedSha256 === 'string' && command.input.expectedSha256
+                ? { expectedSha256: command.input.expectedSha256 }
+                : {}),
+              ...(hmr ? { hmr } : {}),
+            })
+            break
+          }
+          case 'disk.scan':
+            result = await service.scanDisk()
+            break
+          case 'disk.candidates':
+            result = await service.listCleanupCandidates(command.input.projectId)
+            break
+          case 'disk.cleanup': {
+            const outcome = await service.cleanupWorktrees({ ticketIds: command.input.ticketIds, force: command.input.force === true, actor: 'user' })
+            for (const ticket of outcome.cleaned) await dropDocsCache(service, ticket.projectId, ticket.id)
+            result = outcome
+            break
+          }
+          case 'disk.cleanupAll': {
+            const outcome = await service.cleanupAllWorktrees({ projectId: command.input.projectId, force: command.input.force === true, actor: 'user' })
+            for (const ticket of outcome.cleaned) await dropDocsCache(service, ticket.projectId, ticket.id)
+            result = outcome
+            break
+          }
+          case 'project.setEnvTemplate':
+            result = await service.setProjectEnvTemplate(command.input.projectId, command.input.template)
+            break
+          case 'ticket.setEnvTemplate':
+            result = await service.setTicketEnvTemplate(command.input.ticketId, command.input.template)
+            break
+          case 'project.setDelivery':
+            result = await service.setProjectDelivery(command.input.projectId, command.input.config)
+            break
+          case 'ticket.verifyDelivery':
+            result = await service.verifyTicketDelivery(command.input.ticketId, { actor: 'user', quiet: command.input.quiet === true })
+            break
+          case 'env.acquire':
+            result = await service.acquireEnv(command.input.ticketId, {
+              ...(command.input.device ? { device: command.input.device } : {}),
+              online: command.input.online === true,
+              actor: 'user',
+            })
+            break
+          case 'env.release':
+            result = await service.releaseEnv(command.input.ticketId, { actor: 'user' })
+            break
+          case 'env.keep':
+            result = await service.setEnvKeep(command.input.ticketId, command.input.keep === true)
+            break
+          case 'env.status':
+            result = await service.envStatus(command.input)
+            break
+          case 'device.list':
+            result = await service.listDevices()
+            break
+          case 'device.discover':
+            result = await service.discoverDevices(
+              typeof command.input.projectId === 'string' && command.input.projectId.trim()
+                ? command.input.projectId.trim()
+                : undefined,
+            )
+            break
+          case 'device.register':
+            result = await service.registerDevice(command.input)
+            break
+          case 'device.remove':
+            result = await service.removeDevice(command.input.id)
+            break
+          case 'env.scan':
+            result = await service.scanEnv()
+            break
+          case 'ticket.mergeCheck':
+            result = await service.mergeCheck(command.input.ticketId)
+            break
+          case 'ticket.merge':
+            result = await service.merge(command.input.ticketId, command.input.mode ?? 'no-ff', { force: command.input.force === true })
+            break
+          case 'ticket.mergeAbort':
+            result = await service.mergeAbort(command.input.ticketId)
+            break
+          case 'ticket.deployPreview':
+            result = await service.deployPreview(command.input.ticketId, {
+              actor: 'user',
+              ...(command.input.device ? { device: command.input.device } : {}),
+            })
+            break
+          case 'ticket.decideAcceptance':
+            result = await service.decideUserAcceptance(command.input.ticketId, command.input.decision, command.input.note, command.input.to)
+            break
+          case 'ticket.prepareRelease':
+            result = await service.prepareReleasePlan(command.input.ticketId, 'user')
+            break
+          case 'ticket.decideReleaseApproval':
+            result = await service.decideReleaseApproval(
+              command.input.ticketId,
+              command.input.decision,
+              command.input.note,
+              command.input.to,
+            )
+            break
+          case 'ticket.executeRelease':
+            {
+              const effects = new Map<string, string>()
+              result = await service.executeProductionRelease(command.input.ticketId, 'release-broker', {
+                beforeTarget: async ({ ticketId, projectId, planHash, commit, target }) => {
+                },
+                afterTarget: async ({ targetId, status }) => {
+                },
+              })
+            }
+            break
+          case 'ticket.confirmReleaseTarget':
+            result = await service.confirmReleaseTarget(
+              command.input.ticketId,
+              command.input.targetId,
+              command.input.status,
+              command.input.evidence,
+            )
+            break
+          case 'ticket.revertMerge':
+            result = await service.revertMergedCommit(command.input.ticketId, command.input.reason, 'user')
+            break
+          case 'ticket.rollbackRelease':
+            result = await service.rollbackProductionRelease(command.input.ticketId, command.input.reason, 'user')
+            break
+          case 'ticket.deployCheck':
+            result = await service.deployCheck(command.input.ticketId, command.input.rev ? { rev: command.input.rev } : {})
+            break
+          case 'ticket.recordDeploy':
+            result = await service.recordDeploy(command.input.ticketId, command.input.summary, 'main', {
+              ...(command.input.rev ? { rev: command.input.rev } : {}),
+              ...(command.input.artifactMd5 ? { artifactMd5: command.input.artifactMd5 } : {}),
+              ...(command.input.environment ? { environment: command.input.environment } : {}),
+            })
+            break
+          case 'ticket.update':
+            result = await service.updateTicket(command.input.ticketId, command.input.patch)
+            break
+          case 'ticket.archive':
+            result = await service.setTicketArchived(command.input.ticketId, command.input.archived)
+            break
+          case 'ticket.delete': {
+            const before = (await service.snapshot()).state.tickets.find((t) => t.id === command.input.ticketId)
+            result = await service.deleteTicket(command.input.ticketId)
+            // 文档缓存按票分目录：删票连带删除（PRD §3.10）。
+            if (before?.projectId) await dropDocsCache(service, before.projectId, before.id)
+            break
+          }
+          case 'ticket.readNodeSession': {
+            const nodeId: string = command.input.nodeId
+            const wantRound = typeof command.input.round === 'number' ? command.input.round : undefined
+            const { state } = await service.snapshot()
+            let ticket = state.tickets.find((t) => t.id === command.input.ticketId)
+            // 不传 round 或 round 等于最新一轮 → 读 nodeSessions；否则读 nodeHistory 里被取代的那一轮。
+            const pick = () => {
+              const latest = ticket?.nodeSessions?.[nodeId]
+              if (wantRound === undefined || wantRound === latest?.round) return latest
+              return ticket?.nodeHistory?.find((h) => h.nodeId === nodeId && h.round === wantRound)
+            }
+            let ref = pick()
+            const query = PlatformServices.sessionQuery(ctx)
+            const subagents = PlatformServices.subagents(ctx)
+            // 历史里还没有这一轮（老票在 nodeHistory 出现前就被覆盖）：按活动流找回一次再读。
+            if (!ref?.sessionId && wantRound !== undefined && ticket) {
+              const target = ticket
+              await backfillRounds({
+                ticket: target,
+                activities: state.activities.filter((a) => a.ticketId === target.id),
+                sources: { query, subagents },
+                taken: knownSessionIds(state.tickets),
+                remember: (round) => service.rememberNodeRound(target.id, round),
+              })
+              const after = await service.snapshot()
+              ticket = after.state.tickets.find((t) => t.id === command.input.ticketId)
+              ref = pick()
+            }
+            if (!ref?.sessionId) {
+              throw new ServiceError(
+                wantRound === undefined ? '该节点还没有绑定子代理会话。' : `第 ${wantRound} 轮的会话记录找不到了（平台会话目录里没有它）。`,
+                404,
+                'no_child_session',
+              )
+            }
+            if (!query) throw new ServiceError('宿主没有提供 sessionQuery。', 503, 'service_unavailable')
+            let r: Awaited<ReturnType<typeof readChildSurface>>
+            try {
+              r = await readChildSurface({ child: ref.sessionId, parentSessionId: ticket?.sessionId, query, subagents })
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              if (!/session\s+"[^"]+"\s+not found|SESSION_QUERY_SESSION_NOT_FOUND|session\/not-found/i.test(message)) throw error
+              // 块外默认 + 块内赋值：开源版只说本机找不到记录。
+              let unavailableText = '当前设备找不到这一轮的会话记录：原工作区 / 会话已被删除。任务本身和历史摘要不受影响。'
+              throw new ServiceError(
+                unavailableText,
+                404,
+                'child_session_unavailable',
+              )
+            }
+            if (r.resolvedFromLabel && ref === ticket?.nodeSessions?.[nodeId]) await service.bindNodeChild(command.input.ticketId, nodeId, r.sessionId)
+            // 默认只给可读 transcript（原始事件日志很大）；raw=true 才带 surface（调试用）。
+            result = {
+              nodeId,
+              round: ref.round,
+              agentName: ref.agentName,
+              sessionId: r.sessionId,
+              transcript: parseTranscript(r.surface),
+              ...(command.input.raw ? { surface: r.surface } : {}),
+            }
+            break
+          }
+          case 'tickets.executionStatuses': {
+            // 看板 / 列表 / 详情共用的执行状态：与 ticket.nodeRounds 走同一套
+            // classifyStopStatus + deriveExecutionStatus，避免列表和详情各猜各的。
+            const ids = Array.isArray(command.input.ticketIds) ? command.input.ticketIds.slice(0, 100) : []
+            const { state } = await service.snapshot()
+            const agents = PlatformServices.agents(ctx)
+            const query = PlatformServices.sessionQuery(ctx)
+            const out: Record<string, TicketExecutionStatus> = {}
+            for (const id of ids) {
+              const ticket = state.tickets.find((t) => t.id === id)
+              if (!ticket || ticket.archived || ticket.status === 'done' || ticket.status === 'cancelled') continue
+              const rounds = roundsWithLiveness(ticket, agents)
+              const latest = rounds
+                .filter((r) => r.nodeId === ticket.status && !r.supersededAt)
+                .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))[0]
+              const eventsBySession: Record<string, RoundEvent[] | undefined> = {}
+              // 还在跑、或没有结构化 verdict 的轮次需要读平台事件确认是否停在 plan / 用户输入等待态；
+              // 已正常 pass/fail 的轮次用 verdict 就够了，避免每 5s 把所有历史会话都读一遍。
+              const needsEvents =
+                !!latest?.sessionId &&
+                (!latest.finishedAt || !latest.verdict)
+              if (needsEvents && latest.sessionId && query?.readSession) {
+                try {
+                  const logData = await readSessionCached(query, latest.sessionId, latest.finishedAt ? 30_000 : 0)
+                  eventsBySession[latest.sessionId] = logData?.events as RoundEvent[] | undefined
+                } catch {
+                  eventsBySession[latest.sessionId] = undefined
+                }
+              }
+              const unreadInbox = (state.inbox ?? []).filter((e) => e.ticketId === ticket.id && !e.read)
+              const status = deriveExecutionStatus({
+                ticket,
+                rounds,
+                eventsBySession,
+                unreadInbox,
+                children: state.tickets.filter((t) => t.parentId === ticket.id),
+              })
+              if (status) out[ticket.id] = status
+            }
+            result = out
+            break
+          }
+          case 'ticket.nodeRounds': {
+            // 详情「执行记录」：历史轮次 + 最新一轮；老票缺的轮次在这里按活动流找回并写进 nodeHistory（幂等，只发生在第一次打开）。
+            const { state } = await service.snapshot()
+            const ticket = state.tickets.find((t) => t.id === command.input.ticketId)
+            if (!ticket) throw new ServiceError('任务不存在。', 404, 'ticket_not_found')
+            const backfilled = hostUnderMemoryPressure()
+              ? false
+              : await backfillRounds({
+                  ticket,
+                  activities: state.activities.filter((a) => a.ticketId === ticket.id),
+                  sources: { query: PlatformServices.sessionQuery(ctx), subagents: PlatformServices.subagents(ctx) },
+                  taken: knownSessionIds(state.tickets),
+                  remember: (round) => service.rememberNodeRound(ticket.id, round),
+                })
+            const current = backfilled ? ((await service.snapshot()).state.tickets.find((t) => t.id === ticket.id) ?? ticket) : ticket
+            let localDeviceId: string | undefined
+            let remoteOwner = false
+            let remoteDeviceName: string | undefined
+            const rounds = mergeExecutionRecordRounds({
+              rounds: roundsWithLiveness(current, PlatformServices.agents(ctx)),
+              ticket: current,
+              activities: state.activities.filter((a) => a.ticketId === current.id),
+              localDeviceId,
+            })
+            const query = PlatformServices.sessionQuery(ctx)
+            const eventsBySession: Record<string, RoundEvent[] | undefined> = {}
+            const activeRound = remoteOwner
+              ? undefined
+              : rounds.filter((r) => r.latest && !r.finishedAt && !r.supersededAt).find((r) => r.nodeId === current.status) ?? rounds.filter((r) => r.latest && !r.finishedAt && !r.supersededAt).at(-1)
+            if (activeRound?.sessionId && !activeRound.remote && query?.readSession) {
+              try {
+                const logData = await readSessionCached(query, activeRound.sessionId)
+                eventsBySession[activeRound.sessionId] = logData?.events as RoundEvent[] | undefined
+              } catch {
+                eventsBySession[activeRound.sessionId] = undefined
+              }
+            }
+            const unreadInbox = (state.inbox ?? []).filter((e) => e.ticketId === current.id && !e.read)
+            const stopStatus = remoteOwner ? undefined : classifyStopStatus({ ticket: current, rounds, eventsBySession, unreadInbox })
+            const executionStatus = remoteOwner
+              ? deriveRemoteExecutionStatus({
+                  ticket: current,
+                  ...(remoteDeviceName ? { deviceName: remoteDeviceName } : {}),
+                })
+              : deriveExecutionStatus({
+                  ticket: current,
+                  rounds,
+                  eventsBySession,
+                  unreadInbox,
+                  children: state.tickets.filter((t) => t.parentId === current.id),
+                })
+            result = {
+              rounds,
+              executionRecords: current.executionRecords ?? [],
+              activities: state.activities.filter((activity) => activity.ticketId === current.id).sort((a, b) => a.at - b.at),
+              backfilled,
+              ...(stopStatus ? { stopStatus } : {}),
+              ...(executionStatus ? { executionStatus } : {}),
+            }
+            break
+          }
+          case 'tickets.liveNodes': {
+            // 看板实时行：只读运行中（没 finishedAt）的节点，每个读一次 surface 取最新动作；已完成的走详情按需读。
+            const ids = Array.isArray(command.input.ticketIds) ? command.input.ticketIds.slice(0, 50) : []
+            const { state } = await service.snapshot()
+            const query = PlatformServices.sessionQuery(ctx)
+            const subagents = PlatformServices.subagents(ctx)
+            const agents = PlatformServices.agents(ctx)
+            const out: Record<string, Record<string, LiveNode>> = {}
+            for (const id of ids) {
+              const ticket = state.tickets.find((t) => t.id === id)
+              if (!ticket) continue
+              const rounds = roundsWithLiveness(ticket, agents)
+              const unreadInbox = (state.inbox ?? []).filter((e) => e.ticketId === ticket.id && !e.read)
+              for (const [nodeId, ref] of Object.entries(ticket.nodeSessions ?? {})) {
+                if (ref.finishedAt) continue
+                if (isOrphanNodeRound(ticket, nodeId, ref, state.activities)) continue
+                const liveAgent = ref.sessionId ? agents?.get(ref.sessionId) : undefined
+                const processRunning = agents ? agentIsRunning(liveAgent) : true
+                const base = {
+                  agentName: ref.agentName,
+                  round: ref.round,
+                  sessionId: ref.sessionId,
+                  running: processRunning,
+                  state: ref.state,
+                  bindPending: ref.bindPending,
+                  stuckReason: ref.stuckReason,
+                }
+                out[id] ??= {}
+                if (!ref.sessionId) {
+                  out[id][nodeId] = {
+                    ...base,
+                    running: false,
+                    stopKind: 'error_blocked',
+                    stopLabel: '异常阻塞',
+                    stopDetail: '子代理会话未绑定',
+                    lastLine: '等待子代理会话绑定…',
+                    lastText: '',
+                    toolCalls: 0,
+                    errors: 0,
+                  }
+                  continue
+                }
+                // 没回写结果不等于还在跑：会话已经不在宿主里就如实标出来，看板不再显示「运行中」。
+                if (agents && !processRunning) {
+                  let events: RoundEvent[] | undefined
+                  if (query?.readSession) {
+                    try {
+                      events = (await readSessionCached(query, ref.sessionId, 30_000))?.events as RoundEvent[] | undefined
+                    } catch {
+                      events = undefined
+                    }
+                  }
+                  const stop = classifyStopStatus({
+                    ticket,
+                    rounds: rounds.filter((r) => r.nodeId === nodeId),
+                    eventsBySession: { [ref.sessionId]: events },
+                    unreadInbox,
+                  })
+                  out[id][nodeId] = {
+                    ...base,
+                    running: false,
+                    ...(stop ? { stopKind: stop.kind, stopLabel: stop.label, stopDetail: stop.detail } : {}),
+                    lastLine: stop ? `${stop.label} · ${stop.detail}` : '会话已结束，未回写结果',
+                    lastText: '',
+                    toolCalls: 0,
+                    errors: 0,
+                  }
+                  continue
+                }
+                if (!query) {
+                  out[id][nodeId] = { ...base, lastLine: '宿主没有提供 sessionQuery。', lastText: '', toolCalls: 0, errors: 0 }
+                  continue
+                }
+                if (hostUnderMemoryPressure()) {
+                  out[id][nodeId] = {
+                    ...base,
+                    lastLine: 'DSH 宿主内存紧张，暂缓读取会话输出',
+                    lastText: '',
+                    toolCalls: 0,
+                    errors: 0,
+                  }
+                  continue
+                }
+                try {
+                  const r = await readChildSurface({ child: ref.sessionId, parentSessionId: ticket.sessionId, query, subagents })
+                  if (r.resolvedFromLabel) await service.bindNodeChild(ticket.id, nodeId, r.sessionId)
+                  const t = parseTranscript(r.surface)
+                  out[id][nodeId] = {
+                    ...base,
+                    sessionId: r.sessionId,
+                    lastLine: t.lastLine || (t.items.length ? '' : '子代理刚启动，还没有输出…'),
+                    lastText: t.lastText,
+                    toolCalls: t.toolCalls,
+                    errors: t.errors,
+                    updatedAt: t.updatedAt,
+                  }
+                } catch (error) {
+                  out[id][nodeId] = { ...base, lastLine: '读取输出失败', lastText: '', toolCalls: 0, errors: 1, error: (error as Error).message }
+                }
+              }
+            }
+            result = out
+            break
+          }
+          case 'ticket.undo':
+            result = await service.undoTransition(command.input.ticketId)
+            break
+          case 'ticket.interruptNode': {
+            const { state } = await service.snapshot()
+            const ticket = state.tickets.find((t) => t.id === command.input.ticketId)
+            const ref = ticket?.nodeSessions?.[command.input.nodeId]
+            if (!ref?.sessionId) throw new ServiceError('该节点还没有绑定子代理会话。', 404, 'no_child_session')
+            if (!ticket?.sessionId) throw new ServiceError('任务还没有编排会话。', 422, 'no_orchestrator')
+            const subagents = PlatformServices.subagents(ctx)
+            const query = PlatformServices.sessionQuery(ctx)
+            const real = (await resolveChildByCatalog(ref.sessionId, ticket.sessionId, { subagents, query })) ?? ref.sessionId
+            if (real !== ref.sessionId) await service.bindNodeChild(command.input.ticketId, command.input.nodeId, real)
+            if (!subagents) throw new ServiceError('宿主没有提供 subagents。', 503, 'service_unavailable')
+            result = { nodeId: command.input.nodeId, sessionId: real, receipt: interruptChild(subagents, real, ticket.sessionId) ?? null }
+            break
+          }
+          case 'project.archive':
+            result = await service.setProjectArchived(command.input.projectId, command.input.archived)
+            // 恢复归档的项目时把票对齐到项目模板（归档期间可能改过默认模板 / 留过别的模板的票）。
+            if (!command.input.archived) await service.alignProjectWorkflows(command.input.projectId)
+            break
+          case 'ticket.finishNode':
+            result = await service.finishNodeRound(command.input.ticketId, command.input.nodeId, command.input.note)
+            break
+          case 'ticket.continueNode':
+            result = await continueTicketNode(sessionDeps, command.input)
+            break
+          case 'ticket.setParent':
+            result = await service.setTicketParent(command.input.ticketId, command.input.parentId ?? null)
+            break
+          case 'store.import':
+            result = await service.importAll(command.input)
+            await resyncMainSessions()
+            break
+          case 'store.exportFile':
+            result = await service.exportToFile()
+            break
+          case 'store.backup':
+            result = await service.createBackup(command.input.label)
+            break
+          case 'store.backups':
+            result = await service.listBackups()
+            break
+          case 'store.restore': {
+            if (command.input.confirm !== true) throw new ServiceError('恢复快照会覆盖当前全部数据，需要二次确认。', 428, 'confirm_required')
+            result = await service.restoreBackup(command.input.id, { confirm: true })
+            // 恢复后 main 会话登记表可能变了，按新状态重建。
+            const { state } = await service.snapshot()
+            mainSessions.clear()
+            for (const project of state.projects) if (project.mainSessionId) mainSessions.add(project.mainSessionId)
+            break
+          }
+          case 'workflow.get': {
+            const { state } = await service.snapshot()
+            if (!command.input.workflowId) {
+              result = state.workflows.map((w) => ({ templateId: w.templateId, name: w.name, revision: w.revision ?? 1 }))
+            } else {
+              const w = state.workflows.find((x) => x.templateId === command.input.workflowId)
+              if (!w) throw new ServiceError(`模板不存在：${command.input.workflowId}`, 404, 'workflow_not_found')
+              result = w
+            }
+            break
+          }
+          case 'workflow.edit':
+            result = await service.editWorkflow(command.input.workflowId, command.input.operations, { force: command.input.force })
+            break
+          case 'ticket.remap':
+            result = await service.remapTicket(command.input.ticketId, command.input.to)
+            break
+          case 'roles.list':
+            result = { projectTypes: roles.projectTypes, roles: await roles.list(command.input.projectTypeId) }
+            break
+          case 'roles.create':
+            try {
+              result = await roles.create(command.input)
+            } catch (error) {
+              throw new ServiceError((error as Error).message, 422, 'invalid_role')
+            }
+            await roleSkills?.refresh()
+            await publishSharedRolesIfSynced()
+            break
+          case 'roles.update':
+            try {
+              result = await roles.update(command.input.id, command.input.patch)
+            } catch (error) {
+              throw new ServiceError((error as Error).message, 422, 'invalid_role')
+            }
+            await roleSkills?.refresh()
+            await publishSharedRolesIfSynced()
+            break
+          case 'roles.setModel':
+            try {
+              result = await roles.setModel(command.input.id, command.input.model)
+            } catch (error) {
+              throw new ServiceError((error as Error).message, 422, 'invalid_role')
+            }
+            break
+          case 'roles.setExecution':
+            try {
+              result = await roles.setExecution(command.input.id, command.input.newChildDefault)
+            } catch (error) {
+              throw new ServiceError((error as Error).message, 422, 'invalid_role')
+            }
+            break
+          case 'platform.modelCatalog':
+            result = await readPlatformModelCatalog(PlatformServices.sessionController(ctx), modelCatalogServices())
+            break
+          case 'platform.applyModel': {
+            const sessionId = String(command.input.sessionId ?? '')
+            if (!sessionId) throw new ServiceError('缺少 sessionId。', 422, 'invalid_session')
+            // 新会话刚创建时 agent 可能还没挂到宿主，短暂重试几次。
+            let applied: Awaited<ReturnType<typeof applyRoleModelToSession>> | undefined
+            for (let attempt = 0; attempt < 5; attempt += 1) {
+              applied = await applyRoleModelToSession({
+                sessionId,
+                model: command.input.model,
+                services: {
+                  agents: PlatformServices.agents(ctx),
+                  ...modelCatalogServices(),
+                },
+              })
+              if (applied.ok || applied.fallback !== 'agent_not_found') break
+              await new Promise((resolve) => setTimeout(resolve, 200))
+            }
+            result = applied
+            break
+          }
+          case 'platform.renameSession': {
+            const sessionId = String(command.input.sessionId ?? '').trim()
+            const title = String(command.input.title ?? '').trim().slice(0, 120)
+            if (!sessionId) throw new ServiceError('缺少 sessionId。', 422, 'invalid_session')
+            if (!title) throw new ServiceError('会话标题不能为空。', 422, 'invalid_session_title')
+            const controller = PlatformServices.sessionController(ctx)
+            if (typeof controller?.rename !== 'function') {
+              throw new ServiceError('当前 Desktop 不支持修改会话标题。', 503, 'session_rename_unavailable')
+            }
+            await controller.rename({ sessionId, title })
+            result = { ok: true, sessionId, title }
+            break
+          }
+          case 'platform.promptSession': {
+            const sessionId = String(command.input.sessionId ?? '').trim()
+            const text = String(command.input.text ?? '').trim()
+            if (!sessionId) throw new ServiceError('缺少 sessionId。', 422, 'invalid_session')
+            if (!text) throw new ServiceError('初始任务说明不能为空。', 422, 'empty_session_prompt')
+            const controller = PlatformServices.sessionController(ctx)
+            if (typeof controller?.prompt !== 'function') {
+              throw new ServiceError('当前 Desktop 不支持向新会话投递任务说明。', 503, 'session_prompt_unavailable')
+            }
+            const requestId = randomUUID()
+            let lastError: unknown
+            for (let attempt = 0; attempt < 5; attempt += 1) {
+              try {
+                const accepted = await controller.prompt(
+                  {
+                    sessionId,
+                    requestId,
+                    mode: 'queue',
+                    content: [{ type: 'text', text }],
+                  },
+                  new AbortController().signal,
+                )
+                if (accepted?.accepted) {
+                  result = { ok: true, sessionId, requestId }
+                  if (text.includes(`/${MAIN_ROLE_SKILL_NAME}`)) intakeSessions.add(sessionId)
+                  lastError = undefined
+                  break
+                }
+                lastError = new Error('平台没有接受初始任务说明（accepted=false）')
+              } catch (error) {
+                lastError = error
+              }
+              if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 200))
+            }
+            if (lastError) {
+              throw new ServiceError(
+                `初始任务说明投递失败：${lastError instanceof Error ? lastError.message : String(lastError)}`,
+                503,
+                'session_prompt_failed',
+              )
+            }
+            break
+          }
+          case 'util.image': {
+            // 任务详情富文本里的本地图片：只允许图片后缀、≤8MB；相对路径按任务 worktree / 项目仓库 / .dsh-worktrees 解析。
+            const rawPath = String(command.input.path ?? '')
+            if (!/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(rawPath)) {
+              throw new ServiceError('只支持读取图片文件。', 422, 'invalid_image')
+            }
+            const found = await resolveTicketFile(service, rawPath, command.input.ticketId)
+            if (!found) throw new ServiceError('图片不存在。', 404, 'image_not_found')
+            if (found.size > 8 * 1024 * 1024) throw new ServiceError('图片超过 8MB，无法在详情里预览。', 422, 'image_too_large')
+            const buffer = await readFile(found.path)
+            const ext = (found.path.split('.').pop() ?? 'png').toLowerCase()
+            const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`
+            result = { dataUrl: `data:${mime};base64,${buffer.toString('base64')}` }
+            break
+          }
+          case 'util.open': {
+            const rawPath = String(command.input.path ?? '')
+            if (!rawPath) throw new ServiceError('缺少要打开的文件或链接。', 422, 'invalid_path')
+            if (/^(https?:|mailto:)/i.test(rawPath)) {
+              await openWithSystem(rawPath)
+              result = { ok: true, target: rawPath }
+              break
+            }
+            const found = await resolveTicketFile(service, rawPath, command.input.ticketId)
+            if (!found) throw new ServiceError('文件不存在。', 404, 'file_not_found')
+            await openWithSystem(found.path)
+            result = { ok: true, path: found.path }
+            break
+          }
+          case 'util.resolvePath': {
+            const rawPath = String(command.input.path ?? '')
+            if (!rawPath) throw new ServiceError('缺少要解析的路径。', 422, 'invalid_path')
+            if (/^(https?:|mailto:)/i.test(rawPath)) {
+              result = { path: rawPath }
+              break
+            }
+            const found = await resolveTicketFile(service, rawPath, command.input.ticketId)
+            if (!found) throw new ServiceError('文件不存在。', 404, 'file_not_found')
+            result = { path: found.path }
+            break
+          }
+          case 'roles.delete':
+            try {
+              await roles.delete(command.input.id)
+              result = { deleted: command.input.id }
+            } catch (error) {
+              throw new ServiceError((error as Error).message, 422, 'invalid_role')
+            }
+            await publishSharedRolesIfSynced()
+            break
+          case 'node.record':
+            result = await service.recordNodeSession(command.input.ticketId, command.input.nodeId, command.input)
+            break
+          case 'ui.navigate':
+            result = await alflowWorkbench.navigate(command.input, {
+              source: command.input.source === 'ui' ? 'ui' : 'agent',
+              ...(command.input.clientId ? { clientId: command.input.clientId } : {}),
+              ...(command.input.waitMs !== undefined ? { waitMs: command.input.waitMs } : {}),
+            })
+            break
+          case 'ui.navigate.next':
+            result = await alflowWorkbench.nextNavigation(command.input)
+            break
+          case 'ui.navigate.ack':
+            result = await alflowWorkbench.ackNavigation(command.input)
+            break
+          case 'ui.status':
+            result = await alflowWorkbench.ticketStatus(command.input)
+            break
+          default:
+            throw new ServiceError(`未知操作：${String((command as { op?: unknown })?.op)}`, 400, 'unknown_op')
+        }
+        // claimMain / bind / 项目工作区或仓库路径变更后，同一进程里的 live Agent
+        // 要立刻加减 AlFlow 工具与 skill，不能等到 Agent 重建或宿主重启。
+        await alflowVisibility?.syncAll().catch((error) => {
+          console.warn(`[alflow-workbench] 命令后会话可见性同步失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+        const { revision } = await service.snapshot()
+        return json({ ok: true, revision, result })
+      } catch (error) {
+        return fail(error, '命令执行失败。')
+      }
+    },
+  })
+
+  // 内置模板幂等灌入；失败只记日志，不阻塞 apply。
+  void service.migrateInbox()
+    .then((r) => {
+      if (r.backfilled || r.read) console.log(`[alflow-workbench] 收件箱迁移：补 projectId ${r.backfilled} 条，标已读 ${r.read} 条`)
+    })
+    .then(() => builtinTemplatesPromise)
+    .then((templates) => service.seedBuiltinTemplates(templates))
+    .then(() => service.alignAllProjects())
+    .then((aligned) => {
+      const moved = aligned.filter((x) => x.aligned > 0)
+      if (moved.length) console.log(`[alflow-workbench] 流程统一：${moved.map((x) => `${x.projectId} 对齐 ${x.aligned} 张`).join('，')}`)
+    })
+    .then(() => service.repairStaleNeedsMapping())
+    .then((repaired) => {
+      if (repaired.cleared) console.log(`[alflow-workbench] 陈旧待映射标记清理：${repaired.cleared} 张`)
+    })
+    .then(() => service.repairLegacyRounds())
+    .then((repaired) => {
+      if (repaired.superseded || repaired.unbound) {
+        console.log(`[alflow-workbench] 历史轮次修复：superseded ${repaired.superseded}，unbound ${repaired.unbound}`)
+      }
+    })
+    // #30 子任务统一交付存量迁移（幂等）：停在交付节点的子任务转 done，父任务重算自动推进（按本机设备过滤，与 worker 一致）。
+    .then(async () => {
+      // #30 子任务交付迁移：开源版本机没有设备码，不按执行设备过滤（开源版也没有写入方）。
+      let localDeviceId: string | undefined
+      return service.migrateSubtaskDelivery({ ...(localDeviceId ? { localDeviceId } : {}) })
+    })
+    .then((migrated) => {
+      if (migrated.converted) {
+        console.log(`[alflow-workbench] 子任务统一交付存量转换：${migrated.converted} 张子任务转 done，${migrated.parentsEvaluated} 个父任务已重算自动推进`)
+      }
+    })
+    .catch((error) => console.error('[alflow-workbench] 内置模板加载失败：', error))
+
+  // alflow_* 工具只在宿主提供 tools 服务时注册（headless 测试环境没有）。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools', 'sessionQuery'], (scoped) => {
+      const get = (name: string) => scoped.get?.(name) ?? ctx.get?.(name)
+      registerAlflowTools(scoped.tools, service, mainSessions, { get }, {
+        // #35：main 用工具确认 unknown effect；与面板按钮走同一结清路径，审计 decidedBy=main。
+        // 运行账本（effectId 半边）不依赖登录，开源版同样注入；只有同步 hold 半边依赖下方闭源引擎。
+        runtimeConfirm: (input) => runtimeRecovery.confirmSideEffect(input),
+        runtimeUpdate: async (input) => {
+          const hmr = hmrForUpdate()
+          return hotUpdates.installFromPackage({ ...input, ...(hmr ? { hmr } : {}) })
+        },
+        hostRunsWorkQueue: true,
+        intakeSessions,
+        onRolesChanged: async () => {
+          await roleSkills?.refresh()
+        },
+      })
+
+      // sessionQuery 必须作为 inject 依赖在这里同步解析并捕获：作用域外（apply 阶段 / 定时器回调）
+      // ctx.get 会抛 "cannot get property sessionQuery without inject"，被 lookup 吞掉后变成 undefined，
+      // 兜底 / 自动续跑就永远读不到子会话。
+      const sessionQuery = PlatformServices.sessionQuery(scoped)
+      const log = (message: string) => console.log(`[alflow-workbench] ${message}`)
+      const warn = (message: string) => console.warn(`[alflow-workbench] ${message}`)
+
+      // 工具 schema 也必须在 Agent scope 裁剪，guard 只负责调用期二道防线。
+      // 每次状态变化后 syncAll；agent/pre-step 再兜底，防止同步导入 / 宿主外部改动漏刷新。
+      const visibility = createAlflowVisibilityManager({
+        snapshot: () => service.snapshot(),
+        agents: () => PlatformServices.agents(scoped),
+        resolveAgent: async (sessionId) => (
+          await PlatformServices.sessionController(scoped)?.resolveAgent?.(sessionId)
+        )?.agent,
+        workspacePaths: workspacePathsForVisibility,
+        denyTools: ALFLOW_TOOLS,
+        log,
+        warn,
+        onChanged: () => roleSkills?.invalidate(),
+      })
+      alflowVisibility = visibility
+      ctx.effect?.(() => () => {
+        visibility.dispose()
+        if (alflowVisibility === visibility) alflowVisibility = undefined
+      })
+      void visibility.syncAll()
+        .then(() => {
+          // 升级前全局注册留下的 skill catalog 可能仍被 DSH 缓存，启动时统一失效一次。
+          roleSkills?.invalidate()
+        })
+        .catch((error) => warn(`初始化会话可见性失败：${error instanceof Error ? error.message : String(error)}`))
+
+      // D3 兜底结算：监听平台 subagent/end；headless 没有 ctx.on 就跳过。卸载时清定时器与订阅。
+      // 运行恢复由 durable runtime 账本驱动；旧 M31 只保留 settlement 事件入口，
+      // 不再启动启动补扫或周期补扫。周期读取完整 session 会在超长会话上反复
+      // 分配数百 MB，并把 host heap 打满。
+      if (typeof ctx.on === 'function') {
+        const disposeEffectHook = ctx.on('tools/execute', async (exec: unknown, next: unknown) => {
+          const call = exec as ToolEffectExecution
+          const agents = PlatformServices.agents(scoped)
+          // PTC（run_code）里的嵌套工具调用不保证带 exec.agent；DSH 用
+          // AsyncLocalStorage 暴露真实发起者，漏掉它会让 main 的直调绕过去重。
+          const agentId = call.agent?.id
+            ?? call.agent?.session?.id
+            ?? call.agent?.session?.header?.id
+            ?? agents?.currentInitiator?.()?.id
+            ?? ''
+          if (isIntakeBlockedTool(call.name) && agentId && intakeSessions.has(agentId)) {
+            const message = '这是新会话的需求澄清阶段：先把目标、范围、约束和验收标准问清楚并等用户确认，再创建任务、派发或推进流程。'
+            return {
+              isError: true,
+              error: { message, info: { code: 'alflow_intake_clarification_required' } },
+              content: [{ type: 'text', text: message }],
+            }
+          }
+          const blocked = shouldBlockDirectSubagentCall({
+            toolName: call.name,
+            args: call.arguments,
+            hasPendingHostDispatch: call.name === 'subagent' ? await service.hasPendingHostDispatch(agentId) : false,
+          })
+          if (blocked) {
+            return {
+              isError: true,
+              error: {
+                message: 'AlFlow 节点派发由宿主持久工作项接管；请调用 alflow_dispatch，不要直接调用平台 subagent，避免重复派发。',
+                info: { code: 'alflow_host_managed_dispatch' },
+              },
+              content: [{
+                type: 'text',
+                text: 'AlFlow 节点派发由宿主持久工作项接管；请调用 alflow_dispatch，不要直接调用平台 subagent，避免重复派发。',
+              }],
+            }
+          }
+          return runtimeRecovery.toolWatcher.wrap(
+            call,
+            next as () => Promise<ToolEffectResult>,
+          )
+        })
+        ctx.effect?.(() => () => {
+          if (typeof disposeEffectHook === 'function') disposeEffectHook()
+        })
+        // 启动时先找回「真实子代理已创建、票面漏绑定」的会话；无需读取完整日志。
+        const repairPromise = repairUnboundCurrentRounds({
+          service,
+          subagents: PlatformServices.subagents(scoped),
+          log,
+          warn: (msg) => console.warn(`[alflow-workbench] ${msg}`),
+        }).then((repaired) => {
+          if (repaired.bound > 0) log(`未绑定轮次自动找回：${repaired.bound}/${repaired.inspected}`)
+          return repaired
+        }).catch((error) => {
+          console.warn('[alflow-workbench] 未绑定轮次自动找回失败：', error)
+        })
+        // 机械编排由宿主持久工作项驱动，不再把 dispatch / advance 交给 main 模型。
+        // DSH Desktop 与 DSH NEXT 的插件加载顺序不同：NEXT 会先 apply
+        // AlFlow，稍后才加载 subagent 服务。worker 不能因为启动瞬间取不到
+        // subagents 就永久禁用；每次派发时动态解析，等平台服务就绪后自动接管。
+        const workWorker = createWorkObligationWorker({
+          service,
+          getAgents: () => PlatformServices.agents(ctx),
+          getSessionController: () => PlatformServices.sessionController({ get }),
+          getSubagents: () => PlatformServices.subagents(scoped),
+          bootAfterMs: 15_000,
+          intervalMs: 4_000,
+          beforeFirstRun: async () => {
+            await repairPromise
+            await runtimeRecovery.runOnce()
+          },
+          log,
+          warn: (msg) => console.warn(`[alflow-workbench] ${msg}`),
+        })
+        ctx.effect?.(() => () => workWorker.dispose())
+        const watcher = createSettlementWatcher({
+          service,
+          on: (handler) => ctx.on!('subagent/end', handler as (info: unknown) => void),
+          readSurface: async (id) => sessionQuery?.readSurface(id),
+          readSession: async (id) => sessionQuery?.readSession?.(id),
+          sweepAfterMs: null,
+          sweepEveryMs: null,
+          resume: async () => { await runtimeRecovery.runOnce() },
+          log,
+        })
+        log(`D3 静默结算已就绪：sessionQuery=${sessionQuery ? 'ok' : 'missing'}`)
+        ctx.effect?.(() => () => watcher.dispose())
+        const sessionEvents = createSessionEventWatcher({
+          service,
+          on: (handler) => ctx.on!('session/event', handler as unknown as (info: unknown) => void),
+          settle: (sessionId) => watcher.settle(sessionId),
+          sendCheckpoint: async (sessionId, text) => {
+            await sendSessionReply({
+              sessionId,
+              kind: 'ticket',
+              text,
+              delivery: 'queue',
+              services: {
+                sessionController: PlatformServices.sessionController(ctx),
+                agents: PlatformServices.agents(ctx),
+              },
+            })
+          },
+          readSurface: async (sessionId) => {
+            const query = PlatformServices.sessionQuery(ctx)
+            return query?.readSurface ? query.readSurface(sessionId) : undefined
+          },
+          readSession: async (sessionId) => {
+            const query = PlatformServices.sessionQuery(ctx)
+            return query?.readSession ? query.readSession(sessionId) : undefined
+          },
+          recordMainReply: async (ticketId, sessionId, text, nodeId) => {
+            await service.recordMainReply(ticketId, { sessionId, text, ...(nodeId ? { nodeId } : {}) })
+          },
+          log,
+        })
+        ctx.effect?.(() => () => sessionEvents.dispose())
+        const disposeRuntimeEvents = ctx.on('session/event', (session, event) => {
+          if ((event as { type?: string } | undefined)?.type === 'turn/end') {
+            intakeSessions.delete(sessionIdOf(session))
+          }
+          void runtimeRecovery
+            .observeSessionEvent(session, event as Parameters<typeof runtimeRecovery.observeSessionEvent>[1])
+            .catch((error: unknown) => console.warn(`[alflow-workbench] 运行检查点失败：${error instanceof Error ? error.message : String(error)}`))
+        })
+        ctx.effect?.(() => () => {
+          if (typeof disposeRuntimeEvents === 'function') disposeRuntimeEvents()
+        })
+        // 子代理创建瞬间（第一轮请求发出前）串行切到角色专属模型，避免首轮仍跑父会话默认模型。
+        const roleModelHook = createRoleModelHook({
+          service,
+          on: (handler) => ctx.on!('agent/created', handler as unknown as (info: unknown) => void),
+          getSessionController: () => PlatformServices.sessionController({ get }),
+          getModelCatalogServices: () => {
+            const services = modelCatalogServices({ get })
+            const { sessionController: _sessionController, ...catalogServices } = services
+            return catalogServices
+          },
+          onMergeNodeSession: allowMergeNodeSession,
+          log,
+          warn: (msg) => console.warn(`[alflow-workbench] ${msg}`),
+        })
+        ctx.effect?.(() => () => roleModelHook.dispose())
+
+        const disposeVisibilityCreated = ctx.on('agent/created', async (info: unknown) => {
+          const agent = (info as { agent?: unknown } | undefined)?.agent
+          if (!agent) return
+          try {
+            await visibility.syncAgent(agent)
+          } catch (error) {
+            warn(`agent/created 会话可见性同步失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+        })
+        const disposeVisibilityPreStep = ctx.on('agent/pre-step', async (info: unknown, next: unknown) => {
+          const agent = (info as { agent?: unknown } | undefined)?.agent
+          if (agent) {
+            try {
+              await visibility.syncAgent(agent)
+            } catch (error) {
+              warn(`agent/pre-step 会话可见性同步失败：${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
+          return typeof next === 'function' ? (next as () => unknown)() : undefined
+        })
+        const disposeVisibilityDisposed = ctx.on('agent/disposed', (info: unknown) => {
+          visibility.forgetAgent((info as { agent?: unknown } | undefined)?.agent)
+        })
+        ctx.effect?.(() => () => {
+          if (typeof disposeVisibilityCreated === 'function') disposeVisibilityCreated()
+          if (typeof disposeVisibilityPreStep === 'function') disposeVisibilityPreStep()
+          if (typeof disposeVisibilityDisposed === 'function') disposeVisibilityDisposed()
+        })
+      }
+    })
+  }
+
+  // 磁盘水位：启动后 10s 统计一次 worktree 占用（du 可能较慢，异步跑，不阻塞 apply）；之后只靠 UI「立即检查」。
+  const diskBoot = setTimeout(
+    () => void service.scanDisk().catch((error) => console.error('[alflow-workbench] 磁盘巡检失败：', error)),
+    10_000,
+  )
+  diskBoot.unref?.()
+  // M13 测试环境：每 60s 回收（终态 / 归档 / 空闲 24h / 卡住的 provisioning）+ 放行排队的票；启动后 5s 先跑一次。
+  const envScan = () => void service.scanEnv().catch((error) => console.error('[alflow-workbench] 测试环境巡检失败：', error))
+  const envTimer = setInterval(envScan, 60_000)
+  envTimer.unref?.()
+  const envBoot = setTimeout(envScan, 5_000)
+  envBoot.unref?.()
+  // 执行模式巡检：每 15s 把「设了 plan / 目标模式」的票上、还没应用的运行中节点会话补上（幂等靠 modeApplied）。
+  const modeScan = () => void syncTicketModes(sessionDeps).catch((error) => console.error('[alflow-workbench] 执行模式巡检失败：', error))
+  const modeTimer = setInterval(modeScan, 15_000)
+  modeTimer.unref?.()
+  ctx.effect?.(() => () => {
+    clearTimeout(diskBoot)
+    clearInterval(envTimer)
+    clearTimeout(envBoot)
+    clearInterval(modeTimer)
+  })
+}

@@ -1,0 +1,682 @@
+{
+  "templateId": "software-dev-standard",
+  "name": "标准软件开发流程",
+  "description": "从需求评审到上线部署的完整软件开发流程，覆盖产品、设计、开发、测试、部署全环节",
+  "version": "7.2",
+  "steps": [
+    {
+      "step": 1,
+      "id": "req-review",
+      "name": "需求评审",
+      "title": "需求评审",
+      "status": "todo",
+      "color": "#4f6ef7",
+      "description": "评估需求的完整性和可行性，输出评审通过的PRD",
+      "assigneeRole": "product_manager",
+      "requiresWorktree": true,
+      "action": "评审需求文档，评估业务价值和实现成本，确认产品方案，输出最终PRD",
+      "agentPrompt": "本节点产出：需求评审结论和最终版 PRD。必须覆盖范围、用户故事、验收标准和未决问题；未决问题先给出推荐结论和取舍，只有必须用户拍板的业务决策才保留为未决项，不要因为一般歧义停下。",
+      "constraints": [
+        "需要PRD文档",
+        "需要明确验收标准"
+      ],
+      "transitionConditions": "当PRD已完成评审、需求文档完整、验收标准明确时，可以流转到下一步",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 2,
+      "id": "ui-design",
+      "name": "UI/UX 设计",
+      "title": "UI/UX 设计",
+      "status": "queued",
+      "color": "#8b5cf6",
+      "description": "根据PRD设计交互原型和视觉稿",
+      "assigneeRole": "ui_designer",
+      "requiresWorktree": true,
+      "action": "根据PRD设计交互流程、UI 视觉稿、高保真原型，输出设计文档",
+      "agentPrompt": "本节点产出：交互流程、页面/组件结构、视觉稿或可运行原型、设计规范。标注哪些状态（空/加载/错误/权限）已覆盖。",
+      "constraints": [
+        "需要PRD文档",
+        "需要设计工具产出"
+      ],
+      "transitionConditions": "当设计稿已完成且通过产品经理确认时，可以流转到下一步",
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 3,
+      "id": "dev-frontend",
+      "name": "前端开发",
+      "title": "前端开发",
+      "status": "executing",
+      "color": "#1a7f37",
+      "description": "根据设计稿和PRD进行前端开发",
+      "assigneeRole": "developer",
+      "requiresWorktree": true,
+      "action": "根据PRD和设计稿进行前端开发，包括页面结构、样式、交互逻辑，输出前端代码",
+      "agentPrompt": "本节点产出：可运行的前端页面与交互逻辑，按 PRD 和设计稿实现，处理加载/空/错误/权限状态，并给出自测结果。",
+      "constraints": [
+        "需要PRD文档",
+        "需要设计稿"
+      ],
+      "transitionConditions": "当前端代码已完成开发、自测通过且代码已提交时，可以流转到下一步",
+      "timeoutMinutes": 4320
+    },
+    {
+      "step": 4,
+      "id": "dev-backend",
+      "name": "后端开发",
+      "title": "后端开发",
+      "status": "executing",
+      "color": "#0969da",
+      "description": "根据PRD进行后端开发和API设计",
+      "assigneeRole": "developer",
+      "requiresWorktree": true,
+      "action": "根据PRD设计数据模型、开发API接口、实现业务逻辑，输出后端代码和API文档",
+      "agentPrompt": "本节点产出：数据模型、API、核心业务逻辑和接口文档；包含迁移/兼容说明和自测结果。",
+      "constraints": [
+        "需要PRD文档"
+      ],
+      "transitionConditions": "当后端API已完成开发、自测通过且代码已提交时，可以流转到下一步",
+      "timeoutMinutes": 4320
+    },
+    {
+      "step": 5,
+      "id": "code-review",
+      "gate": true,
+      "name": "代码审查",
+      "title": "代码审查",
+      "status": "in_review",
+      "color": "#d4a72c",
+      "description": "对前后端代码进行审查",
+      "assigneeRole": "code_reviewer",
+      "requiresWorktree": true,
+      "action": "审查代码质量、架构设计、安全性，确保代码符合团队规范",
+      "agentPrompt": "本节点产出：独立审查报告。按严重程度列问题（文件/位置/原因/建议），明确结论；没有阻塞问题也要说明检查了什么。",
+      "constraints": [
+        "需要代码完成"
+      ],
+      "transitionConditions": "当代码审查通过、无重大问题和安全隐患时，可以流转到下一步",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 6,
+      "id": "qa-testing",
+      "gate": true,
+      "name": "功能测试",
+      "title": "功能测试",
+      "status": "testing",
+      "color": "#bf3989",
+      "description": "在分支验收环境中执行功能测试；测试结论绑定具体 commit 和预览运行。",
+      "assigneeRole": "tester",
+      "requiresWorktree": true,
+      "action": "进入功能测试后，工作台自动准备当前分支的独立预览环境；执行功能测试并输出报告，失败时退回开发修复。",
+      "agentPrompt": "本节点产出：针对当前分支 commit 的功能测试报告。工作台会自动启动独立预览环境；环境未就绪时用 alflow_deploy_preview 或 alflow_env_status 处理，不要新增部署阶段，更不得要求先合并到 main。修复产生新 commit 后必须重新部署预览并回归。",
+      "evidence": "qa",
+      "requiresPreview": true,
+      "skippable": false,
+      "constraints": [
+        "存在当前分支 HEAD 的验收预览",
+        "测试报告绑定当前预览 commit"
+      ],
+      "transitionConditions": "所有功能测试针对当前预览 commit 通过且无严重缺陷时，才进入待用户确认",
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 7,
+      "id": "user-acceptance",
+      "gate": true,
+      "name": "用户验收",
+      "title": "待用户验收",
+      "status": "waiting_user",
+      "color": "#8250df",
+      "description": "功能测试通过后等待用户确认；确认和打回都由用户本人操作，并绑定当前预览 commit。",
+      "action": "等待用户在任务详情里选择验收通过 / 不通过；Agent 不得代签。",
+      "agentPrompt": "本节点只等待用户操作，不派发子代理。用户确认的是当前预览 commit；后续任何新 commit 都会使确认失效。",
+      "approvalBy": "user",
+      "requiresPreview": true,
+      "constraints": [
+        "当前预览 commit 功能测试已通过",
+        "用户本人确认"
+      ],
+      "transitionConditions": "用户通过后进入代码合并；不通过应按原因打回开发或需求/设计节点",
+      "skippable": false,
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 8,
+      "id": "merge",
+      "name": "代码合并",
+      "title": "代码合并",
+      "status": "merging",
+      "color": "#6e7781",
+      "description": "用户确认当前 commit 后，把该版本合入 main 并推送 origin/main；合并是不可逆收口点。",
+      "assigneeRole": "developer",
+      "requiresWorktree": true,
+      "action": "确认当前 HEAD 与用户 accepted commit 一致，先 alflow_merge_check（ok=true）再 alflow_merge 合入并推送；禁止提前合并。",
+      "agentPrompt": "只有用户已确认且当前分支 HEAD 与 accepted commit 一致的版本才能合并。合并前必须调用 alflow_merge_check；禁止绕过门禁、直接 git merge/push 或替用户确认。",
+      "evidence": "merge",
+      "requiresAcceptedCommit": true,
+      "deploymentScope": "main",
+      "skippable": false,
+      "constraints": [
+        "用户已确认当前预览 commit",
+        "功能测试与构建产物对应该 commit"
+      ],
+      "transitionConditions": "已提交的验收 commit 无冲突合入并推送 origin/main 后，进入主干集成验证",
+      "timeoutMinutes": 1440,
+      "opens_pr": true
+    },
+    {
+      "step": 9,
+      "id": "staging-deploy",
+      "name": "测试服务器发布",
+      "title": "测试服务器发布",
+      "status": "executing",
+      "color": "#0969da",
+      "description": "把已合并的 main commit 部署到共享测试服务器；这里不是正式生产发布。",
+      "assigneeRole": "developer",
+      "requiresWorktree": true,
+      "action": "把 main commit 部署到 environment=staging 的共享测试服务器，确认健康检查和服务器实际版本。",
+      "agentPrompt": "本节点只发布到测试服务器（staging），禁止操作正式服务器和 App 正式渠道。回写实际 main commit、目标、健康与版本证据；失败回滚测试服务器或另开 hotfix。",
+      "evidence": "deploy",
+      "deploymentScope": "staging",
+      "skippable": false,
+      "constraints": [
+        "代码已通过用户验收并合入 main",
+        "项目已配置 staging 测试目标"
+      ],
+      "transitionConditions": "main commit 已部署到共享测试服务器并可验证实际版本后，进入测试服务器回归",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 10,
+      "id": "staging-regression",
+      "gate": true,
+      "name": "测试服务器回归",
+      "title": "测试服务器回归",
+      "status": "testing",
+      "color": "#bf3989",
+      "description": "在共享测试服务器验证真实数据库、账号、Web/API 和连接测试服务器的 App 包；这里仍不是正式生产。",
+      "assigneeRole": "tester",
+      "requiresWorktree": true,
+      "action": "在测试服务器执行完整回归并记录目标、部署 commit、用例和证据",
+      "agentPrompt": "本节点产出：绑定当前 main commit 和 staging targets 的回归报告。必须验证服务器实际版本、测试数据库与关键业务路径；不能把测试服务器回归说成正式上线。",
+      "evidence": "qa",
+      "requiresStagingRegression": true,
+      "skippable": false,
+      "constraints": [
+        "main 已部署到测试服务器",
+        "回归报告绑定测试服务器部署 commit"
+      ],
+      "transitionConditions": "测试服务器回归通过后，才能准备正式发布计划",
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 11,
+      "id": "merge-revert",
+      "name": "撤销合并",
+      "title": "撤销合并",
+      "status": "executing",
+      "color": "#c2417f",
+      "description": "测试服务器发布或回归失败后，先核实是否需要撤销本次 merge commit。确属本次合并导致时用 git revert 撤销并推送；若失败与本合并无关，不得制造空 revert，保留证据后重新部署验证；禁止 reset 公共 main。",
+      "assigneeRole": "ops",
+      "requiresWorktree": true,
+      "action": "先核实失败是否由本次 main commit 引入。确属本次合并导致时调用 alflow_revert_merge 生成并推送 revert commit；若证据确认无需撤销，记录依据并保留 main 不变。随后按实际结论选择 blocked 或回到预发布部署重验。",
+      "agentPrompt": "本节点只处理合并后、正式发布前的失败恢复。必须先区分失败是否由本次合并引入：确属本次合并导致时用 alflow_revert_merge 生成并推送 revert commit；若失败与本合并无关或已有证据证明无需撤销，不得制造空 revert，必须记录依据并保留 main 不变。禁止 reset main。需要外部修复时进入 blocked 并关联 hotfix；无需撤销且具备重验条件时回到预发布部署重新部署和回归。",
+      "evidence": "release",
+      "recoveryKind": "merge-revert",
+      "skippable": false,
+      "constraints": [
+        "已记录 mergedRev",
+        "尚未修改正式生产"
+      ],
+      "transitionConditions": "有证据证明需要外部修复时进入 blocked 关联 hotfix；无需撤销或修复已合入且可以重验时，回到预发布部署重新部署并回归",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 12,
+      "id": "release-plan",
+      "name": "发布准备",
+      "title": "发布准备",
+      "status": "executing",
+      "color": "#8250df",
+      "description": "构建正式产物并生成 ReleasePlan；本节点不修改真实服务器，也不发布 App。",
+      "assigneeRole": "developer",
+      "requiresWorktree": true,
+      "action": "调用 alflow_prepare_release，生成正式服务器与 App 目标的发布计划和 artifact hash",
+      "agentPrompt": "本节点只准备正式发布计划和正式产物，禁止执行 deployCommand / publishCommand。App 必须使用 production buildProfile 和正式签名，禁止复用 staging/debug 包。",
+      "requiresReleasePlan": true,
+      "skippable": false,
+      "constraints": [
+        "测试服务器回归通过",
+        "项目已配置 production targets"
+      ],
+      "transitionConditions": "ReleasePlan 已生成并展示服务器 commit、App 版本 / hash / 渠道与回滚信息后，进入用户发布审批",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 13,
+      "id": "release-approval",
+      "gate": true,
+      "name": "发布审批",
+      "title": "待用户发布审批",
+      "status": "waiting_user",
+      "color": "#8250df",
+      "description": "用户本人审批正式服务器更新和 App 发布计划；Agent 不能批准。",
+      "action": "等待用户批准或拒绝 ReleasePlan",
+      "agentPrompt": "本节点只等待用户审批，不派发子代理。用户批准的是具体 server commit、App artifact hash / version / channel；计划变化后原审批失效。",
+      "evidence": "release",
+      "approvalBy": "user",
+      "approvalKind": "release",
+      "skippable": false,
+      "constraints": [
+        "ReleasePlan 已生成",
+        "用户本人审批"
+      ],
+      "transitionConditions": "用户批准后进入正式发布；拒绝时回到发布准备",
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 14,
+      "id": "production-deploy",
+      "name": "正式发布",
+      "title": "正式发布",
+      "status": "executing",
+      "color": "#1a7f37",
+      "description": "按用户批准的 ReleasePlan 更新真实服务器并发布 App；每个 production target 单独记录状态。",
+      "assigneeRole": "ops",
+      "requiresWorktree": true,
+      "action": "由 host 发布器执行已批准的服务器部署与 App 分发，逐个目标验证 live",
+      "agentPrompt": "只有用户批准的 ReleasePlan 才能执行。调用 alflow_execute_release 交给 host 发布器；Agent 不得直接运行生产命令或伪造 App 已 live。商店审核 / 外部上传未确认时保持 waiting_external。",
+      "evidence": "release",
+      "deploymentScope": "production",
+      "requiresReleaseApproval": true,
+      "requiresReleaseLive": true,
+      "skippable": false,
+      "constraints": [
+        "用户已批准当前 ReleasePlan",
+        "所有 production targets 均已 live"
+      ],
+      "transitionConditions": "真实服务器和 App 目标全部 live 后，进入正式环境验证",
+      "timeoutMinutes": 2880
+    },
+    {
+      "step": 15,
+      "id": "production-smoke",
+      "gate": true,
+      "name": "正式环境验证",
+      "title": "正式环境验证",
+      "status": "testing",
+      "color": "#bf3989",
+      "description": "对所有已 live 的正式服务器和 App 目标执行生产冒烟；失败立即回滚或 hotfix。",
+      "assigneeRole": "tester",
+      "requiresWorktree": true,
+      "action": "验证正式服务器版本、关键路径和 App 至少完成关键路径冒烟",
+      "agentPrompt": "本节点只验证已 live 的正式目标，记录版本 / commit / App version 与证据。失败时明确回滚或 hotfix，不得直接完成。",
+      "evidence": "qa",
+      "requiresReleaseLive": true,
+      "skippable": false,
+      "constraints": [
+        "正式发布目标全部 live",
+        "生产冒烟通过"
+      ],
+      "transitionConditions": "正式环境验证通过后任务完成",
+      "timeoutMinutes": 1440
+    },
+    {
+      "step": 16,
+      "id": "release-rollback",
+      "name": "回滚正式发布",
+      "title": "回滚正式发布",
+      "status": "executing",
+      "color": "#c2417f",
+      "description": "正式发布或正式环境验证失败后，host 逐目标执行 rollbackCommand；App 无可靠安装回滚时只暂停分发并提示功能开关 / 新版本修复。",
+      "assigneeRole": "ops",
+      "requiresWorktree": true,
+      "action": "调用 alflow_rollback_release 回滚已修改的 production targets，并记录每个目标结果",
+      "agentPrompt": "本节点只处理正式发布后的恢复。必须调用 alflow_rollback_release；服务器必须执行回滚命令并复验，App 不允许伪造安装回滚。仍需外部修复时进入 blocked 并关联 hotfix；回滚已留证且修复已验证时，回到发布计划为修复后的 commit 重新生成 ReleasePlan 并重新审批，不能直接再次正式发布。",
+      "evidence": "release",
+      "recoveryKind": "release-rollback",
+      "skippable": false,
+      "constraints": [
+        "已有正式发布执行记录",
+        "已配置各目标回滚策略"
+      ],
+      "transitionConditions": "所有可回滚目标处理并留证后，仍需外部修复则进入 blocked；修复已验证则为新 commit 重新准备发布计划和审批",
+      "timeoutMinutes": 1440
+    }
+  ],
+  "edges": [
+    {
+      "from": "req-review",
+      "to": "ui-design",
+      "label": "需求评审通过",
+      "id": "req-review-ui-design",
+      "rules": "评估需求是否已通过评审：1) PRD文档是否完整且经过评审 2) 验收标准是否明确 3) 业务价值和实现成本是否已评估。如果全部满足，则流转到UI/UX设计。如果有不满足项，选择其他流转路径。"
+    },
+    {
+      "from": "req-review",
+      "to": "dev-backend",
+      "label": "需求评审通过（直接后端）",
+      "id": "req-review-dev-backend",
+      "rules": "评估需求是否已通过评审且不涉及前端改动：1) PRD文档是否完整且经过评审 2) 验收标准是否明确 3) 业务价值和实现成本是否已评估 4) 本任务为纯后端需求，不需要前端设计/开发。如果全部满足，则直接流转到后端开发。"
+    },
+    {
+      "from": "ui-design",
+      "to": "dev-frontend",
+      "label": "设计定稿",
+      "id": "ui-design-dev-frontend",
+      "rules": "评估前端设计稿是否已定稿：1) 交互原型是否完成并确认 2) UI视觉稿是否完成并确认 3) 设计规范文档是否已输出。如果已定稿且通过产品经理确认，则流转到前端开发。"
+    },
+    {
+      "from": "ui-design",
+      "to": "dev-backend",
+      "label": "设计定稿",
+      "id": "ui-design-dev-backend",
+      "rules": "评估后端设计是否已明确：1) 数据模型设计是否完成 2) API接口设计是否明确 3) 设计稿中的后端需求是否已梳理清楚。如果已明确，则流转到后端开发。"
+    },
+    {
+      "from": "dev-frontend",
+      "to": "code-review",
+      "label": "前端开发完成",
+      "id": "dev-frontend-code-review",
+      "rules": "评估前端开发是否已完成：1) 页面结构和交互逻辑是否实现 2) 是否已完成自测 3) 代码是否已提交。如果全部完成，则流转到代码审查。"
+    },
+    {
+      "from": "dev-backend",
+      "to": "code-review",
+      "label": "后端开发完成",
+      "id": "dev-backend-code-review",
+      "rules": "评估后端开发是否已完成：1) API接口是否已开发完成 2) 数据模型和业务逻辑是否已实现 3) 是否已完成自测 4) API文档是否已输出。如果全部完成，则流转到代码审查。"
+    },
+    {
+      "from": "code-review",
+      "to": "qa-testing",
+      "label": "代码审查通过",
+      "id": "code-review-qa-testing",
+      "rules": "评估代码审查是否已通过：1) 审查报告无重大问题 2) 审查意见已全部处理 3) 代码符合团队规范。全部满足后直接进入功能测试；工作台在功能测试节点内自动准备当前分支预览环境，不能提前合并。"
+    },
+    {
+      "from": "qa-testing",
+      "to": "user-acceptance",
+      "label": "功能测试通过，待用户验收",
+      "id": "qa-testing-user-acceptance",
+      "rules": "功能测试已针对当前分支 HEAD 的预览 commit 全部通过并输出报告，进入用户验收。"
+    },
+    {
+      "from": "user-acceptance",
+      "to": "merge",
+      "label": "用户验收通过，允许合并",
+      "id": "user-acceptance-merge",
+      "rules": "用户本人已确认当前预览 commit 通过；该确认与 commit、构建产物和预览运行绑定。"
+    },
+    {
+      "from": "user-acceptance",
+      "to": "dev-backend",
+      "label": "用户验收不通过，打回开发修复",
+      "id": "user-acceptance-dev-backend",
+      "kind": "reject",
+      "rules": "用户验收不通过：功能或缺陷问题需要在同一工单分支修复；完成后重新审查、部署预览和测试。"
+    },
+    {
+      "from": "user-acceptance",
+      "to": "dev-frontend",
+      "label": "用户验收不通过，前端修复",
+      "id": "user-acceptance-dev-frontend",
+      "kind": "reject",
+      "rules": "用户验收发现前端实现或交互缺陷，在同一工单分支修复后重新审查、预览和测试。"
+    },
+    {
+      "from": "merge",
+      "to": "staging-deploy",
+      "label": "验收版本已合并到 main",
+      "id": "merge-staging-deploy",
+      "rules": "已确认 commit 已合入 main 并推送 origin/main，进入主干集成验证。"
+    },
+    {
+      "from": "staging-deploy",
+      "to": "staging-regression",
+      "label": "测试服务器部署完成",
+      "id": "staging-deploy-staging-regression",
+      "rules": "main commit 已部署到共享测试服务器，目标服务器可访问，进入完整回归。"
+    },
+    {
+      "from": "staging-deploy",
+      "to": "merge-revert",
+      "label": "测试服务器发布失败，进入合并恢复",
+      "id": "staging-deploy-merge-revert",
+      "kind": "reject",
+      "rules": "测试服务器发布或版本验证失败；进入合并恢复并核实失败是否由本次合并引入。确属本次合并导致才撤销；若无关，记录证据后可从恢复节点重新部署并回归。"
+    },
+    {
+      "from": "staging-regression",
+      "to": "release-plan",
+      "label": "测试服务器回归通过",
+      "id": "staging-regression-release-plan",
+      "rules": "测试服务器回归针对当前 main commit 通过，可以准备正式发布。"
+    },
+    {
+      "from": "staging-regression",
+      "to": "merge-revert",
+      "label": "测试服务器回归失败，进入合并恢复",
+      "id": "staging-regression-merge-revert",
+      "kind": "reject",
+      "rules": "测试服务器回归失败，不能进入正式发布；进入合并恢复并核实失败是否由本次合并引入。确属本次合并导致才撤销；若无关，记录证据后可从恢复节点重新部署并回归。"
+    },
+    {
+      "from": "merge-revert",
+      "to": "blocked",
+      "label": "需要外部修复，阻塞等待处理",
+      "id": "merge-revert-blocked",
+      "rules": "证据表明当前无法继续重验，需要外部修复 / hotfix 才能推进。必须记录阻塞原因和所需处理；解除阻塞后先回到本节点重新判断，不能把 blocked 当成流程终点。"
+    },
+    {
+      "from": "merge-revert",
+      "to": "staging-deploy",
+      "label": "无需撤销或已修复，重新部署验证",
+      "id": "merge-revert-staging-deploy",
+      "rules": "仅在以下任一条件已有证据时选择：1) 失败与当前 main commit 无关，无需撤销本次合并，可以重新部署并重跑回归；2) 所需修复已经合入，当前 main 可以重新部署并回归。流转说明必须记录判定依据。"
+    },
+    {
+      "from": "release-plan",
+      "to": "release-approval",
+      "label": "生成发布计划，等待用户审批",
+      "id": "release-plan-release-approval",
+      "rules": "ReleasePlan 已生成并绑定正式服务器 commit、App 产物 hash、版本与发布渠道。"
+    },
+    {
+      "from": "release-approval",
+      "to": "production-deploy",
+      "label": "用户批准正式发布",
+      "id": "release-approval-production-deploy",
+      "rules": "用户本人已批准当前 ReleasePlan。"
+    },
+    {
+      "from": "release-approval",
+      "to": "release-plan",
+      "label": "用户拒绝，重新准备",
+      "id": "release-approval-release-plan",
+      "kind": "reject",
+      "rules": "用户拒绝当前发布计划，不修改真实服务器和 App 渠道，回到发布准备。"
+    },
+    {
+      "from": "production-deploy",
+      "to": "production-smoke",
+      "label": "所有正式目标已 live",
+      "id": "production-deploy-production-smoke",
+      "rules": "真实服务器和 App 发布计划中的全部目标均已 live。"
+    },
+    {
+      "from": "production-deploy",
+      "to": "release-rollback",
+      "label": "正式发布失败，回滚发布",
+      "id": "production-deploy-release-rollback",
+      "kind": "reject",
+      "rules": "正式服务器或 App 发布失败；逐目标执行回滚 / 暂停分发，并关联 hotfix。"
+    },
+    {
+      "from": "code-review",
+      "to": "dev-frontend",
+      "label": "前端驳回",
+      "id": "code-review-dev-frontend",
+      "rules": "代码审查结论为 fail：前端代码存在质量问题、安全漏洞或不符合规范，需要退回前端开发修改后重新提交审查。",
+      "kind": "reject"
+    },
+    {
+      "from": "code-review",
+      "to": "dev-backend",
+      "label": "后端驳回",
+      "id": "code-review-dev-backend",
+      "rules": "代码审查结论为 fail：后端代码存在质量问题、安全漏洞或不符合规范，需要退回后端开发修改后重新提交审查。",
+      "kind": "reject"
+    },
+    {
+      "from": "qa-testing",
+      "to": "dev-backend",
+      "label": "测试不通过打回",
+      "id": "qa-testing-dev-backend",
+      "rules": "功能测试结论为 fail：后端能力、接口或数据处理需要修复；在同一工单分支修复后重新走代码审查和预览测试。",
+      "kind": "reject"
+    },
+    {
+      "from": "qa-testing",
+      "to": "dev-frontend",
+      "label": "测试不通过，前端修复",
+      "id": "qa-testing-dev-frontend",
+      "rules": "功能测试发现前端页面、交互或客户端实现缺陷，在同一工单分支修复后重新审查和测试。",
+      "kind": "reject"
+    },
+    {
+      "id": "ui-design-req-review",
+      "from": "ui-design",
+      "to": "req-review",
+      "label": "需求调整",
+      "kind": "reject",
+      "rules": "设计过程中发现需求不完整 / 有冲突、实现成本远超预期、或需要补充验收标准时，退回需求评审重新对齐。"
+    },
+    {
+      "id": "req-review-dev-frontend",
+      "from": "req-review",
+      "to": "dev-frontend",
+      "label": "需求明确，免设计（小改动）",
+      "rules": "需求清晰、改动范围小、不涉及界面 / 交互改版时，跳过 UI/UX 设计直接进入前端开发；是否需要设计由编排会话判断。"
+    },
+    {
+      "from": "production-smoke",
+      "to": "done",
+      "label": "正式环境验证通过",
+      "id": "production-smoke-done",
+      "rules": "正式服务器与 App 关键路径验证通过，任务完成。"
+    },
+    {
+      "from": "production-smoke",
+      "to": "release-rollback",
+      "label": "正式环境验证失败，回滚发布",
+      "id": "production-smoke-release-rollback",
+      "kind": "reject",
+      "rules": "正式环境冒烟失败，立即逐目标回滚 / 暂停分发并关联 hotfix；任务不能完成。"
+    },
+    {
+      "from": "release-rollback",
+      "to": "blocked",
+      "label": "仍需外部修复，阻塞等待处理",
+      "id": "release-rollback-blocked",
+      "rules": "回滚结果已记录，但必须有外部修复 / hotfix 才能继续推进。必须记录阻塞原因和所需处理；解除阻塞后先回到本节点继续判断，不能把 blocked 当成流程终点。"
+    },
+    {
+      "from": "release-rollback",
+      "to": "release-plan",
+      "label": "回滚或修复已留证，重新准备发布",
+      "id": "release-rollback-release-plan",
+      "rules": "所有可回滚目标已处理并记录结果，App 不可回滚项已明确标记，且修复后的 commit 已验证。必须为这个新 commit 重新生成 ReleasePlan 并重新走用户审批，不能沿用旧计划直接发布。"
+    },
+    {
+      "id": "dev-frontend-ui-design",
+      "from": "dev-frontend",
+      "to": "ui-design",
+      "label": "实现发现设计不可行",
+      "kind": "reject",
+      "rules": "前端实现过程中发现设计稿不可行、交互冲突或技术约束导致设计必须调整时，退回 UI/UX 设计修改设计稿。"
+    },
+    {
+      "id": "dev-backend-ui-design",
+      "from": "dev-backend",
+      "to": "ui-design",
+      "label": "实现发现后端设计不可行",
+      "kind": "reject",
+      "rules": "后端实现过程中发现数据模型 / API 设计不可行或与设计稿冲突时，退回 UI/UX 设计重新梳理后端设计。"
+    },
+    {
+      "id": "dev-frontend-req-review",
+      "from": "dev-frontend",
+      "to": "req-review",
+      "label": "实现发现需求缺口",
+      "kind": "reject",
+      "rules": "实现过程中发现需求不完整、验收标准缺失或与需求文档冲突时，退回需求评审重新对齐。"
+    },
+    {
+      "id": "dev-backend-req-review",
+      "from": "dev-backend",
+      "to": "req-review",
+      "label": "实现发现需求缺口",
+      "kind": "reject",
+      "rules": "实现过程中发现需求不完整、验收标准缺失或与需求文档冲突时，退回需求评审重新对齐。"
+    },
+    {
+      "id": "code-review-ui-design",
+      "from": "code-review",
+      "to": "ui-design",
+      "label": "设计驳回（退回 UI/UX）",
+      "kind": "reject",
+      "rules": "代码审查 / QA / 用户验收发现需要重做 UI 设计或入口设计（如 Owner 验收不通过）时，打回 UI/UX 设计节点重新出设计稿。"
+    },
+    {
+      "id": "code-review-req-review",
+      "from": "code-review",
+      "to": "req-review",
+      "label": "需求理解偏差",
+      "kind": "reject",
+      "rules": "代码审查发现实现与需求 / 验收标准不一致，需要重新确认需求时，退回需求评审。"
+    },
+    {
+      "id": "qa-testing-ui-design",
+      "from": "qa-testing",
+      "to": "ui-design",
+      "label": "测试发现设计/体验问题",
+      "kind": "reject",
+      "rules": "QA 发现功能可用但设计 / 交互 / 视觉不达标，需要重做设计时，退回 UI/UX 设计。"
+    },
+    {
+      "id": "qa-testing-req-review",
+      "from": "qa-testing",
+      "to": "req-review",
+      "label": "测试发现需求缺口",
+      "kind": "reject",
+      "rules": "QA 发现需求缺失、验收标准不清或与 PRD 冲突时，退回需求评审。"
+    },
+    {
+      "id": "user-acceptance-ui-design",
+      "from": "user-acceptance",
+      "to": "ui-design",
+      "label": "验收不通过，设计/体验问题",
+      "kind": "reject",
+      "rules": "用户验收不通过，原因是设计 / 交互 / 视觉体验问题，需要重做设计时，退回 UI/UX 设计。"
+    },
+    {
+      "id": "user-acceptance-req-review",
+      "from": "user-acceptance",
+      "to": "req-review",
+      "label": "验收不通过，需求变更",
+      "kind": "reject",
+      "rules": "用户验收不通过，原因是需求 / 范围变更，需要重新评审需求时，退回需求评审。"
+    },
+    {
+      "id": "merge-code-review",
+      "from": "merge",
+      "to": "code-review",
+      "label": "合并冲突/需要修复",
+      "kind": "reject",
+      "rules": "合并时发现冲突、编译失败或需要代码修复时，退回代码审查处理后再合并。"
+    }
+  ]
+}

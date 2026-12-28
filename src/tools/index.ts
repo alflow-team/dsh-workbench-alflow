@@ -1,0 +1,3592 @@
+// alflow_* 工具：main 会话用来操作任务的唯一通道。
+// 全部走 WorkbenchService，不直接碰 store。工具定义虽全局注册，但非 AlFlow
+// Agent scope 由 host/alflow-visibility 通过 tools.restrict 在模型上下文前裁剪；
+// 这里的 guard 是调用期第二道权限防线。
+
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { version as WORKBENCH_VERSION } from '../../package.json'
+import type { WorkbenchService } from '../domain/service'
+import { ORCHESTRATION_PROTOCOL, ServiceError } from '../domain/service'
+import { readChildSurface, resolveChildByCatalog } from '../host/child-session'
+import { PlatformServices, interruptChild } from '../host/platform-services'
+import { readProjectAutomations } from '../host/automation'
+import { backfillRounds, knownSessionIds } from '../host/rounds'
+import { replyToTicket, setModeAndApply, syncTicketModes } from '../host/ticket-session'
+import { applyRoleModelToSession } from '../host/agent-session'
+import {
+  CONSERVATIVE_RULE_LINES,
+  EFFECT_CONFIRMATION_TOOL,
+  SYNC_EFFECT_VERIFICATION_ADVICE,
+} from '../runtime/effects'
+import type { RuntimeEffect } from '../runtime/types'
+import { usageOf, type RoundEvent } from '../host/round-outcome'
+import { isMergeNode, nodeAgentTools, restrictToolsForSession } from '../host/tool-scope'
+import type { Priority, RoundUsage, Store, Ticket } from '../domain/types'
+import type { Verdict } from '../domain/transition'
+import { findStep } from '../domain/workflow'
+import type { WorkflowOperation } from '../domain/workflow-edit'
+
+export interface ToolExecutionContext {
+  agent?: { sessionId: string }
+  signal: AbortSignal
+}
+
+export interface GuardExecution {
+  name: string
+  agent?: { sessionId: string }
+  parent?: unknown
+}
+
+export interface ToolRuntimeLike {
+  register(definition: unknown): unknown
+  guard(guard: (execution: GuardExecution) => string | undefined): () => void
+}
+
+const text = (value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }]
+
+/**
+ * 取调用方会话 id。PTC（run_code 嵌套调用）下 agent 可能只带 session 对象、不带 sessionId，
+ * 不同 Desktop 版本字段形状不同，这里把已知形状都认一遍。
+ */
+function sessionIdOf(exec: unknown, host?: HostServices, options?: { resolveRoot?: boolean }): string | undefined {
+  const e = exec as {
+    agent?: { sessionId?: string; id?: string; session?: { id?: string; sessionId?: string } }
+    parent?: { sessionId?: string; agent?: { sessionId?: string; id?: string; session?: { id?: string; sessionId?: string } } }
+  } | undefined
+  const direct =
+    e?.agent?.sessionId ??
+    e?.agent?.session?.sessionId ??
+    e?.agent?.session?.id ??
+    e?.agent?.id ??
+    e?.parent?.agent?.sessionId ??
+    e?.parent?.agent?.session?.sessionId ??
+    e?.parent?.agent?.session?.id ??
+    e?.parent?.agent?.id ??
+    e?.parent?.sessionId
+  if (direct) return direct
+  if (!host) return undefined
+  try {
+    const initiator = PlatformServices.agents(host)?.currentInitiator?.()
+    if (!initiator) return undefined
+    if (options?.resolveRoot && initiator.session?.header?.origin === 'subagent' && initiator.session.header.parentSession) {
+      return initiator.session.header.parentSession
+    }
+    return initiator.id || initiator.session?.id || initiator.session?.header?.id
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 审查 R2-2：PTC（run_code 嵌套）子调用的形状——平台没有在执行信封上附 agent 身份、只带 parent。
+ * guard（同步、拿不到 host）和 commit_worktree / query_events / record_*（execute 内）共用这一个判定，口径一致：
+ * 解析出会话 id 的调用一律按身份判定；解析不出但带 parent 的按顶层 main 会话对待（PTC 只在顶层会话运行，
+ * 节点子代理的身份经 currentInitiator 仍可解析，不会落到这一类）；既无身份也不带 parent 的调用按未绑定拒绝，
+ * 不能回退成 main。
+ */
+export function isPtcNestedCall(exec: unknown): boolean {
+  const e = exec as { parent?: unknown } | undefined
+  return e?.parent !== undefined && e?.parent !== null
+}
+
+/**
+ * 审查 R2-1（PRD §3.4）：record_* 的调用方拒绝——未绑定会话 / 匿名调用 → record_actor_unbound，
+ * 绑定在别的票或别的节点上的会话 → record_ticket_mismatch。文案不提 main 专属工具名
+ * （节点子代理的工具集里没有 alflow_record_result）。
+ */
+function recordCallerDenied(binding: { ticketId: string; nodeId: string } | undefined) {
+  return {
+    ok: false,
+    error: binding
+      ? {
+          code: 'record_ticket_mismatch',
+          message: '当前会话绑定在另一张任务或另一个节点上，只能回写自己绑定的轮次，不能回写本任务 / 本节点的结果。',
+        }
+      : {
+          code: 'record_actor_unbound',
+          message:
+            '当前会话未绑定到本任务的节点，不能回写结果；结果由绑定在该节点上的子会话回写，子代理确实无法回写时由项目 main 会话显式代签。',
+        },
+  }
+}
+const objectOutput = {
+  // 作者侧无约束 JSON：返回值经 JSON 往返去掉 undefined，符合工具输出的 JSON 语义。
+  schema: { type: 'json' as const },
+  render: (_args: unknown, value: unknown) => text(value),
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const json = (value: unknown): any => JSON.parse(JSON.stringify(value))
+
+/** 回写时顺带汇总子会话 token 用量；读不到就不带，不影响回写。 */
+async function sessionUsage(host: HostServices | undefined, sessionId: string | undefined): Promise<RoundUsage | undefined> {
+  if (!host || !sessionId) return undefined
+  const query = PlatformServices.sessionQuery(host)
+  if (!query?.readSession) return undefined
+  try {
+    const session = await query.readSession(sessionId)
+    return usageOf(session?.events as unknown as RoundEvent[] | undefined)
+  } catch {
+    return undefined
+  }
+}
+
+/** read_node_session 的 limit：只回最后 N 条，避免整段子会话 surface 进 main 上下文。 */
+export function limitSurface(surface: unknown, limit: number): unknown {
+  if (Array.isArray(surface)) return surface.slice(-limit)
+  if (surface && typeof surface === 'object' && Array.isArray((surface as { events?: unknown }).events)) {
+    return { ...(surface as object), events: (surface as { events: unknown[] }).events.slice(-limit) }
+  }
+  if (surface && typeof surface === 'object' && Array.isArray((surface as { messages?: unknown }).messages)) {
+    return { ...(surface as object), messages: (surface as { messages: unknown[] }).messages.slice(-limit) }
+  }
+  return surface
+}
+
+export const TOOL_PREFIX = 'alflow_'
+
+/** list_tickets 默认摘要：只给看板 / 编排需要的字段。 */
+export function summaryTicket(t: Ticket) {
+  return {
+    id: t.id,
+    number: t.number,
+    title: t.title,
+    status: t.status,
+    updatedAt: t.updatedAt,
+    parentId: t.parentId,
+    assigneeRole: t.assigneeRole,
+    priority: t.priority,
+  }
+}
+
+/** P2-9：full=true 默认剥离的大数组；避免一次查询 2.4MB 耗尽子代理上下文。 */
+export const TICKET_HEAVY_FIELDS = ['executionRecords', 'nodeHistory', 'remoteExecutionStatus', 'handoffReadiness'] as const
+
+/**
+ * full=true 的瘦身票：默认不含执行记录 / 历史轮次等大数组；include 显式要才带，执行记录可分页。
+ */
+export function slimTicketForTool(
+  t: Ticket,
+  options: { include: Set<string>; recordsLimit: number; recordsOffset: number },
+): Record<string, unknown> {
+  const { executionRecords, nodeHistory, remoteExecutionStatus, ...rest } = t
+  const out: Record<string, unknown> = { ...rest }
+  if (options.include.has('rounds') && nodeHistory) out.nodeHistory = nodeHistory
+  if (options.include.has('executionRecords') && executionRecords?.length) {
+    // 记录按时间升序保存；offset 从末尾往前翻，第 0 页永远是最新的一段。
+    const end = Math.max(0, executionRecords.length - options.recordsOffset)
+    const start = Math.max(0, end - options.recordsLimit)
+    out.executionRecords = executionRecords.slice(start, end)
+    out.executionRecordsTotal = executionRecords.length
+  }
+  if (remoteExecutionStatus) out.remoteExecutionStatus = remoteExecutionStatus
+  return out
+}
+
+/** 校验 evidence 参数形状；合法返回 undefined，否则返回错误对象。 */
+export function parseEvidence(raw: unknown): { code: string; message: string } | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const value = (typeof raw === 'string' ? safeJson(raw) : raw) as { kind?: unknown; reason?: unknown; detail?: unknown } | undefined
+  if (!value || typeof value !== 'object') return { code: 'invalid_evidence', message: 'evidence 必须是 { kind, reason?, detail? } 对象。' }
+  if (value.kind !== 'preview' && value.kind !== 'alternative') {
+    return { code: 'invalid_evidence', message: 'evidence.kind 只能是 preview 或 alternative。' }
+  }
+  if (typeof value.reason === 'string' && value.reason.length > 1000) return { code: 'invalid_evidence', message: 'evidence.reason 最多 1000 字。' }
+  if (typeof value.detail === 'string' && value.detail.length > 2000) return { code: 'invalid_evidence', message: 'evidence.detail 最多 2000 字。' }
+  return undefined
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+export const OPEN_TO_ALL = new Set([
+  'alflow_list_projects',
+  'alflow_create_project',
+  'alflow_claim_main',
+  'alflow_ask_user',
+  // 节点子代理也要能主动写任务活动（回复用户 / 进展 / 决策 / 风险 / 备注）。
+  'alflow_record_activity',
+  // 用户在 Agent 会话里回复时，由 agent 判断归属后回写（系统不按 session 猜）。
+  'alflow_record_user_reply',
+  // M30：节点子代理也要能直接给用户留言（这是本需求的重点之一）。
+  'alflow_notify_user',
+  // 关键节点由节点子代理自己回写，不能让 main 代签。
+  'alflow_record_node_result',
+  'alflow_get_workflow',
+  // 上下文工具：launch prompt 的 TOOL_HINTS 会引导子代理读全文 / 回放上游会话。
+  'alflow_list_tickets',
+  'alflow_read_node_session',
+  'alflow_list_roles',
+  'alflow_list_inbox',
+  'alflow_list_devices',
+  // 测试环境状态只读：launch prompt 会在环境排队时让子代理查询。
+  'alflow_env_status',
+  // 验收预览：工具内部再校验只有 main 或 requiresPreview 节点的子会话可用。
+  'alflow_deploy_preview',
+  // P0-3：节点子代理在所属 worktree 提交（宿主代提交，绕过 gitdir 沙箱限制）。
+  'alflow_commit_worktree',
+  // P1-4：节点子代理可读本票活动（只读，工具内限定本票）。
+  'alflow_query_events',
+])
+
+/** 所有 alflow_* 工具名。 */
+export const ALFLOW_TOOLS = [
+  'alflow_list_projects',
+  'alflow_create_project',
+  'alflow_claim_main',
+  'alflow_claim_ticket',
+  'alflow_list_tickets',
+  'alflow_create_ticket',
+  'alflow_create_subtask',
+  'alflow_set_ticket_parent',
+  'alflow_record_deploy',
+  'alflow_deploy_check',
+  'alflow_update_ticket',
+  'alflow_update_task_context',
+  'alflow_move_ticket',
+  'alflow_comment',
+  'alflow_record_activity',
+  'alflow_record_user_reply',
+  'alflow_ask_user',
+  'alflow_notify_user',
+  'alflow_dispatch',
+  'alflow_bind_node_child',
+  'alflow_record_result',
+  'alflow_record_node_result',
+  'alflow_commit_worktree',
+  'alflow_read_node_session',
+  'alflow_interrupt_node',
+  'alflow_reply_ticket',
+  'alflow_set_ticket_mode',
+  'alflow_set_project_repo',
+  'alflow_get_project_delivery',
+  'alflow_set_project_delivery',
+  'alflow_verify_delivery',
+  'alflow_record_build',
+  'alflow_prepare_release',
+  'alflow_execute_release',
+  'alflow_revert_merge',
+  'alflow_rollback_release',
+  'alflow_prepare_worktree',
+  'alflow_merge_check',
+  'alflow_merge',
+  'alflow_record_merge',
+  'alflow_merge_abort',
+  'alflow_get_workflow',
+  'alflow_edit_workflow',
+  'alflow_import_workflow',
+  'alflow_set_project_workflows',
+  'alflow_migrate_ticket_workflow',
+  'alflow_suggest_workflow_migration',
+  'alflow_record_release',
+  'alflow_list_automations',
+  'alflow_bind_automation',
+  'alflow_list_roles',
+  'alflow_create_role',
+  'alflow_update_role',
+  'alflow_delete_role',
+  'alflow_set_role_model',
+  'alflow_set_project_env',
+  'alflow_list_env_secrets',
+  'alflow_set_env_secret',
+  'alflow_delete_env_secret',
+  'alflow_export_secrets',
+  'alflow_import_secrets',
+  'alflow_list_inbox',
+  'alflow_list_pending_results',
+  'alflow_orchestration_snapshot',
+  'alflow_query_events',
+  'alflow_mark_inbox_read',
+  'alflow_set_env_template',
+  'alflow_register_device',
+  'alflow_list_devices',
+  'alflow_remove_device',
+  'alflow_acquire_env',
+  'alflow_release_env',
+  'alflow_env_status',
+  'alflow_deploy_preview',
+  // #35：运行账本确认工具不需登录，开源版保留（同步服务 hold 部分在开源版恒返回 hold_not_found）。
+  'alflow_confirm_side_effect',
+  'alflow_install_workbench_update',
+] as const
+
+/**
+ * 守卫只保护 AlFlow 自己注册的工具集合（PRD #15 §6.6）：
+ * 适配层的 alflow_ui_navigate / alflow_ticket_status 同样带 alflow_ 前缀，
+ * 但不是 AlFlow 的 main / 节点工具，不能被前缀匹配误拒。
+ */
+const ALFLOW_TOOL_SET: ReadonlySet<string> = new Set<string>(ALFLOW_TOOLS)
+
+/**
+ * 能调用 main 专属工具的会话：各项目的 main 会话 + 绑定了任务的会话（一个会话对应一个任务）。
+ * host 启动和整档导入后用它同步内存集合；guard 是同步的，只能查内存。
+ */
+export function orchestratorSessionIds(state: Pick<Store, 'projects' | 'tickets'>): Set<string> {
+  const out = new Set<string>()
+  for (const project of state.projects) if (project.mainSessionId) out.add(project.mainSessionId)
+  for (const ticket of state.tickets) if (!ticket.archived && ticket.sessionId) out.add(ticket.sessionId)
+  return out
+}
+
+/** 已绑定到合并节点的子会话：guard 放行合并工具（只给 merge 节点，不给所有子代理）。 */
+const mergeNodeSessions = new Set<string>()
+
+export function allowMergeNodeSession(sessionId: string | undefined): void {
+  if (sessionId) mergeNodeSessions.add(sessionId)
+}
+
+const MERGE_NODE_ONLY_TOOLS = new Set<string>(['alflow_merge_check', 'alflow_merge', 'alflow_record_merge'])
+/**
+ * 新会话第一轮必须先把需求问清楚，不能直接建票、派发或推进流程。
+ * #18 的 5 个新工具也在名单里（安全审查 L-S4）：发版回写会直接迁 done，流程登记 / 模板导入 / 自动化绑定
+ * 改的是项目配置，都属于「澄清阶段不该做的动作」；alflow_list_automations 按同一口径一起挡。
+ * #33 的换流程迁移同样挡在澄清阶段：它直接改票的流程快照和当前节点。
+ * 只读的 alflow_suggest_workflow_migration 不挡（不改任何东西）。
+ */
+const INTAKE_BLOCKED_TOOLS = new Set<string>([
+  'alflow_create_ticket',
+  'alflow_create_subtask',
+  'alflow_set_ticket_parent',
+  'alflow_update_ticket',
+  'alflow_update_task_context',
+  'alflow_move_ticket',
+  'alflow_dispatch',
+  'alflow_import_workflow',
+  'alflow_set_project_workflows',
+  'alflow_migrate_ticket_workflow',
+  'alflow_record_release',
+  'alflow_list_automations',
+  'alflow_bind_automation',
+  'alflow_confirm_side_effect',
+])
+
+export function isIntakeBlockedTool(name: string): boolean {
+  return INTAKE_BLOCKED_TOOLS.has(name)
+}
+
+/** 宿主服务的惰性读取器（projectHub 同款 ctx.get 模式）。 */
+export interface HostServices {
+  get(name: string): unknown
+}
+
+export interface WorkbenchToolOptions {
+  worktreesRoot?: string
+  runtimeUpdate?: (input: { tgzPath: string; expectedSha256?: string }) => Promise<unknown>
+  /** 真实 DSH host 启用：dispatch 只持久化工作项，由宿主 worker 启动并绑定子代理。 */
+  hostRunsWorkQueue?: boolean
+  /** 刚收到新任务 skill、尚未结束首轮澄清的会话。turn/end 后由 host 移除。 */
+  intakeSessions?: ReadonlySet<string>
+  /** 角色定义变化后刷新 DSH runtime skill。 */
+  onRolesChanged?: () => Promise<void> | void
+  /** #35：运行账本确认通道（宿主 runtimeRecovery.confirmSideEffect）；写活动流并触发恢复波次。 */
+  runtimeConfirm?: (input: {
+    effectId: string
+    ticketId: string
+    outcome: 'executed' | 'not_executed'
+    evidence: string
+    decidedBy: 'main'
+    actorSessionId?: string
+  }) => Promise<{
+    effect?: RuntimeEffect
+    alreadySettled: boolean
+    /** effect 不属于这张票：不结清，直接返回错误。 */
+    error?: { code: string; message: string }
+  }>
+}
+
+const serviceUnavailable = (name: string) => json({ ok: false, error: { code: 'service_unavailable', message: `宿主没有提供 ${name}。` } })
+
+/**
+ * 注册工具与守卫。
+ * @param mainSessions 已登记的 main 会话 id 集合；service 在每次写后刷新它。
+ */
+export function registerAlflowTools(
+  tools: ToolRuntimeLike,
+  service: WorkbenchService,
+  mainSessions: Set<string>,
+  host?: HostServices,
+  options: WorkbenchToolOptions = {},
+) {
+  const deny = (reason: string) => reason
+
+  /**
+   * 审查 F4 / R2-2：工具 execute 里的「调用方按 main 对待」判定，commit_worktree / query_events / record_* 共用。
+   * 解析出会话 id：guard 是同步的只能查内存集合 mainSessions，这里再按当前状态兜一次
+   * orchestratorSessionIds（项目 main + 绑定了任务的会话），避免内存集合刷新滞后把 main 误判成未绑定会话拒绝。
+   * 解析不出会话 id 但带 parent：PTC 子调用，与 guard 同口径按顶层 main 对待（见 isPtcNestedCall）。
+   */
+  const isMainCaller = async (sessionId: string | undefined, exec: unknown): Promise<boolean> => {
+    if (!sessionId) return isPtcNestedCall(exec)
+    if (mainSessions.has(sessionId)) return true
+    const { state } = await service.snapshot()
+    return orchestratorSessionIds(state).has(sessionId)
+  }
+
+  tools.guard((execution) => {
+    // 按集合（不是前缀）判定：ALFLOW_TOOLS 之外的 alflow_* 是 bot adapter 的工具，
+    // 不在 AlFlow 守卫的权限边界内（它们由适配层只注入 bot agent）。
+    if (!ALFLOW_TOOL_SET.has(execution.name) || OPEN_TO_ALL.has(execution.name)) return undefined
+    const sessionId = sessionIdOf(execution)
+    // 合并节点的子会话：只放行合并三件套，其余 main 工具仍然拒绝。
+    if (sessionId && MERGE_NODE_ONLY_TOOLS.has(execution.name) && mergeNodeSessions.has(sessionId)) return undefined
+    // PTC 模式（Desktop 默认 preset）下，模型在 run_code 里嵌套调用工具，子调用不带 agent，只带 parent。
+    // PTC 只在顶层会话运行，而客户端打开工作台时会把该会话登记为 main，所以这类调用放行；
+    // 带身份的直接调用（含子代理会话）仍严格校验。
+    // 审查 R2-2：commit_worktree / query_events / record_* 的 execute 用同一个 isPtcNestedCall 判定，四处口径一致。
+    if (!sessionId && isPtcNestedCall(execution)) return undefined
+    if (!sessionId || !mainSessions.has(sessionId)) {
+      return deny(`${execution.name} 只能由项目的 main 会话或已绑定任务的会话调用；先在 main 会话里调用 alflow_claim_main。`)
+    }
+    if (options.intakeSessions?.has(sessionId) && INTAKE_BLOCKED_TOOLS.has(execution.name)) {
+      return deny('这是新会话的需求澄清阶段：先把目标、范围、约束和验收标准问清楚并等用户确认，再创建任务、派发或推进流程。')
+    }
+    return undefined
+  })
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_projects',
+      description:
+        '列出所有项目。current=true 的是本会话对应的项目（本会话是它的 main，或绑定了它的一张任务）；' +
+        '用户说「当前项目」「这个项目」时直接用它，不必再问。任何 AlFlow 操作前先调用它拿 projectId；' +
+        '返回里有 currentTicket 时，说明本会话已经绑定了一张任务（一个会话对应一个任务），后续操作都针对它，不要再建票。',
+      parameters: {},
+      output: objectOutput,
+      async execute(_args, exec) {
+        const { state } = await service.snapshot()
+        const sessionId = sessionIdOf(exec, host)
+        const currentTicket = sessionId
+          ? state.tickets
+              .filter((t) => !t.archived && t.sessionId === sessionId)
+              // 一个会话可能同时挂着父任务和它的子任务：currentTicket 优先给顶层任务。
+              .sort((a, b) => Number(!!a.parentId) - Number(!!b.parentId) || b.updatedAt - a.updatedAt)[0]
+          : undefined
+        return json({
+          ok: true,
+          meta: {
+            version: WORKBENCH_VERSION,
+            upgradeNote: '兼容更新可调用 alflow_install_workbench_update 在当前 DSH 进程内加载；稳定内核协议不兼容时仍需重启 DSH。',
+          },
+          projects: state.projects.map((p) => ({
+            id: p.id,
+            name: p.name,
+            mainSessionId: p.mainSessionId ?? null,
+            workspaceId: p.workspaceId ?? null,
+            // 调用方是该项目的 main 会话，或绑定了该项目的一张任务
+            current:
+              !!sessionId &&
+              (p.mainSessionId === sessionId ||
+                state.tickets.some((t) => !t.archived && t.projectId === p.id && t.sessionId === sessionId)),
+            archived: p.archived,
+          })),
+          ...(currentTicket
+            ? { currentTicket: { id: currentTicket.id, number: currentTicket.number, title: currentTicket.title, status: currentTicket.status } }
+            : {}),
+        })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_create_project',
+      description: '新建项目。defaultWorkflowId 不传则用第一个内置模板；建完用 alflow_claim_main 把当前会话登记为它的 main 会话。',
+      parameters: {
+        name: { type: 'string', required: true, description: '项目名' },
+        description: { type: 'string', description: '项目说明' },
+        defaultWorkflowId: { type: 'string', description: '默认流程模板 id，如 software-dev-standard' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const project = await service.createProject({
+            name: args.name,
+            description: args.description,
+            defaultWorkflowId: args.defaultWorkflowId,
+          })
+          return json({ ok: true, project })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_claim_ticket',
+      description:
+        '把当前会话绑定到一张任务（一个会话对应一个任务）。绑定后 alflow_list_projects 会返回 currentTicket，' +
+        '后续 alflow_* 操作默认针对它；适合新开会话接手已有任务，或 PTC 调用里补上下文。重复绑定幂等。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+        if (!sessionId) return json({ ok: false, error: { code: 'no_session', message: '当前调用没有会话上下文，无法绑定任务。' } })
+        try {
+          const ticket = await service.bindSession(args.ticketId, sessionId)
+          return json({ ok: true, ticket, note: '已绑定；alflow_list_projects 会返回 currentTicket。' })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_claim_main',
+      description: '把当前会话登记为某个项目的 main 会话（项目协调者）。每个项目一个 main 会话；重复登记幂等。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+        if (!sessionId) return json({ ok: false, error: '当前调用没有会话上下文，无法登记 main 会话。' })
+        try {
+          const project = await service.setMainSession(args.projectId, sessionId)
+          mainSessions.add(sessionId)
+          return json({ ok: true, project })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_tickets',
+      description:
+        '列出任务。可按 projectId、status、parentId、rootOnly 过滤。' +
+        '默认返回摘要（id / number / title / status / updatedAt / parentId / assigneeRole / priority），需要描述、节点轮次等完整字段时传 full=true。' +
+        '【P2-9 瘦身】full=true 不含 executionRecords / nodeHistory 等大数组；需要时传 include=[\'executionRecords\'|\'rounds\']，' +
+        '执行记录默认最多 50 条，可用 recordsLimit / recordsOffset 翻页。' +
+        '默认最多 50 条，limit 最大 200，offset 翻页。',
+      parameters: {
+        projectId: { type: 'string', description: '只看这个项目' },
+        status: { type: 'string', description: '只看这个状态（节点 id 或 blocked/done/cancelled）' },
+        parentId: { type: 'string', description: '只看这个父任务下面的子任务' },
+        rootOnly: { type: 'boolean', description: 'true = 只看没有父任务的顶层任务' },
+        full: { type: 'boolean', description: 'true = 返回完整任务（默认 false，只返回摘要）；不含 executionRecords / nodeHistory' },
+        include: {
+          type: 'array',
+          items: { type: 'string' },
+          description: "full=true 时额外带上的大数组：'executionRecords'（分页）| 'rounds'（nodeHistory）",
+        },
+        recordsLimit: { type: 'integer', description: "include 含 executionRecords 时每票最多返回多少条（默认 50，最大 200）" },
+        recordsOffset: { type: 'integer', description: '执行记录从末尾第几条开始往前取（默认 0 = 最新）' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 50，最大 200' },
+        offset: { type: 'integer', description: '跳过前多少条，默认 0' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const { state } = await service.snapshot()
+        let tickets = state.tickets.filter((t) => !t.archived)
+        if (args.projectId) tickets = tickets.filter((t) => t.projectId === args.projectId)
+        if (args.status) tickets = tickets.filter((t) => t.status === args.status)
+        if (args.parentId) tickets = tickets.filter((t) => t.parentId === args.parentId)
+        if (args.rootOnly) tickets = tickets.filter((t) => !t.parentId)
+        tickets = tickets.sort((a, b) => b.updatedAt - a.updatedAt)
+        const offset = Math.max(0, Math.floor(args.offset ?? 0))
+        const limit = Math.min(200, Math.max(1, Math.floor(args.limit ?? 50)))
+        const page = tickets.slice(offset, offset + limit)
+        const include = new Set((args.include ?? []).map((value) => String(value)))
+        const recordsLimit = Math.min(200, Math.max(1, Math.floor(args.recordsLimit ?? 50)))
+        const recordsOffset = Math.max(0, Math.floor(args.recordsOffset ?? 0))
+        const items = args.full ? page.map((t) => slimTicketForTool(t, { include, recordsLimit, recordsOffset })) : page.map(summaryTicket)
+        return json({ ok: true, count: tickets.length, offset, limit, tickets: items })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_create_ticket',
+      description:
+        '在项目里创建一个任务，落入口节点。workflowId 不传则用项目默认流程；' +
+        '项目多流程：可以传项目登记过的流程（alflow_set_project_workflows 登记），' +
+        '模板不存在返回 workflow_not_found，模板存在但项目没登记返回 workflow_not_registered。' +
+        '【新开任务还是改原任务】用户的反馈如果是「新增一个交付物 / 换一个方向 / 独立的一块工作」，新开任务；' +
+        '如果只是对当前交付物的修正、补充、调整（同一个目标），用 alflow_update_ticket 改当前任务的描述，不要新开。' +
+        '新建前先用 alflow_list_tickets 按标题 / 关键词搜索；已有任务覆盖同一目标时，优先在原任务上继续（更新描述 / 派发新一轮），不要重复建。' +
+        '【拆子任务】一个大任务可以拆成可独立交付 / 可并行 / 需要不同角色的工作块时，用 alflow_create_subtask，不要建一堆平级任务。' +
+        '不要因为改动小就自己直接改代码、跳过建任务或跳过子代理，除非用户明确说「不用建任务，你自己改」。' +
+        '一个会话对应一个顶层任务：alflow_list_projects 返回了 currentTicket 时不要再建顶层任务，直接推进它；要拆子任务用 alflow_create_subtask。' +
+        '用户还没描述需求（只是打招呼、还在等需求）时不要建票：先问清楚要做什么，不要替用户编需求。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        title: { type: 'string', required: true, description: '标题' },
+        description: { type: 'string', description: '详细描述' },
+        priority: { type: 'string', description: 'urgent | high | medium | low | none' },
+        assigneeRole: { type: 'string', description: '负责角色（如 developer）' },
+        workflowId: { type: 'string', description: '流程模板 id；必须是项目登记过的流程，不传用项目默认流程' },
+        labels: { type: 'array', items: { type: 'string' }, description: '标签' },
+        autoDispatch: { type: 'boolean', description: 'P1-8：false = 建票后不自动派发（main 明确将立即流转时用）；显式 alflow_dispatch 后恢复。缺省 true' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const priority = (['urgent', 'high', 'medium', 'low', 'none'] as const).includes(args.priority as Priority)
+          ? (args.priority as Priority)
+          : undefined
+        try {
+          const creatorSessionId = sessionIdOf(exec, host, { resolveRoot: true })
+          const ticket = await service.createTicket({
+            projectId: args.projectId,
+            title: args.title,
+            description: args.description,
+            priority,
+            assigneeRole: args.assigneeRole,
+            workflowId: args.workflowId,
+            labels: args.labels,
+            actor: 'main',
+            ...(creatorSessionId ? { creatorSessionId } : {}),
+            ...(args.autoDispatch === false ? { autoDispatch: false } : {}),
+          })
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_create_subtask',
+      description:
+        '在父任务下面建一个子任务（同项目、同流程、同一个 main 会话）。' +
+        '【什么时候用】一个大任务可以拆成可并行 / 需要不同角色的工作块时用，例如「主任务：宠物养成系统」下面拆' +
+        '「答题模块」「宝箱模块」「数值配置」；每个子任务有自己的编号、状态、节点轮次、worktree 和测试环境，各自回写结果。' +
+        '【子任务 = 工作拆分，父任务 = 交付单元】子任务到质量验收通过即完成（宿主自动 done，不再单独用户验收 / 合并 / 待发版）；' +
+        '全部子任务完成后父任务由宿主自动集成子分支并迁到质量验收（没有则待用户验收）；验收 / 合并 / 发版只在父任务上做——' +
+        '不要对子任务调用 alflow_merge / alflow_record_release（会被拒绝 subtask_merge_via_parent / subtask_release_via_parent）。' +
+        '【和主任务的关系】共享：项目、流程模板、main 会话（同一个对话）、项目 secrets、测试环境模板、仓库与基线分支、父任务的上下文；' +
+        '隔离：任务状态 / 活动、节点轮次与子代理会话、worktree / 分支、测试环境租约。' +
+        '【限制】父任务已进入交付阶段（待用户验收 / 合并 / 待发版）后不能再加子任务（parent_in_delivery）；要补先打回。最多两层。' +
+        '【拆错了】用 alflow_set_ticket_parent 换父任务或传空解除关系（变回顶层任务），不用删了重建。' +
+        '不要用子任务做「同一件事的多次尝试」——那是同一任务的新一轮派发（alflow_dispatch）。',
+      parameters: {
+        parentTicketId: { type: 'string', required: true, description: '父任务 id' },
+        title: { type: 'string', required: true, description: '子任务标题（写成可独立验收的交付物）' },
+        description: { type: 'string', description: '详细描述：做什么、验收标准、和父任务其它子任务的边界' },
+        assigneeRole: { type: 'string', description: '负责角色（如 developer）' },
+        priority: { type: 'string', description: 'urgent | high | medium | low | none' },
+        autoDispatch: { type: 'boolean', description: 'P1-8：false = 建票后不自动派发（main 明确将立即流转时用）；显式 alflow_dispatch 后恢复。缺省 true' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const priority = (['urgent', 'high', 'medium', 'low', 'none'] as const).includes(args.priority as Priority)
+          ? (args.priority as Priority)
+          : undefined
+        try {
+          const { state } = await service.snapshot()
+          const parent = state.tickets.find((t) => t.id === args.parentTicketId)
+          if (!parent) return json({ ok: false, error: { code: 'parent_not_found', message: '父任务不存在。' } })
+          const ticket = await service.createTicket({
+            projectId: parent.projectId,
+            parentId: parent.id,
+            title: args.title,
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(priority ? { priority } : {}),
+            ...(args.assigneeRole ? { assigneeRole: args.assigneeRole } : {}),
+            actor: 'main',
+            ...(args.autoDispatch === false ? { autoDispatch: false } : {}),
+          })
+          return json({ ok: true, ticket, parent: { id: parent.id, number: parent.number, title: parent.title } })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_ticket_parent',
+      description:
+        '改 / 解除父子关系（main 专属）。parentId 传空字符串 = 解除，任务变回顶层任务；传新父任务 id = 换父任务。' +
+        '用于拆错了、归属调整、子任务后来独立成一个任务；不换 main 会话，只改归属。' +
+        '设新父任务时校验同建子任务：父任务存在、未归档、同项目、父链无环（不能形成 A → B → A）、父任务未进入交付阶段（parent_in_delivery）；不满足直接报错。' +
+        '换父 / 解除会立即重新计算新旧父任务的进度摘要与自动推进（例如把旧父任务最后一个未完成子任务换走 → 旧父任务自动进入质量验收）。' +
+        '父子关系变更会写一条活动，方便追溯。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '要改归属的任务 id' },
+        parentId: { type: 'string', description: '新父任务 id；传空字符串 = 解除父子关系' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.setTicketParent(args.ticketId, args.parentId || null, 'main')
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_deploy',
+      description:
+        '记录一次上线（main 专属）。用于 main 自己完成合并 / 部署、没有走「预发布部署 / 上线部署」节点子代理的情况（hotfix / 收编 / 本地包交付）。' +
+        '写一条 deploy 活动和 ticket.deployedAt，详情「执行记录」显示「上线记录（main 直接执行）」。' +
+        '如果这次上线走了节点子代理，不要调本工具，节点轮次本身就有记录。' +
+        '【上线纪律】只有确认部署成功并完成健康检查后才调用；rev 必填，必须是实际部署的 commit（不是当前 HEAD），会校验它在发布分支祖先链上且包含任务分支。' +
+        'main 如已根据用户要求和真实部署结果作判断，可填写 overrideReason 覆盖关键部署节点或版本祖先策略；不会伪造部署事实。' +
+        'summary 必须写清版本 / commit / 环境 / 验证结果。' +
+        '部署失败不要调用，改用 alflow_record_result(status: failed|blocked) 并说明影响范围。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        summary: { type: 'string', required: true, description: '上线说明：部署了什么、到哪个环境、怎么验证的' },
+        rev: { type: 'string', required: true, description: '实际部署的 git commit SHA（必填，不能默认取当前 HEAD）' },
+        artifactMd5: { type: 'string', description: '构建产物 md5（可选，写入上线记录）' },
+        environment: { type: 'string', description: '环境，如 production / staging（可选）' },
+        overrideReason: { type: 'string', description: '仅 main：代表用户覆盖部署节点 / 版本祖先策略时填写，写清用户要求、实际部署证据与影响。' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.recordDeploy(args.ticketId, args.summary, 'main', {
+            rev: args.rev,
+            ...(args.artifactMd5 ? { artifactMd5: args.artifactMd5 } : {}),
+            ...(args.environment ? { environment: args.environment } : {}),
+            ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
+          })
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_deploy_check',
+      description:
+        '部署前置检查（只读）：rev 是否等于当前 HEAD、工作区是否干净、rev 是否在发布分支祖先链上。' +
+        'recordDeploy 会强制走同一检查；先调用它可以把问题看清楚，不要直接 record。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        rev: { type: 'string', description: '要检查的 git commit SHA；不传则取当前 HEAD' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.deployCheck(args.ticketId, args.rev ? { rev: args.rev } : {})
+          return json({ ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_update_ticket',
+      description:
+        '修改任务的标题 / 描述 / 优先级 / 标签。新会话里把用户提出的需求写成任务标题和描述时用它（建票时标题可以先用一句占位）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        title: { type: 'string', description: '新标题' },
+        description: { type: 'string', description: '新描述' },
+        priority: { type: 'string', description: 'urgent | high | medium | low | none' },
+        labels: { type: 'array', items: { type: 'string' }, description: '标签（整体替换）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const priority = (['urgent', 'high', 'medium', 'low', 'none'] as const).includes(args.priority as Priority)
+          ? (args.priority as Priority)
+          : undefined
+        try {
+          const ticket = await service.updateTicket(args.ticketId, {
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(priority ? { priority } : {}),
+            ...(args.labels !== undefined ? { labels: args.labels } : {}),
+          })
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_update_task_context',
+      description:
+        '维护任务级上下文（内部数据，不向用户展示）。用户在 main 对话里给出反馈、纠正、决策或新目标时，' +
+        '用它写入 brief / decision / feedback / openQuestion；工作台里的回复不需要重复写。' +
+        'brief 的 goal / definitionOfDone / rawRequest / constraints 变化会让 revision +1；' +
+        '派发时会用 revision 提示子代理“目标可能变了”，但复用还是新开由 main 决定。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        brief: {
+          type: 'object',
+          additionalProperties: false,
+          description: '任务级 brief；只传要改的字段',
+          properties: {
+            rawRequest: { type: 'string', description: '用户原话（尽量不转写）' },
+            goal: { type: 'string', description: '用户真正要的交付物' },
+            constraints: { type: 'array', items: { type: 'string' }, description: '约束 / 不能做的事' },
+            definitionOfDone: { type: 'string', description: '什么算完成' },
+          },
+        },
+        decision: {
+          type: 'object',
+          additionalProperties: false,
+          description: '记录一个决策及理由，含已否决方案',
+          properties: {
+            decision: { type: 'string' },
+            rationale: { type: 'string' },
+            rejectedAlternatives: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        feedback: {
+          type: 'object',
+          additionalProperties: false,
+          description: '用户反馈（main 聊天里的回复由 main 判断后写入）',
+          properties: {
+            text: { type: 'string' },
+            nodeId: { type: 'string' },
+          },
+        },
+        openQuestion: {
+          type: 'object',
+          additionalProperties: false,
+          description: '需要用户回答的问题',
+          properties: {
+            question: { type: 'string' },
+            nodeId: { type: 'string' },
+            blocking: { type: 'boolean' },
+          },
+        },
+        resolveQuestion: {
+          type: 'object',
+          additionalProperties: false,
+          description: '用户回答后关闭问题',
+          properties: {
+            id: { type: 'string' },
+            answer: { type: 'string' },
+          },
+        },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+          const ticket = await service.updateTaskContext(
+            args.ticketId,
+            {
+              ...(args.brief ? { brief: args.brief } : {}),
+              ...(args.decision?.decision
+                ? {
+                    decision: {
+                      decision: args.decision.decision,
+                      rationale: args.decision.rationale,
+                      rejectedAlternatives: args.decision.rejectedAlternatives,
+                    },
+                  }
+                : {}),
+              ...(args.feedback?.text ? { feedback: { text: args.feedback.text, nodeId: args.feedback.nodeId } } : {}),
+              ...(args.openQuestion?.question
+                ? { openQuestion: { question: args.openQuestion.question, nodeId: args.openQuestion.nodeId, blocking: args.openQuestion.blocking } }
+                : {}),
+              ...(args.resolveQuestion?.id
+                ? { resolveQuestion: { id: args.resolveQuestion.id, answer: args.resolveQuestion.answer ?? '' } }
+                : {}),
+            },
+            typeof sessionId === 'string' && sessionId ? 'main' : 'user',
+          )
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_move_ticket',
+      description:
+        '把任务迁到任意存在的节点或系统态（blocked/done/cancelled）。默认走流程出边；' +
+        'main 是用户在工作台中的唯一代理人：当用户验收 / 发布审批、流程边、gate、关键节点、未结算轮次、验收预览等策略会挡住时，' +
+        '只要根据用户诉求与证据能作出判断，就传 overrideReason 直接执行，不要让用户回界面手工点击。' +
+        '【M21】合并、预发布、上线也是流程节点，必须先派发对应节点子代理；确实不需要走完（本地交付 / 收编 / hotfix）时，' +
+        '迁 done 要传 skipRemaining=true + skipReason，否则返回 remaining_steps。' +
+        '从 gate 节点（如 code-review）迁出必须带 verdict，host 会校验方向：fail 只能走打回边（kind=reject，如「前端驳回 / 后端驳回 / 测试不通过打回」），' +
+        'pass 只能走正向边；走反了会返回 fail_requires_reject / pass_on_reject。' +
+        '当前节点还有未结算轮次时返回 node_round_open；先 alflow_record_result 回写，确实要中止传 allowOpenRound=true 或 overrideReason。' +
+        '【完成方式】迁 done 可以带 completion（modeId + 可选 version / releaseTicketId）：必须是本票流程声明的完成方式，' +
+        '没声明完成方式的流程返回 completion_mode_not_declared，方式不在声明里返回 invalid_completion_mode，' +
+        '声明 requiresVersion 却没给版本号返回 completion_version_required；非 done 目标带 completion 返回 completion_only_on_done。' +
+        '【发布记录】迁 done 还可以带 releaseRecord（version 必填 + 可选 releaseTicketId）：这是票上的通用字段，' +
+        '与完成方式解耦，流程没声明完成方式也能写；非 done 目标带 releaseRecord 返回 release_record_only_on_done。' +
+        '完成方式声明 requiresVersion 时，版本号可以只写在 releaseRecord 里。' +
+        '【子任务】子任务只到质量验收通过：通过后由宿主自动收口为 done（skippedSteps 记录跳过的交付节点），不要手工把它迁到用户验收 / 合并 / 待发版' +
+        '（返回 subtask_delivery_via_parent；main 带 overrideReason 可应急越过并留痕）。' +
+        '父任务在子任务全部完成后由宿主自动迁到质量验收（没有则待用户验收），通常不需要手工推进；父任务迁 done 仍受 children_not_finished 约束。' +
+        'status 冲突返回 version_conflict。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        to: { type: 'string', required: true, description: '目标状态' },
+        reason: { type: 'string', description: '迁移原因，写进活动流' },
+        verdict: { type: 'string', description: 'gate 判定：pass | fail' },
+        expectedVersion: { type: 'integer', description: '调用方看到的任务 version，用于乐观锁' },
+        skipRemaining: { type: 'boolean', description: 'M21：确实不需要走完剩余节点（合并 / 预发布 / 上线）时传 true，必须同时写 skipReason' },
+        skipReason: { type: 'string', description: '跳过剩余节点的原因（写进活动流和票的 skippedSteps）' },
+        completion: {
+          type: 'json',
+          description: '迁 done 时的完成方式：{ modeId, version?, releaseTicketId? }；必须是本票流程声明的方式',
+        },
+        releaseRecord: {
+          type: 'json',
+          description: '迁 done 时的发布记录：{ version, releaseTicketId? }；任何票都能写，与完成方式无关',
+        },
+        allowOpenRound: {
+          type: 'boolean',
+          description: '当前节点还有未结算轮次时，显式允许带走并标为已取代（中止 / 跳过 / 人工确认）；正常流转不要传。',
+        },
+        overrideReason: {
+          type: 'string',
+          description: '仅 main：代表用户覆盖验收 / 审批 / 流程门禁 / 轮次等策略时必须填写。写清用户诉求、判断依据和影响；后端会拒绝空值、过短理由和非 main 调用，并把理由及绕过的门禁写入审计。',
+        },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? (args.verdict as Verdict) : undefined
+        if (args.verdict !== undefined && verdict === undefined) {
+          return { ok: false, error: { code: 'invalid_verdict', message: 'verdict 只能是 pass 或 fail。' } }
+        }
+        const completion = args.completion && typeof args.completion === 'object' && !Array.isArray(args.completion)
+          ? (args.completion as { modeId?: unknown; version?: unknown; releaseTicketId?: unknown })
+          : undefined
+        if (args.completion !== undefined && !completion) {
+          return { ok: false, error: { code: 'invalid_completion', message: 'completion 必须是对象：{ modeId, version?, releaseTicketId? }。' } }
+        }
+        const releaseRecord = args.releaseRecord && typeof args.releaseRecord === 'object' && !Array.isArray(args.releaseRecord)
+          ? (args.releaseRecord as { version?: unknown; releaseTicketId?: unknown })
+          : undefined
+        if (args.releaseRecord !== undefined && !releaseRecord) {
+          return { ok: false, error: { code: 'invalid_release_record', message: 'releaseRecord 必须是对象：{ version, releaseTicketId? }。' } }
+        }
+        try {
+          const { ticket, activity } = await service.moveTicket({
+            ticketId: args.ticketId,
+            to: args.to,
+            actor: 'main',
+            reason: args.reason,
+            verdict,
+            expectedVersion: args.expectedVersion,
+            ...(args.skipRemaining ? { skipRemaining: true, skipReason: args.skipReason } : {}),
+            ...(args.allowOpenRound ? { allowOpenRound: true } : {}),
+            ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
+            ...(completion
+              ? {
+                  completion: {
+                    modeId: String(completion.modeId ?? ''),
+                    ...(completion.version !== undefined ? { version: String(completion.version) } : {}),
+                    ...(completion.releaseTicketId !== undefined ? { releaseTicketId: String(completion.releaseTicketId) } : {}),
+                  },
+                }
+              : {}),
+            ...(releaseRecord
+              ? {
+                  releaseRecord: {
+                    version: String(releaseRecord.version ?? ''),
+                    ...(releaseRecord.releaseTicketId !== undefined ? { releaseTicketId: String(releaseRecord.releaseTicketId) } : {}),
+                  },
+                }
+              : {}),
+          })
+          return json({ ok: true, ticket, activity })
+        } catch (error) {
+          return { ok: false, error: toError(error) }
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_comment',
+      description: '给任务追加一条评论（写进活动流）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        text: { type: 'string', required: true, description: '评论内容' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const activity = await service.comment(args.ticketId, args.text, 'main', sessionIdOf(exec, host))
+          return json({ ok: true, activity })
+        } catch (error) {
+          return { ok: false, error: toError(error) }
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_activity',
+      description:
+        '把一条可读的活动写进任务详情（回复用户 / 进展 / 决策 / 风险 / 备注）。' +
+        'Agent 应主动用它记录关键进展，尤其是回答用户问题的时候；如果不写，host 只会从对话里兜底抓取 main 的最后一段回复，格式不可控。' +
+        '【写作规范】title ≤40 字，先给结论；body ≤2000 字，Markdown 可用。' +
+        'reply：第一行直接回答用户问题，再用 2-4 条要点补充；需要用户做什么单独写一行「需要你：…」。' +
+        'progress：写清「已完成 / 正在做 / 下一步」。decision：写清「决定了什么 / 为什么 / 影响」。' +
+        'risk：写清「风险 / 影响 / 建议」。note：写背景或补充说明。' +
+        '不要贴原始工具输出、内部会话 id、长日志；不要重复活动流里已有的内容。' +
+        'main 和节点子代理都可调用；actor 按会话自动记录。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id（用任务信封里的 ticketId，不要猜）' },
+        kind: {
+          type: 'string',
+          required: true,
+          description: 'reply = 回答用户 / progress = 进展 / decision = 决策 / risk = 风险 / note = 备注',
+        },
+        title: { type: 'string', required: true, description: '一句话标题，≤40 字，先给结论' },
+        body: { type: 'string', required: true, description: '正文，≤2000 字，Markdown 可用；按 kind 的写作规范写' },
+        nodeId: { type: 'string', description: '可选：关联的节点 id；节点子代理调用时自动识别，main 可指定' },
+        round: { type: 'integer', description: '可选：关联的轮次' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          await service.assertSessionNotSuperseded(actorSessionId)
+          const activity = await service.recordAgentActivity(
+            args.ticketId,
+            { kind: args.kind, title: args.title, body: args.body, nodeId: args.nodeId, round: args.round },
+            actorSessionId,
+          )
+          return json({ ok: true, activity, note: '已写入任务活动。' })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_user_reply',
+      description:
+        '用户在 Agent 会话里回复时，由 agent 判断这条回复针对哪张票，然后调用本工具回写。' +
+        '只用于用户在聊天里回复、且这张票正在等回复的情况；不要用于详情页回复（详情页会自己记录）。' +
+        '同一会话可能绑多张票，必须根据当前讨论、工单编号/标题、正在等待的问题判断 ticketId；不确定就先问用户，不要猜。' +
+        '【权限】只有项目 main 会话或绑定在本票节点上的子会话可以替用户回写：未绑定 / 匿名会话 reply_actor_unbound，' +
+        '绑定在别的任务上 reply_ticket_mismatch，被取代（含归档）轮次 round_superseded。' +
+        '调用后会清掉「待用户回复」、把当前节点的 openQuestions 标为已回复、相关未读留言标已读。' +
+        '如果用户其实是在提新需求，不要用本工具，走 rework 或新票。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id（必须判断准确；不确定先问用户）' },
+        text: { type: 'string', required: true, description: '用户回复原文（≤4000 字）' },
+        nodeId: { type: 'string', description: '可选：回复针对的节点；不传用当前节点' },
+        round: { type: 'integer', description: '可选：回复针对的轮次' },
+        questionId: { type: 'string', description: '可选：回复针对的 openQuestion id；不传则把当前节点的未决问题都标为已回复' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          // 审查 F2：归档 / 已取代轮次的会话不能再替用户写回复。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          // #9 SEC-2：只有项目 main 会话或绑定在本票节点上的子会话可以替用户回写。
+          // 旧实现只要求「票在等用户」，任何拿到本工具的节点子代理都能对任意一张等用户的票伪造一条
+          // 「用户回复」——解除人工闸门、把伪造文本写进 openQuestions.answer（main 会读它做决定）。
+          // 拒绝路径只读（assertSessionNotSuperseded / sessionRoundBinding / isMainCaller），零副作用。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          if (!callerIsMain && binding?.ticketId !== args.ticketId) {
+            return json({
+              ok: false,
+              error: binding
+                ? { code: 'reply_ticket_mismatch', message: '当前会话绑定在另一张任务的节点上，只能替用户回写那张任务。' }
+                : {
+                    code: 'reply_actor_unbound',
+                    message: '当前会话既不是项目 main 会话，也没有绑定到本任务的节点，不能替用户回写；请由 main 会话或本票节点的子会话回写。',
+                  },
+            })
+          }
+          const ticket = await service.recordUserReply(args.ticketId, {
+            text: args.text,
+            ...(args.nodeId ? { nodeId: args.nodeId } : {}),
+            ...(args.round !== undefined ? { round: args.round } : {}),
+            ...(args.questionId ? { questionId: args.questionId } : {}),
+            // 活动流 actor 记真实调用方，保留「这条回复是哪个会话替用户写的」可分辨性。
+            actor: callerIsMain ? 'user-via:main' : `user-via:${binding?.agentName ?? 'node'}`,
+          })
+          return json({ ok: true, ticket, note: '已回写用户回复并清掉等待状态。' })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_ask_user',
+      description:
+        '确实需要用户决策且无法自行推进时调用：把问题记进任务活动流、标记任务为「等待人类决策」并写收件箱提醒，然后在回复里直接向用户提问并等待。' +
+        '只用于缺少账号 / 权限 / 外部授权、不可逆或影响外部的操作、必须用户拍板的业务取舍；不要用来确认自己能决定的事，也不要问「要不要继续」。' +
+        '用户回答后继续推进（派发 / 回写 / 迁移），任务会自动清掉等待状态。' +
+        '如果只是通知 / 请评价、不需要等回答，用 alflow_notify_user（不阻塞）。' +
+        '【权限】只有项目 main 会话 / 绑定了任务的会话，或绑定在本票**当前节点**上的子会话可以提问：未绑定 / 匿名会话 ask_actor_unbound，' +
+        '绑定在别的票或本票别的节点 ask_ticket_mismatch，被取代（含归档）轮次 round_superseded。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        question: { type: 'string', required: true, description: '要问用户的问题；一次问清，给出推荐选项和默认选择' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          // #9 D2：本工具在 OPEN_TO_ALL、execute 又不解析会话、actor 硬编码 main，
+          // 任何会话（被取代 / 别票 / 未绑定 / 匿名）都能把票打成 waiting_human 并卡住派发。
+          // 先按被取代（含归档）轮次拒绝，再做归属校验，actor 用真实身份。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          if (!callerIsMain) {
+            if (!binding) {
+              return json({
+                ok: false,
+                error: {
+                  code: 'ask_actor_unbound',
+                  message: '当前会话未绑定到本任务的节点，不能把任务标记为等待人类决策；请由项目 main 会话或绑定在本票当前节点上的子会话提问。',
+                },
+              })
+            }
+            if (binding.ticketId !== args.ticketId) {
+              return json({
+                ok: false,
+                error: {
+                  code: 'ask_ticket_mismatch',
+                  message: '当前会话绑定在另一张任务的节点上，只能对那张任务提问。',
+                },
+              })
+            }
+            // 问题会记到任务的当前节点名下（openQuestions.nodeId = ticket.status）：
+            // 本票别的节点的会话不能替当前节点把派发卡住。
+            const { state } = await service.snapshot()
+            const target = state.tickets.find((t) => t.id === args.ticketId)
+            if (target && binding.nodeId !== target.status) {
+              return json({
+                ok: false,
+                error: {
+                  code: 'ask_ticket_mismatch',
+                  message: `当前会话绑定在节点 ${binding.nodeId}，而任务当前在节点 ${target.status}；问题会记到当前节点名下，请由该节点的会话或 main 提问。`,
+                },
+              })
+            }
+          }
+          const actor = callerIsMain ? 'main' : (binding?.agentName ?? 'main')
+          const r = await service.askUser(args.ticketId, args.question, actor, actorSessionId)
+          return json({ ok: true, activity: r.activity, inbox: r.inbox, note: '问题已记录并标记等待用户决策；请在回复中原样向用户提问，然后结束本轮等待回答。' })
+        } catch (error) {
+          return { ok: false, error: toError(error) }
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_notify_user',
+      description:
+        '给用户写一条收件箱留言（非阻塞，不改任务状态）。用于：交付物完成请用户验收/评价、需要用户确认方向但你能继续、' +
+        '长任务里程碑、被外部条件卡住需要用户介入。不要用于：确实必须等用户回答才能继续（用 alflow_ask_user，会标记等待人类决策）、' +
+        '每步汇报、自己能决定的事、同一件事重复发。main 和节点子代理都可调用；actor 自动记录。title ≤40 字，message ≤1000 字。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id（用任务信封里的 ticketId，不要猜）' },
+        title: { type: 'string', required: true, description: '收件箱速览，≤40 字；例「需求评审完成，请验收 PRD」' },
+        message: { type: 'string', required: true, description: '正文：说明要用户看什么 / 做什么，≤1000 字；建议动作写在这里' },
+        kind: { type: 'string', required: true, description: 'review = 请评价 / 验收；feedback = 请确认方向；info = 进展通知' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          // P1-5：被取代轮次的会话不能再给用户留言。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          const r = await service.notifyUser(
+            args.ticketId,
+            { title: args.title, message: args.message, kind: args.kind },
+            actorSessionId,
+          )
+          return json({
+            ok: true,
+            inbox: r.inbox,
+            activity: r.activity ?? null,
+            deduped: r.deduped,
+            merged: r.merged,
+            unreadCount: r.unreadCount,
+            note: r.deduped
+              ? '同样的留言已在收件箱里未读，没有重复写入；任务状态未变。'
+              : r.merged
+                ? '已合并进同票同类型的未读留言（30 分钟内），没有新增一条；任务状态未变。'
+                : '已写入收件箱；非阻塞，任务状态未变。',
+          })
+        } catch (error) {
+          return { ok: false, error: toError(error) }
+        }
+      },
+    }),
+  )
+
+  // ── M4：编排 ──
+  tools.register(
+    defineTool({
+      name: 'alflow_dispatch',
+      description: options.hostRunsWorkQueue
+        ? '把当前节点派发写入宿主持久工作项。真实 DSH host 会直接调用平台 subagent、等待真实 sessionId 并自动绑定；调用方不要再次调用 subagent 或 alflow_bind_node_child。同一节点重复请求会幂等去重。'
+        : '为任务的某个节点开新一轮执行，返回 launch（已拼好的 persona / prompt：角色说明开头 + 任务）和任务摘要。' +
+        '需求进入开发 / 审查等执行节点后，必须用本工具派发节点子代理去做，main 只协调、不直接改仓库代码。' +
+        '拿到后必须用平台 subagent 工具启动子代理：有 ticket.worktree 时，subagent 的 cwd 必须传 ticket.worktree 的绝对路径，' +
+        '否则 DSH 的 workspace-write 沙箱只允许 main 会话目录，子代理无法写工单 worktree；prompt=launch.prompt，原样传，不要改写；' +
+        '当前 Desktop 的 subagent 工具没有 persona / toolFilter 参数，角色说明已经放在 prompt 开头，launch.persona 只作标签。' +
+        '子代理 id 用 alflow_bind_node_child 回填。返回的 reuseHint 只是建议：同任务同角色同节点、上一轮子代理可续时，' +
+        '开发类角色默认建议复用；review/QA 由 main 决定。main 可以用 reuseChild=true/false 覆盖建议。' +
+        '复用时用 subagents.prompt 把 roundBrief 发给 previousSessionId，再 alflow_bind_node_child 绑定同一个 sessionId。' +
+        '有补充要求时直接传 extraBrief（会拼进启动 prompt），不要先启动再 send_message，避免子代理按默认要求先做。' +
+        '同一节点已有子代理在跑时会返回 node_already_running；补充要求用 alflow_send_message，确认要重开一轮才传 force=true。' +
+        '若上一轮已被 host 标成 interruptedAt（启动自动续跑），正常派发不需要 force；新轮次开起来后再次派发仍会命中 ' +
+        'node_already_running，不要用 force 绕过。' +
+        '【节点声明优先】节点显式声明 requiresWorktree=true 时，派发前必须确认 alflow_prepare_worktree 已完成且 baseSource / setup 正常；' +
+        '节点声明 deploymentScope、requiresReleaseApproval、requiresReleaseLive 或 evidence=merge/deploy/release 时，' +
+        '按该节点的 assigneeRole、action 和约束派发，并让执行者完成相应的前后检查；系统不按节点标题或固定角色名猜这些要求。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id（任务当前所在或要执行的节点）' },
+        extraBrief: { type: 'string', description: '本次派发的补充要求（拼进启动 prompt，最多 8000 字）' },
+        execMode: {
+          type: 'string',
+          description: '本次由 main 显式选择的执行模式：default=普通执行 | plan=平台计划模式 | goal=目标模式。系统不会按节点名称自动猜；不传则沿用任务当前模式。',
+        },
+        goalObjective: {
+          type: 'string',
+          description: 'execMode=goal 时由 main 写的完整目标（使用 goal 时必填）；必须来自任务上下文，不要套固定模板。',
+        },
+        force: { type: 'boolean', description: '节点已有子代理在跑时仍重开一轮（默认 false）' },
+        reuseChild: { type: 'boolean', description: 'true=复用上一轮子代理；false=新开；不传=按角色配置建议' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+          if (options.hostRunsWorkQueue) {
+            const queued = await service.queueDispatch({
+              ticketId: args.ticketId,
+              nodeId: args.nodeId,
+              orchestratorSessionId: sessionId,
+              actor: 'main',
+              extraBrief: args.extraBrief,
+              ...(args.execMode ? { execMode: args.execMode as 'default' | 'plan' | 'goal' } : {}),
+              ...(args.goalObjective ? { execObjective: args.goalObjective } : {}),
+              force: args.force === true,
+            })
+            // P0-1：queued=false 时带阻塞项（itemId / state / lastError / availableAt / suggestedAction），
+            // 禁止在无活跃项时笼统回复「宿主会继续处理」。
+            const blocked = queued.blocked
+            return json({
+              ok: true,
+              queued: queued.queued,
+              dedupeKey: queued.dedupeKey,
+              ...(queued.itemId ? { itemId: queued.itemId, state: queued.state, kind: queued.kind, availableAt: queued.availableAt } : {}),
+              closedItems: queued.closedItems,
+              ...(blocked ? { blocked } : {}),
+              note: queued.queued
+                ? (args.force === true
+                    ? `已排入重派工作项${queued.closedItems.length ? `，${queued.closedItems.length} 个旧派发项已作废（superseded）` : ''}；宿主会在后台启动子代理并绑定真实会话，不要再次调用 subagent 或 alflow_bind_node_child。`
+                    : '宿主已接管派发，会在后台启动子代理并绑定真实会话；不要再次调用 subagent 或 alflow_bind_node_child。')
+                : blocked
+                  ? `未排入新工作项：同节点已有活跃项（${blocked.state}${blocked.lastError ? `，上次错误：${blocked.lastError.slice(0, 200)}` : ''}）。${blocked.suggestedAction}`
+                  : '未排入新工作项：同节点已有相同的活跃工作项，宿主正在处理。',
+            })
+          }
+          const { ticket, agentName, launch, reuseHint } = await service.dispatch({
+            ticketId: args.ticketId,
+            nodeId: args.nodeId,
+            orchestratorSessionId: sessionId,
+            extraBrief: args.extraBrief,
+            ...(args.execMode ? { execMode: args.execMode as 'default' | 'plan' | 'goal' } : {}),
+            ...(args.goalObjective ? { execObjective: args.goalObjective } : {}),
+            force: args.force === true,
+            ...(args.reuseChild !== undefined ? { reuseChild: args.reuseChild } : {}),
+          })
+          const round = ticket.nodeSessions?.[args.nodeId]?.round
+          return json({
+            ok: true,
+            // 只回 main 需要的摘要；完整 ticket / TaskEnvelope 已在 launch.prompt 里，
+            // 再回一遍会让 main 的长会话每轮多 20KB+ 重复上下文。
+            ticket: {
+              id: ticket.id,
+              number: ticket.number,
+              title: ticket.title,
+              status: ticket.status,
+              sessionId: ticket.sessionId,
+              creatorSessionId: ticket.creatorSessionId,
+              worktree: ticket.worktree?.path,
+              ...(round ? { round } : {}),
+            },
+            agentName,
+            launch,
+            ...(reuseHint ? { reuseHint } : {}),
+            note: reuseHint?.action === 'reuse'
+              ? '建议复用上一轮子代理：用 subagents.prompt 把 reuseHint.roundBrief 发给 reuseHint.previousSessionId，再 alflow_bind_node_child 绑定同一个 sessionId；失败就新开。'
+              : `建议新开子代理：用 subagent 工具启动${ticket.worktree?.path ? `，cwd 必须传 "${ticket.worktree.path}"` : ''}（prompt=launch.prompt 原样传，不要传 persona）。返回子代理名称 / sessionId 后用 alflow_bind_node_child 回填。`,
+          })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_bind_node_child',
+      description: '把子代理 id 绑到任务节点上，之后可回放（alflow_read_node_session）、追问（send_message）或中断（alflow_interrupt_node）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id' },
+        childSessionId: { type: 'string', required: true, description: 'subagent 工具返回的子代理会话 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          // main 回填的多半是 catalog label（如 cr-node），先换成真实 sessionId；解析不到就原样存。
+          const { state } = await service.snapshot()
+          const before = state.tickets.find((t) => t.id === args.ticketId)
+          const subagents = PlatformServices.subagents(host)
+          const query = PlatformServices.sessionQuery(host)
+          const real =
+            (await resolveChildByCatalog(args.childSessionId, before?.sessionId, { subagents, query })) ?? args.childSessionId
+          if (/^t-\d+-/.test(real)) {
+            return json({
+              ok: false,
+              error: {
+                code: 'unresolved_child_session',
+                message:
+                  '拿到的是子代理短名，不是真实 sessionId；请在父会话 catalog 里解析后再绑定，或先 alflow_list_pending_results 查看绑定状态。',
+              },
+            })
+          }
+          const ticket = await service.bindNodeChild(args.ticketId, args.nodeId, real)
+          if (isMergeNode(ticket, args.nodeId)) allowMergeNodeSession(real)
+          // agent/created 钩子通常已经裁过；这里兜底覆盖「先启动、后绑定」的子代理。
+          await restrictToolsForSession(real, {
+            agents: PlatformServices.agents(host),
+            sessionController: PlatformServices.sessionController(host),
+          }, undefined, nodeAgentTools(ticket, args.nodeId)).catch(() => false)
+          // 子代理会话刚绑上：这张票设了执行模式（plan / 目标）就立刻给它应用上。
+          void syncTicketModes({ service, ctx: host }).catch(() => undefined)
+          // 若负责该节点的角色配置了专属大模型，立即切到对应模型（不可用时自动回退默认模型）。
+          let modelApplied: Awaited<ReturnType<typeof applyRoleModelToSession>> | undefined
+          const roleModel = await service.getRoleModelForNode(ticket, args.nodeId)
+          if (roleModel) {
+            modelApplied = await applyRoleModelToSession({
+              sessionId: real,
+              model: roleModel.model,
+              services: {
+                agents: PlatformServices.agents(host),
+                sessionController: PlatformServices.sessionController(host),
+                modelController: PlatformServices.modelController(host),
+                llm: PlatformServices.llm(host),
+                agentDefaultModel: PlatformServices.agentDefaultModel(host),
+              },
+            }).catch(() => undefined)
+            if (modelApplied && modelApplied.via !== 'cached') {
+              await service
+                .recordModelApplied(ticket.id, args.nodeId, {
+                  roleId: roleModel.role.role,
+                  roleLabel: roleModel.role.label,
+                  sessionId: real,
+                  ok: modelApplied.ok,
+                  applied: modelApplied.applied,
+                  wanted: roleModel.model,
+                  via: modelApplied.via,
+                  fallback: modelApplied.fallback,
+                  error: modelApplied.error,
+                })
+                .catch(() => undefined)
+            }
+          }
+          return json({ ok: true, ticket, sessionId: real, ...(modelApplied ? { modelApplied } : {}) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_result',
+      description:
+        '节点子代理完成后回写 ResultEnvelope。verdict 只在 gate 节点需要（pass/fail）。' +
+        '【P1-4】调用方若是绑定在本票某节点上的子会话，等价于 alflow_record_node_result（source=node）。' +
+        '【权限】只有项目 main 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch；' +
+        '非 main 调用方不能靠 onBehalfOf 冒充代签。' +
+        '【轮次】绑定会话只能回写自己绑定的那一轮：带 round 指到别的轮次 → record_round_mismatch（已归档轮次不允许改写；main 不受此限）。' +
+        '带 sessionId 指向别的会话同样拒绝（sessionId 只能填自己的会话 id 或不填）。' +
+        'main 对独立节点回写必须传 onBehalfOf.round + attestation（≥20 字依据）显式代签，结果标记 main-attested；否则 self_review_not_allowed。' +
+        'QA 节点没有当前 HEAD 的预览时，可传 evidence={kind:"alternative", reason, detail} 以替代证据自结算（仅绑定 QA 会话）。' +
+        'host 已自动结算 goal-complete 的轮次时不要重复调用；只在 gate 缺 verdict、结果有歧义或需要人工修正时用。' +
+        '返回 suggestedNext：pass 走 forward，fail 走 backward（打回边）；真正迁移仍用 alflow_move_ticket。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id' },
+        round: { type: 'integer', description: '第几轮；不传 = 最新一轮。迟到结果建议带上，避免覆盖新一轮' },
+        sessionId: { type: 'string', description: '子会话 id；和 round 二选一，优先 round' },
+        status: { type: 'string', required: true, description: 'completed | failed | blocked' },
+        summary: { type: 'string', required: true, description: '结果摘要，写进活动流和 agentOutput' },
+        verdict: { type: 'string', description: 'gate 判定：pass | fail' },
+        outputs: { type: 'array', items: { type: 'string' }, description: '产出文件路径' },
+        questions: { type: 'array', items: { type: 'string' }, description: '需要用户回答的问题' },
+        rev: { type: 'string', description: 'deploy 节点：部署的 git commit SHA' },
+        branch: { type: 'string', description: 'deploy 节点：部署分支' },
+        evidence: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'QA 证据：{ kind: preview | alternative, reason?: string, detail?: string }；缺省 preview',
+          properties: {
+            kind: { type: 'string', required: true, description: 'preview | alternative' },
+            reason: { type: 'string', description: '预览为何不可用' },
+            detail: { type: 'string', description: '替代验证细节：本机服务地址 / 预览 run id / 测试命令与结果' },
+          },
+        },
+        onBehalfOf: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'main 代签：{ round: number } 指明替哪一轮回写',
+          properties: { round: { type: 'integer', required: true, description: '轮次' } },
+        },
+        attestation: { type: 'string', description: 'main 代签依据（≥20 字），例如「子代理未绑定，依据其最终回复 / 报告文件 X」' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        if (!['completed', 'failed', 'blocked'].includes(args.status)) {
+          return json({ ok: false, error: { code: 'invalid_status', message: 'status 只能是 completed / failed / blocked。' } })
+        }
+        const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? args.verdict : undefined
+        if (args.verdict !== undefined && verdict === undefined) {
+          return json({ ok: false, error: { code: 'invalid_verdict', message: 'verdict 只能是 pass 或 fail。' } })
+        }
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          const { state } = await service.snapshot()
+          const target = state.tickets.find((t) => t.id === args.ticketId)
+          const historical =
+            args.round !== undefined
+              ? target?.nodeHistory?.find((h) => h.nodeId === args.nodeId && h.round === args.round)
+              : undefined
+          const targetSessionId = args.sessionId ?? historical?.sessionId ?? target?.nodeSessions?.[args.nodeId]?.sessionId
+          const usage = await sessionUsage(host, targetSessionId)
+          // P1-4：调用方是绑定在本票节点上的子会话 → 与 alflow_record_node_result 等价（source=node）。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const asNode = !!binding && binding.ticketId === args.ticketId && binding.nodeId === args.nodeId
+          // 审查 R2-1（PRD §3.4）：source=main 只给 main。未绑定 / 匿名、绑定在别的票或别的节点上的会话一律拒绝——
+          // 否则任何拿到本工具的子代理都能结算 gate 轮次并排入 advance 让宿主自动推进，或靠 onBehalfOf 冒充 main 代签。
+          // 被取代（含归档）轮次的会话先按 round_superseded 拒绝（不区分目标节点）。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          if (!asNode && !callerIsMain) return json(recordCallerDenied(binding))
+          // #9 R3-1 / S-1 / SEC-1：绑定会话只能回写自己绑定的那一轮。后续轮次的会话带 round 指回已归档轮次，
+          // 或带 sessionId 指向已归档轮次的会话时，旧实现会改写归档轮次的 verdict / summary / finishedAt
+          // （仅审计面被污染，但审计就不可信了）。两条向量都要拦；服务层 recordResult 另有二道防线。
+          if (asNode && binding && (
+            (args.round !== undefined && args.round !== binding.round) ||
+            (args.sessionId !== undefined && args.sessionId !== actorSessionId)
+          )) {
+            return json({
+              ok: false,
+              error: {
+                code: 'record_round_mismatch',
+                message: `当前会话绑定在第 ${binding.round} 轮，只能回写自己绑定的那一轮（已归档的轮次不允许改写）：` +
+                  (args.round !== undefined && args.round !== binding.round ? `带 round=${args.round} 指到别的轮次；` : '') +
+                  (args.sessionId !== undefined && args.sessionId !== actorSessionId ? '带 sessionId 指向别的会话；' : '') +
+                  '去掉 round / sessionId 即回写自己这一轮。',
+              },
+            })
+          }
+          const evidence = parseEvidence(args.evidence)
+          if (evidence) return json({ ok: false, error: evidence })
+          const r = await service.recordResult(
+            {
+              ticketId: args.ticketId,
+              nodeId: args.nodeId,
+              ...(args.round !== undefined ? { round: args.round } : {}),
+              ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+              status: args.status as 'completed' | 'failed' | 'blocked',
+              summary: args.summary,
+              verdict,
+              outputs: args.outputs,
+              questions: args.questions,
+              rev: args.rev,
+              branch: args.branch,
+              ...(usage ? { usage } : {}),
+              ...(args.evidence?.kind ? { evidence: args.evidence as { kind: 'preview' | 'alternative'; reason?: string; detail?: string } } : {}),
+              ...(args.onBehalfOf ? { onBehalfOf: { round: args.onBehalfOf.round } } : {}),
+              ...(args.attestation ? { attestation: args.attestation } : {}),
+            },
+            {
+              source: asNode ? 'node' : 'main',
+              actorSessionId,
+            },
+          )
+          return json(options.hostRunsWorkQueue
+            ? {
+                ok: true,
+                ...r,
+                hostQueued: true,
+                note: '宿主已将下一步推进或人工决策写入持久工作项；不要再重复调用 alflow_move_ticket。',
+              }
+            : { ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_node_result',
+      description:
+        '节点完成后回写本轮结果（与 alflow_record_result 完全等价）：绑定在本票节点上的子会话按节点签名回写（resultSource=node）。' +
+        '【权限】只有项目 main 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch。' +
+        '【轮次】绑定会话只能回写自己绑定的那一轮：带 round 指到别的轮次 → record_round_mismatch（已归档轮次不允许改写；main 不受此限）。' +
+        '带 sessionId 指向别的会话同样拒绝（sessionId 只能填自己的会话 id 或不填）。' +
+        '关键 / 独立节点必须由该节点自己的子会话回写；main 不能冒充子代理签名——子代理确实无法回写时，' +
+        'main 可传 onBehalfOf.round + attestation（≥20 字依据）显式代签，结果标记 main-attested 并在活动流前缀 [代签]；不带则 self_review_not_allowed。' +
+        '被取代（superseded）轮次的会话回写会被拒绝（round_superseded）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id' },
+        round: { type: 'integer', description: '第几轮；不传 = 最新一轮' },
+        sessionId: { type: 'string', description: '子会话 id；和 round 二选一' },
+        status: { type: 'string', required: true, description: 'completed | failed | blocked' },
+        summary: { type: 'string', required: true, description: '结果摘要' },
+        verdict: { type: 'string', description: 'gate / review / qa 判定：pass | fail' },
+        outputs: { type: 'array', items: { type: 'string' }, description: '产出文件路径' },
+        questions: { type: 'array', items: { type: 'string' }, description: '需要用户回答的问题' },
+        rev: { type: 'string', description: 'deploy 节点：部署的 git commit SHA' },
+        branch: { type: 'string', description: 'deploy 节点：部署分支' },
+        evidence: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'QA 证据（P0-2）：{ kind: preview | alternative, reason?: string, detail?: string }，缺省 preview；预览不可用但已真实跑过替代验证时传 alternative 并写明 reason / detail',
+          properties: {
+            kind: { type: 'string', required: true, description: 'preview | alternative' },
+            reason: { type: 'string', description: '预览为何不可用' },
+            detail: { type: 'string', description: '替代验证细节：本机服务地址 / 预览 run id / 测试命令与结果' },
+          },
+        },
+        onBehalfOf: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'main 代签（P1-4）：{ round: number } 指明替哪一轮回写',
+          properties: { round: { type: 'integer', required: true, description: '轮次' } },
+        },
+        attestation: { type: 'string', description: 'main 代签依据（≥20 字），例如「子代理未绑定，依据其最终回复 / 报告文件 X」' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        if (!['completed', 'failed', 'blocked'].includes(args.status)) {
+          return json({ ok: false, error: { code: 'invalid_status', message: 'status 只能是 completed / failed / blocked。' } })
+        }
+        const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? args.verdict : undefined
+        if (args.verdict !== undefined && verdict === undefined) {
+          return json({ ok: false, error: { code: 'invalid_verdict', message: 'verdict 只能是 pass 或 fail。' } })
+        }
+        const evidenceError = parseEvidence(args.evidence)
+        if (evidenceError) return json({ ok: false, error: evidenceError })
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          const usage = await sessionUsage(host, actorSessionId)
+          // P1-4：与 alflow_record_result 完全对称——绑定在本票节点上的子会话按 source=node；
+          // main 调用按 source=main（独立节点需 onBehalfOf + attestation 显式代签）。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const asNode = !!binding && binding.ticketId === args.ticketId && binding.nodeId === args.nodeId
+          // 审查 R2-1（PRD §3.4）：与 alflow_record_result 同一判定——source=main 只给 main，
+          // 未绑定 / 匿名、绑定在别的票或别的节点上的会话一律拒绝；被取代轮次先按 round_superseded 拒绝。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          if (!asNode && !callerIsMain) return json(recordCallerDenied(binding))
+          // #9 R3-1 / S-1 / SEC-1：与 alflow_record_result 同一判定——绑定会话不能改写别的（已归档）轮次，
+          // round 与 sessionId 两条向量都拦。
+          if (asNode && binding && (
+            (args.round !== undefined && args.round !== binding.round) ||
+            (args.sessionId !== undefined && args.sessionId !== actorSessionId)
+          )) {
+            return json({
+              ok: false,
+              error: {
+                code: 'record_round_mismatch',
+                message: `当前会话绑定在第 ${binding.round} 轮，只能回写自己绑定的那一轮（已归档的轮次不允许改写）：` +
+                  (args.round !== undefined && args.round !== binding.round ? `带 round=${args.round} 指到别的轮次；` : '') +
+                  (args.sessionId !== undefined && args.sessionId !== actorSessionId ? '带 sessionId 指向别的会话；' : '') +
+                  '去掉 round / sessionId 即回写自己这一轮。',
+              },
+            })
+          }
+          const r = await service.recordResult(
+            {
+              ticketId: args.ticketId,
+              nodeId: args.nodeId,
+              ...(args.round !== undefined ? { round: args.round } : {}),
+              ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+              status: args.status as 'completed' | 'failed' | 'blocked',
+              summary: args.summary,
+              verdict,
+              outputs: args.outputs,
+              questions: args.questions,
+              rev: args.rev,
+              branch: args.branch,
+              ...(usage ? { usage } : {}),
+              ...(args.evidence?.kind ? { evidence: args.evidence as { kind: 'preview' | 'alternative'; reason?: string; detail?: string } } : {}),
+              ...(args.onBehalfOf ? { onBehalfOf: { round: args.onBehalfOf.round } } : {}),
+              ...(args.attestation ? { attestation: args.attestation } : {}),
+            },
+            { source: asNode ? 'node' : 'main', actorSessionId },
+          )
+          return json(options.hostRunsWorkQueue
+            ? {
+                ok: true,
+                ...r,
+                hostQueued: true,
+                note: '宿主已接管后续推进；本节点无需再调用 alflow_move_ticket。',
+              }
+            : { ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_commit_worktree',
+      description:
+        'P0-3 宿主代提交：把本票 worktree 里的改动提交到任务分支并返回完整 commit SHA。' +
+        '节点子代理的沙箱以 worktree 为根、gitdir 在主仓，直接 git commit 会 index.lock EPERM；改完代码一律用本工具提交。' +
+        'paths 缺省 = 全部已跟踪改动 + 未忽略的新文件；疑似密钥文件（.env* / *.pem / *.key / id_rsa* 等）必须显式列入 paths 才会提交（密钥文件的纯删除不受限）。' +
+        '默认模式不会把嵌套 Git 仓库按 gitlink（160000）提交：遇到会拒绝并把它移出暂存区（nested_repo_gitlink），请写进主仓库 info/exclude 或在 paths 里显式列出。' +
+        '不 push、不 amend；进行中的 merge / rebase / cherry-pick 会被拒绝——唯一例外：父任务集成冲突（子任务分支并入父分支时冲突，宿主留置了冲突 merge）' +
+        '由你在父任务冲突所在仓库的 worktree 改好文件后，用本工具 concludeMerge=true 收尾（按 integration.conflict.repositoryId 定位仓库，多仓库冲突按 integration 提示补 repositoryId；' +
+        '校验 MERGE_HEAD 指向登记的子分支、冲突文件没有残留冲突标记、没有密钥 / 嵌套仓库被卷入），宿主继续集成剩余子分支并重算自动推进。' +
+        '多仓库任务用 repositoryId 指定仓库（缺省 primary）。父任务普通提交成功后宿主会顺带重算一次子任务集成 / 自动推进。' +
+        '只有项目 main 会话或绑定在本票节点上的子会话可以提交。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id（用任务信封里的 ticketId）' },
+        message: { type: 'string', required: true, description: '提交说明（遵循仓库约定，如 feat/fix(scope): message）' },
+        paths: { type: 'array', items: { type: 'string' }, description: '只提交这些路径（相对 worktree）；缺省提交全部改动' },
+        repositoryId: { type: 'string', description: '多仓库任务的仓库 id；缺省 primary（主仓库）。concludeMerge 时可省略（按 integration.conflict 登记的仓库收尾），显式传入则必须与登记一致' },
+        concludeMerge: { type: 'boolean', description: '父任务集成冲突收尾：本票 integration.status=conflict 且已在冲突所在仓库的父任务 worktree 解决冲突时传 true；其它场景不要传' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          // P1-5 / 审查 F2：被取代（含归档）轮次的会话不能再写。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          // 审查 F4（PRD §3.4）：只有 main 或绑定在本票节点上的子会话可以提交；
+          // 未绑定会话、绑定在别的票上的会话一律拒绝，不能对任意票提交。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          if (!callerIsMain && binding?.ticketId !== args.ticketId) {
+            return json({
+              ok: false,
+              error: binding
+                ? { code: 'commit_ticket_mismatch', message: '当前会话绑定在另一张票的节点上，只能提交那张票的 worktree。' }
+                : {
+                    code: 'commit_actor_unbound',
+                    message: '只有项目 main 会话或绑定在本票节点上的子会话才能提交本票 worktree；当前会话未绑定到本票节点，不能提交。',
+                  },
+            })
+          }
+          const r = await service.commitWorktree(args.ticketId, {
+            message: args.message,
+            ...(args.paths?.length ? { paths: args.paths } : {}),
+            ...(args.repositoryId ? { repositoryId: args.repositoryId } : {}),
+            ...(args.concludeMerge === true ? { concludeMerge: true } : {}),
+            actor: callerIsMain ? 'main' : (binding?.agentName ?? 'main'),
+            actorSessionId,
+          })
+          return json({
+            ok: true,
+            repositoryId: r.repositoryId,
+            branch: r.branch,
+            commit: r.commit,
+            files: r.files,
+            pushed: false as const,
+            activity: r.activity,
+            note: args.concludeMerge === true
+              ? `集成冲突已收尾：${r.repositoryId === 'primary' ? '主仓库' : `仓库 ${r.repositoryId}`} ${r.branch} ${r.commit.slice(0, 12)}（${r.files} 个文件）；宿主继续集成剩余子分支并重算父任务自动推进。`
+              : `已提交到 ${r.branch}（${r.files} 个文件）；未 push，合并由流程的代码合并节点完成。`,
+          })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_read_node_session',
+      description: '回放某个节点子代理的会话历史（最近的模型表层），用于查看它做了什么、产出是什么。同一节点被再次派发（重试 / 打回重做）后，之前每一轮都保留，传 round 可以回看。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id' },
+        round: { type: 'integer', description: '第几轮（从 1 起）；不传读最新一轮' },
+        limit: { type: 'integer', description: '最多返回多少条消息，默认 20' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const query = PlatformServices.sessionQuery(host)
+          if (!query) return serviceUnavailable('sessionQuery')
+          const subagents = PlatformServices.subagents(host)
+          const wantRound = typeof args.round === 'number' ? args.round : undefined
+          let { state } = await service.snapshot()
+          let ticket = state.tickets.find((t) => t.id === args.ticketId)
+          const pick = () => {
+            const latest = ticket?.nodeSessions?.[args.nodeId]
+            if (wantRound === undefined || wantRound === latest?.round) return latest
+            return ticket?.nodeHistory?.find((h) => h.nodeId === args.nodeId && h.round === wantRound)
+          }
+          let ref = pick()
+          if (!ref?.sessionId && wantRound !== undefined && ticket) {
+            const target = ticket
+            await backfillRounds({
+              ticket: target,
+              activities: state.activities.filter((a) => a.ticketId === target.id),
+              sources: { query, subagents },
+              taken: knownSessionIds(state.tickets),
+              remember: (round) => service.rememberNodeRound(target.id, round),
+            })
+            state = (await service.snapshot()).state
+            ticket = state.tickets.find((t) => t.id === args.ticketId)
+            ref = pick()
+          }
+          if (!ref?.sessionId) {
+            return json({
+              ok: false,
+              error: {
+                code: 'no_child_session',
+                message: wantRound === undefined ? '该节点还没有绑定子代理会话。' : `第 ${wantRound} 轮的会话记录找不到了。`,
+              },
+            })
+          }
+          const r = await readChildSurface({ child: ref.sessionId, parentSessionId: ticket?.sessionId, query, subagents })
+          if (r.resolvedFromLabel && ref === ticket?.nodeSessions?.[args.nodeId]) await service.bindNodeChild(args.ticketId, args.nodeId, r.sessionId)
+          const limit = Math.min(200, Math.max(1, Math.floor(args.limit ?? 20)))
+          return json({
+            ok: true,
+            nodeId: args.nodeId,
+            round: ref.round,
+            agentName: ref.agentName,
+            sessionId: r.sessionId,
+            limit,
+            surface: limitSurface(r.surface, limit),
+          })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_interrupt_node',
+      description: '中断某个节点正在运行的子代理（任务状态不变）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        nodeId: { type: 'string', required: true, description: '节点 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const { state } = await service.snapshot()
+          const ticket = state.tickets.find((t) => t.id === args.ticketId)
+          const ref = ticket?.nodeSessions?.[args.nodeId]
+          if (!ref?.sessionId) return json({ ok: false, error: { code: 'no_child_session', message: '该节点还没有绑定子代理会话。' } })
+          if (!ticket) return json({ ok: false, error: { code: 'ticket_not_found', message: '任务不存在。' } })
+          if (!ticket.sessionId) return json({ ok: false, error: { code: 'no_orchestrator', message: '任务还没有编排会话。' } })
+          const subagents = PlatformServices.subagents(host)
+          // 短 label 调 interruptByParent 会返回 admitted:true 但实际不中断，必须换成真实 sessionId。
+          const query = PlatformServices.sessionQuery(host)
+          const real = (await resolveChildByCatalog(ref.sessionId, ticket.sessionId, { subagents, query })) ?? ref.sessionId
+          if (real !== ref.sessionId) await service.bindNodeChild(args.ticketId, args.nodeId, real)
+          if (!subagents) return serviceUnavailable('subagents')
+          const receipt = interruptChild(subagents, real, ticket.sessionId)
+          return json({ ok: true, nodeId: args.nodeId, sessionId: real, receipt: receipt ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── M5：worktree ──
+  // ── 回复任务 / 执行模式（main 专属）──
+  tools.register(
+    defineTool({
+      name: 'alflow_reply_ticket',
+      description:
+        '把用户的话投递给正在执行的任务。target=ticket 投到任务编排会话（本会话），target=node 投到某个节点最新一轮的子代理。' +
+        '默认按会话状态选投递方式：运行中插到最近的一步（steer），空闲 / 已结束作为下一轮（queue）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        text: { type: 'string', required: true, description: '要投递的原话，不要改写' },
+        target: { type: 'string', description: 'ticket（默认，任务编排会话）| node（节点子代理）' },
+        nodeId: { type: 'string', description: 'target=node 时必填：节点 id' },
+        delivery: { type: 'string', description: 'steer（插到最近一步）| queue（作为下一轮）；不传按会话状态自动选' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const target = args.target === 'node' ? 'node' : 'ticket'
+          const delivery = args.delivery === 'steer' || args.delivery === 'queue' ? args.delivery : undefined
+          const result = await replyToTicket(
+            { service, ctx: host },
+            {
+              ticketId: args.ticketId,
+              text: args.text,
+              target,
+              ...(args.nodeId ? { nodeId: args.nodeId } : {}),
+              ...(delivery ? { delivery } : {}),
+            },
+          )
+          return json({ ok: true, sessionId: result.sessionId, method: result.method, via: result.via, ...(result.messageId ? { messageId: result.messageId } : {}) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_ticket_mode',
+      description:
+        '由 main 根据任务上下文显式选择执行模式；系统不会按节点标题、名称、action 或角色自动猜。' +
+        'default = 不强制平台模式；plan = 平台 /plan；goal = 平台目标模式，空闲时自动续行。' +
+        'plan 需要交互式退出能力，自治子代理可能无法完成 exit_plan_mode；选择前请结合会话能力判断。' +
+        'goal 模式应由 main 明确提供 objective，系统不再拼固定目标。' +
+        '设置后对仍在运行的节点会话立即应用，之后的派发沿用，直到 main 再次显式修改。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        mode: { type: 'string', required: true, description: 'default | plan | goal' },
+        objective: { type: 'string', description: 'mode=goal 时由 main 写的目标（goal 必填）；其它模式不要传' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        if (!['default', 'plan', 'goal'].includes(args.mode)) {
+          return json({ ok: false, error: { code: 'invalid_mode', message: 'mode 只能是 default / plan / goal。' } })
+        }
+        try {
+          const r = await setModeAndApply({ service, ctx: host }, {
+            ticketId: args.ticketId,
+            mode: args.mode as 'default' | 'plan' | 'goal',
+            actor: 'main',
+            ...(args.objective ? { objective: args.objective } : {}),
+          })
+          return json({
+            ok: true,
+            execMode: r.ticket.execMode ?? 'default',
+            applied: r.applied.map((a) => ({ sessionId: a.sessionId, nodeId: a.nodeId ?? null, ok: a.application.ok, result: a.application.result, ...(a.application.error ? { error: a.application.error } : {}) })),
+          })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_project_repo',
+      description:
+        '给项目绑定本地仓库路径、唯一主干分支（默认 main）和可选的 worktree 存储根目录。' +
+        'worktreesRoot 必须是绝对路径；留空恢复 Workbench 默认目录。绑定后任务才能准备 worktree 与合并推送。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        repoPath: { type: 'string', required: true, description: '仓库绝对路径' },
+        worktreesRoot: { type: 'string', description: '该项目 linked worktree 的绝对存储根目录；空字符串恢复默认' },
+        baseBranch: { type: 'string', description: '项目唯一主干分支（默认 main）' },
+        releaseBranch: { type: 'string', description: '兼容字段，与 baseBranch 保持一致（默认 main）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const project = await service.updateProject({
+            id: args.projectId,
+            repoPath: args.repoPath,
+            ...(args.worktreesRoot !== undefined ? { worktreesRoot: args.worktreesRoot } : {}),
+            baseBranch: args.baseBranch,
+            releaseBranch: args.releaseBranch,
+          })
+          return json({ ok: true, project })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_prepare_worktree',
+      description:
+        '为任务准备 worktree（分支 alflow/t-<编号>，幂等复用）。返回 ticket.worktree.path，节点子代理的 cwd 应设为它；' +
+        'TaskEnvelope.outputContract.dir 会自动带上。项目配了环境初始化命令时，必须先把命令列给用户确认，用户同意后传 confirmSetup=true；' +
+        '不传会返回 setup_confirmation_required。不要通过改项目配置来绕过这个确认。' +
+        '【开发前准备】默认 syncBase=true：系统会 fetch origin 的基线分支（只读远程，不改用户本地分支），任务 worktree 从远程最新 commit 创建；' +
+        '没有 origin / fetch 失败 / 远程没有该分支时自动回退本地基线，并在返回里给 baseSource 与 syncWarning。' +
+        '用户明确说「用本地」「离线」「不要动远程」时才传 syncBase=false。准备完成后必须看 baseSource / syncWarning / setup 结果，' +
+        '基线或环境没准备好不要开始写代码；setup 失败时先修环境，不要绕过。' +
+        '【P1-7 多仓库】项目登记了关联仓库时，会为每个仓库建同票分支的 worktree（默认嵌套在主 worktree 的 <mountPath> 下，已写入 info/exclude），' +
+        '返回 repositories[] 逐仓库给出 path / branch / base / baseSource / syncWarning；子代理改子仓库代码后用 alflow_commit_worktree(repositoryId) 提交。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        confirmSetup: { type: 'boolean', description: '用户已同意执行项目的环境初始化命令时传 true' },
+        syncBase: { type: 'boolean', description: '是否先从 origin 拉基线（默认 true）；用户要求本地 / 离线时传 false' },
+        allowStaleBase: { type: 'boolean', description: 'origin 基线落后本地时仍创建 worktree；默认 false（会 base_branch_stale 拒绝）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.prepareWorktree(args.ticketId, options.worktreesRoot, {
+            confirmSetup: args.confirmSetup === true,
+            syncBase: args.syncBase !== false,
+            allowStaleBase: args.allowStaleBase === true,
+          })
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── M6：合并（精简版） ──
+  tools.register(
+    defineTool({
+      name: 'alflow_merge_check',
+      description:
+        '合并前置检查（只读）：任务是否在代码合并节点或 done、主干与 worktree 是否干净、是否落后 origin/main、预演是否冲突。' +
+        '返回 ok / reasons / commits / diffStat / conflictFiles；P1-7 多仓库任务另返回 repositories[] 逐仓库结果（主仓库 id=primary）。' +
+        '【父任务】返回 children[]：每个子任务的状态 / 分支 / 是否已并入父分支（contained）/ 是否已在主干（onMain）/ QA 结论 / worktree 是否有改动 /' +
+        '与父分支的 merge-tree 预演冲突文件（conflictFiles，同时汇入 warnings）；已登记的集成冲突标在对应子任务的 conflictRepositoryId（收尾时传该 repositoryId）。' +
+        '子任务未全部完成 / 集成冲突 / 待集成时只在 reasons 里给出对应文案（不抛错；integration_conflict / integration_not_ready 由 alflow_merge 阶段一抛出）。不要求父任务已在合并节点即可看子任务预演。' +
+        '【子任务】对子任务调用一律拒绝 subtask_merge_via_parent：子任务分支先并入父任务分支，再随父任务一起合入主干，请在父任务上调用。' +
+        '合并前必须先调用并把结果给用户确认。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.mergeCheck(args.ticketId)
+          return json({ ok: r.ok, result: r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_merge',
+      description:
+        '把任务分支合入项目主干（默认 --no-ff）并在有 origin 时自动 push 到 origin/<main>。会先打备份 ref refs/alflow/pre-merge/t-<n>-<ts>；' +
+        '冲突或 push 失败立即回滚。支持在代码合并节点或 done 调用，调用前优先用 alflow_merge_check 看清条件；' +
+        'main 已根据用户诉求决定合并时，可用 overrideReason 覆盖验收 / 预览 / 测试 / 流程位置等策略理由，但真实 git 合并失败仍会回滚。' +
+        '【父任务两阶段】先把尚未包含的子任务分支并入父任务分支（正常为空操作；冲突 → 整体失败 integration_conflict，主干不变），' +
+        '再把父分支合入主干：一个合并提交、一个回滚点，mergedRev 只记在父任务；返回 integration: { merged, skipped }。' +
+        '合并节点子代理提示：父任务合并前在父分支重跑构建 / 测试；HEAD 变化会使验收失效，需重新验收。' +
+        '【子任务】对子任务调用一律拒绝 subtask_merge_via_parent（附父任务 id）：请在父任务上合并。' +
+        '【P1-7 多仓库】按仓库顺序逐个合并（主仓库优先），每个仓库各自记 mergedRev / backupRef；第 k 个仓库冲突即停止，前面已合并的不回滚，返回 repositories[] 逐仓库状态。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        mode: { type: 'string', description: 'no-ff（默认）| squash' },
+        force: { type: 'boolean', description: '带警告合并（behind/预演冲突）；硬阻塞仍会拒绝。默认 false' },
+        overrideReason: { type: 'string', description: '仅 main：代表用户覆盖合并前置策略时填写，说明用户要求、判断依据和影响；真实 git 冲突 / push 失败仍不可绕过。' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        if (args.mode !== undefined && args.mode !== 'no-ff' && args.mode !== 'squash') {
+          return json({ ok: false, error: { code: 'invalid_mode', message: 'mode 只能是 no-ff 或 squash。' } })
+        }
+        const caller = sessionIdOf(exec)
+        if (args.overrideReason && caller && !mainSessions.has(caller)) {
+          return { ok: false, error: { code: 'main_override_forbidden', message: '只有 main 可以使用 overrideReason 覆盖合并策略。' } }
+        }
+        const ticketId = args.ticketId as string
+        let effect: { id: string } | undefined
+        try {
+          const r = await service.merge(args.ticketId, (args.mode as 'no-ff' | 'squash' | undefined) ?? 'no-ff', {
+            force: args.force === true,
+            ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
+          })
+          const unfinished = r.repositories.filter((repo) => !repo.merged)
+          return json({
+            ok: r.merged,
+            ...r,
+            ...(r.partial
+              ? { note: `只合并了部分仓库（${r.repositories.filter((repo) => repo.merged).map((repo) => repo.name).join('、')}）；未完成：${unfinished.map((repo) => `${repo.name}（${repo.summary}）`).join('；')}。前面已合并的不回滚，处理后重试剩余仓库。` }
+              : {}),
+          })
+        } catch (error) {
+          // 如果已经拿到 grant，异常可能是 merge 回滚后仍明确失败；service.merge 的契约是冲突/push 失败会回滚，
+          // 因此这里记录 failed 证据。进程崩溃时由同步引擎启动恢复逻辑改记 unknown。
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_merge_abort',
+      description:
+        '把主仓回滚到该任务最近一次合并的备份 ref（git reset --hard）。不可逆，调用前必须经用户明确确认。' +
+        '父任务的回滚点包含全部子任务分支（一次回滚整个交付单元）；对子任务调用拒绝 subtask_merge_via_parent。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        let effect: { id: string } | undefined
+        try {
+          const r = await service.mergeAbort(args.ticketId)
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_merge',
+      description:
+        '补录一次手工合并：把实际合入主干的 commit 记录到票上（写 mergedAt / mergedRev）。' +
+        '用于 agent 没走 alflow_merge、直接 git merge 的情况；会校验 commit 在主干上且包含任务分支 tip（父任务还必须包含全部子任务分支，缺一条拒绝 merge_missing_child_commit），不包含则拒绝。' +
+        '对子任务调用拒绝 subtask_merge_via_parent：子任务不写 mergedRev，请在父任务上补录。' +
+        '合并节点子代理也可以调用；正常合并仍优先用 alflow_merge_check → alflow_merge。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        commit: { type: 'string', required: true, description: '实际合入主干的 commit SHA（merge commit 或包含任务分支的提交）' },
+        summary: { type: 'string', description: '合并说明（可选）' },
+        repositoryId: { type: 'string', description: 'P1-7：补录哪个仓库的合并（缺省 primary 主仓库；关联仓库填 ProjectRepositoryBinding.id）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.recordMerge(args.ticketId, args.commit, args.summary, args.repositoryId)
+          return json({ ok: true, ticket })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── M9：workflow 编辑 ──
+  tools.register(
+    defineTool({
+      name: 'alflow_list_roles',
+      description: '列出角色（内置 + 自定义），可按 projectTypeId 筛选。建票 / 编辑流程节点时 assigneeRole 必须从这里取，不要手写。',
+      parameters: {
+        projectTypeId: { type: 'string', description: '项目类型 id，如 software-development' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const roles = await service.listRoles(args.projectTypeId)
+        return json({
+          ok: true,
+          roles: roles.map((r) => ({
+            role: r.role,
+            label: r.label,
+            description: r.description,
+            projectTypeId: r.projectTypeId,
+            isSystem: r.isSystem,
+            aliases: r.aliases,
+            permissions: r.permissions,
+            ...(r.model ? { model: r.model } : {}),
+          })),
+        })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_create_role',
+      description: '创建一个新的自定义角色（持久化到 roles/user.json），可用于 workflow 节点的 assigneeRole。',
+      parameters: {
+        role: { type: 'string', description: '角色 id（小写字母/数字/下划线/短横线，如 ui_designer；留空按 label 生成）' },
+        label: { type: 'string', required: true, description: '角色显示名，如「UI 设计师」' },
+        projectTypeId: { type: 'string', description: '所属项目类型 id，默认 software-development' },
+        description: { type: 'string', description: '职责简述' },
+        aliases: { type: 'array', items: { type: 'string' }, description: '别名列表，如 ["ui", "ux"]' },
+        systemPrompt: { type: 'string', required: true, description: '该角色的职责说明、工作标准与产出要求' },
+        permissions: { type: 'array', items: { type: 'string' }, description: '权限标签列表（可选）' },
+        provider: { type: 'string', description: '可选：专属大模型 provider id（需同时提供 model）' },
+        model: { type: 'string', description: '可选：专属大模型 model id（需同时提供 provider）' },
+        effort: { type: 'string', description: '可选：专属大模型思考档位（如 low / high / max）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const model =
+            args.provider && args.model
+              ? { provider: String(args.provider), model: String(args.model), ...(args.effort ? { effort: String(args.effort) } : {}) }
+              : undefined
+          const created = await service.createRole({
+            ...(args.role ? { role: String(args.role) } : {}),
+            label: String(args.label ?? ''),
+            projectTypeId: String(args.projectTypeId || 'software-development'),
+            ...(args.description !== undefined ? { description: String(args.description) } : {}),
+            ...(Array.isArray(args.aliases) ? { aliases: args.aliases.map(String) } : {}),
+            systemPrompt: String(args.systemPrompt ?? ''),
+            ...(Array.isArray(args.permissions) ? { permissions: args.permissions.map(String) } : {}),
+            ...(model ? { model } : {}),
+          })
+          await options.onRolesChanged?.()
+          return json({ ok: true, role: created })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_update_role',
+      description: '更新一个自定义角色的属性（内置角色不可改属性，但可用 alflow_set_role_model 配模型）。',
+      parameters: {
+        id: { type: 'string', required: true, description: '角色 id' },
+        label: { type: 'string', description: '新的显示名' },
+        description: { type: 'string', description: '新的职责简述' },
+        aliases: { type: 'array', items: { type: 'string' }, description: '新的别名列表' },
+        systemPrompt: { type: 'string', description: '新的角色提示词' },
+        permissions: { type: 'array', items: { type: 'string' }, description: '新的权限列表' },
+        projectTypeId: { type: 'string', description: '新的项目类型 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const updated = await service.updateRole(String(args.id ?? ''), {
+            ...(args.label !== undefined ? { label: String(args.label) } : {}),
+            ...(args.description !== undefined ? { description: String(args.description) } : {}),
+            ...(Array.isArray(args.aliases) ? { aliases: args.aliases.map(String) } : {}),
+            ...(args.systemPrompt !== undefined ? { systemPrompt: String(args.systemPrompt) } : {}),
+            ...(Array.isArray(args.permissions) ? { permissions: args.permissions.map(String) } : {}),
+            ...(args.projectTypeId !== undefined ? { projectTypeId: String(args.projectTypeId) } : {}),
+          })
+          await options.onRolesChanged?.()
+          return json({ ok: true, role: updated })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_delete_role',
+      description: '删除一个自定义角色（内置角色不可删除）。',
+      parameters: {
+        id: { type: 'string', required: true, description: '角色 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          await service.deleteRole(String(args.id ?? ''))
+          await options.onRolesChanged?.()
+          return json({ ok: true, deleted: String(args.id ?? '') })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_role_model',
+      description: '给任意角色（含内置与自定义角色）配置或清空专属大模型；clear=true 时恢复跟随 DSH 默认模型。',
+      parameters: {
+        id: { type: 'string', required: true, description: '角色 id，如 ui_designer / developer' },
+        provider: { type: 'string', description: '模型提供方 id（如 deepseek-official / glm）' },
+        model: { type: 'string', description: '模型 id（如 deepseek-flash / deepseek-v4-pro）' },
+        effort: { type: 'string', description: '可选：思考档位（如 low / high / max）' },
+        clear: { type: 'boolean', description: 'true 时清空该角色的模型配置，恢复跟随默认' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const updated = await service.setRoleModel(
+            String(args.id ?? ''),
+            args.clear === true
+              ? null
+              : {
+                  provider: String(args.provider ?? ''),
+                  model: String(args.model ?? ''),
+                  ...(args.effort ? { effort: String(args.effort) } : {}),
+                },
+          )
+          return json({ ok: true, role: updated })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_get_workflow',
+      description: '查看流程模板（节点、边、规则、revision）。不传 workflowId 时列出全部；编辑前先调用它拿到最新定义。',
+      parameters: {
+        workflowId: { type: 'string', description: '模板 id，如 software-dev-standard' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const { state } = await service.snapshot()
+        if (!args.workflowId) {
+          return json({
+            ok: true,
+            workflows: state.workflows.map((w) => ({ templateId: w.templateId, name: w.name, revision: w.revision ?? 1, steps: w.steps.length, edges: w.edges.length })),
+          })
+        }
+        const w = state.workflows.find((x) => x.templateId === args.workflowId)
+        if (!w) return json({ ok: false, error: { code: 'workflow_not_found', message: `模板不存在：${args.workflowId}` } })
+        return json({ ok: true, workflow: w })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_edit_workflow',
+      description:
+        '编辑流程模板。operations 按顺序原子应用，任一非法整批拒绝；成功 revision+1。' +
+        '操作：add_step(name, after, color, assigneeRole, gate) / rename_step(step_id, name) / update_step(step_id, fields) / ' +
+        'remove_step(step_id) / add_edge(from, to, rules, label, kind) / update_edge(from, to, rules, label, kind) / remove_edge(from, to) / rename_workflow(name)。' +
+        'set_completion_modes(modes) 整体替换完成方式声明（[{ id, name, requiresVersion? }]；传空数组 = 不接受完成方式）。' +
+        'remove_step 遇到有任务停在该节点时默认 409（step_in_use）；用户确认后传 force=true，任务转为待映射。',
+      parameters: {
+        workflowId: { type: 'string', required: true, description: '模板 id' },
+        operations: { type: 'array', items: { type: 'json' }, required: true, description: '操作数组' },
+        force: { type: 'boolean', description: '允许删除有任务停留的节点（转为待映射）' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        if (!Array.isArray(args.operations) || args.operations.length === 0) {
+          return json({ ok: false, error: { code: 'empty_operations', message: 'operations 不能为空。' } })
+        }
+        try {
+          const r = await service.editWorkflow(args.workflowId, args.operations as WorkflowOperation[], { force: args.force === true })
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_import_workflow',
+      description:
+        '新建 / 导入流程模板（唯一入口）。传完整定义：templateId（可省，省了自动生成）、name、version、steps、edges，' +
+        '可选 completionModes 声明完成方式（[{ id, name, requiresVersion? }]，如 [{ id: "released", name: "已上线", requiresVersion: true }]）。' +
+        '导入前校验：节点非空、id 唯一、边不悬空、入口存在、所有节点从入口可达、完成方式 id 唯一；不合法直接拒绝。' +
+        'templateId 已存在时默认拒绝（workflow_exists）；确认整体覆盖传 overwrite: true（revision +1，返回值 message 写明 revision 变化）。' +
+        '内置模板（随包 seed 的 software-dev-standard / simple-kanban）一律禁止覆盖（workflow_builtin_protected），要改用 alflow_edit_workflow。' +
+        '覆盖只换模板定义，已建好的票仍用旧快照。' +
+        '导入边界：字段类型不对 → invalid_workflow（message 列出具体字段）；steps ≤ 200、edges ≤ 1000、整份 JSON ≤ 1 MiB，超限 → workflow_too_large。' +
+        '任意层级出现 __proto__ / constructor / prototype 键一律拒绝（invalid_workflow）。' +
+        '传 projectId 时顺便把模板登记到项目（setDefault=true 同时设为项目默认流程）；不传只建模板。' +
+        '【权限】调用会话必须是某个项目的 main 会话或绑定了某张任务的编排会话（workflow_caller_not_orchestrator / workflow_caller_unidentified）；' +
+        '带 projectId 时还必须是该项目的 main 或绑定了该项目某张任务的会话（workflow_caller_project_mismatch）。覆盖导入写的项目活动会记来源。',
+      parameters: {
+        workflow: {
+          type: 'json',
+          required: true,
+          description: '模板定义：{ templateId?, name, description?, version?, steps: [...], edges: [...], completionModes? }',
+        },
+        projectId: { type: 'string', description: '可选：把导入的模板登记到该项目' },
+        setDefault: { type: 'boolean', description: '配合 projectId：同时设为项目默认流程' },
+        overwrite: { type: 'boolean', description: 'templateId 已存在时整体覆盖（revision +1）；不传 = 撞 id 直接拒绝' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        const raw = args.workflow
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          return json({ ok: false, error: { code: 'invalid_workflow', message: 'workflow 必须是模板定义对象。' } })
+        }
+        const source = raw as Record<string, unknown>
+        // 只取模板字段、不做类型转换：类型与上限统一由 importWorkflow 的导入边界判定，避免 String() 造出 "[object Object]"。
+        const def = {
+          ...(source.templateId !== undefined ? { templateId: source.templateId } : {}),
+          name: source.name,
+          ...(source.description !== undefined ? { description: source.description } : {}),
+          ...(source.version !== undefined ? { version: source.version } : {}),
+          steps: source.steps,
+          ...(source.edges !== undefined ? { edges: source.edges } : {}),
+          ...(source.completionModes !== undefined ? { completionModes: source.completionModes } : {}),
+        } as unknown as Parameters<WorkbenchService['importWorkflow']>[0]
+        try {
+          service.assertCallerIdentified(actorSessionId, 'import')
+          const result = await service.importWorkflow(def, { overwrite: args.overwrite === true, actorSessionId })
+          if (!args.projectId) return json({ ...result, ok: true })
+          const { state } = await service.snapshot()
+          const project = state.projects.find((p) => p.id === args.projectId)
+          if (!project) return json({ ok: false, error: { code: 'project_not_found', message: `项目不存在：${args.projectId}` } })
+          const workflowIds = [...new Set([...(project.workflowIds ?? []), result.templateId])]
+          const updated = await service.setProjectWorkflows({
+            projectId: project.id,
+            workflowIds,
+            ...(args.setDefault === true ? { defaultWorkflowId: result.templateId } : {}),
+            actor: 'main',
+            actorSessionId,
+          })
+          return json({ ...result, ok: true, project: { id: updated.id, defaultWorkflowId: updated.defaultWorkflowId, workflowIds: updated.workflowIds } })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_project_workflows',
+      description:
+        '登记 / 调整项目允许的流程（项目多流程）。workflowIds 是完整替换；项目默认流程始终隐含在允许集合里。' +
+        '传 defaultWorkflowId 就把项目默认流程换成它（不在列表里会自动加进去）。' +
+        '列表里的模板必须已经存在（先 alflow_import_workflow）。' +
+        '建票只能传登记过的流程：未登记 → workflow_not_registered，模板不存在 → workflow_not_found。' +
+        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以登记（workflow_caller_project_mismatch / workflow_caller_unidentified）；项目活动会记来源。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        workflowIds: { type: 'array', items: { type: 'string' }, required: true, description: '完整替换项目登记的流程 id 列表' },
+        defaultWorkflowId: { type: 'string', description: '可选：把项目默认流程换成它' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        const workflowIds = Array.isArray(args.workflowIds) ? args.workflowIds.map((id) => String(id)) : undefined
+        if (!workflowIds) {
+          return json({ ok: false, error: { code: 'invalid_workflow_ids', message: 'workflowIds 必须是字符串数组。' } })
+        }
+        try {
+          await service.assertProjectCaller(args.projectId, actorSessionId, 'workflow')
+          const { state } = await service.snapshot()
+          const missing = workflowIds.filter((id) => !state.workflows.some((w) => w.templateId === id))
+          if (missing.length) {
+            return json({ ok: false, error: { code: 'workflow_not_found', message: `流程模板不存在：${missing.join('、')}` } })
+          }
+          if (args.defaultWorkflowId && !workflowIds.includes(String(args.defaultWorkflowId))) {
+            return json({ ok: false, error: { code: 'workflow_not_registered', message: 'defaultWorkflowId 必须包含在 workflowIds 里。' } })
+          }
+          const project = await service.setProjectWorkflows({
+            projectId: args.projectId,
+            workflowIds,
+            ...(args.defaultWorkflowId ? { defaultWorkflowId: String(args.defaultWorkflowId) } : {}),
+            actor: 'main',
+            actorSessionId,
+          })
+          return json({ ok: true, project })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_migrate_ticket_workflow',
+      description:
+        '把一张在途任务迁移到项目登记的另一套流程（换流程，#33）。入参 ticketId / targetWorkflowId / targetNodeId / reason。' +
+        '成功：票的流程快照（workflowId / workflowVersion / workflowSteps / workflowEdges / 完成方式声明）换成目标模板快照，' +
+        '当前节点变成 targetNodeId，needsMapping 清掉，version +1；节点轮次历史、worktree、合并 / 验收 / 发布记录、' +
+        '完成方式记录和旧节点名全部保留。' +
+        '拒绝条件（都在写任何东西之前，票完全不变）：任务已归档（ticket_archived）/ 已是终态 done·cancelled（final_status）/ ' +
+        '当前节点有未结算轮次（node_round_open，先 alflow_record_node_result 回写或 alflow_interrupt_node 中断）/ ' +
+        '目标流程就是当前流程（same_workflow；重复迁移到同一流程同一节点不会产生第二条活动，同一流程内换节点用 alflow_move_ticket）/ ' +
+        '目标模板不存在（workflow_not_found）/ 目标流程不是该票所在项目登记的流程（workflow_not_registered，先 alflow_set_project_workflows 登记）/ ' +
+        '目标节点不在目标模板里（unknown_target）。' +
+        '终态票默认拒绝（final_status）；确需把已完成 / 已取消的票也换到新流程时显式传 allowFinal=true：' +
+        '只换流程快照（workflowId / 版本 / 节点 / 连线 / 完成方式声明），状态保持 done / cancelled，' +
+        '负责角色、等待态、待办一律不动，此时 targetNodeId 可省略（传了就必须在目标模板里）。' +
+        '不自动映射节点：targetNodeId 必须显式指定；先调 alflow_suggest_workflow_migration 看同名节点建议。' +
+        '【权限】只有该票所在项目的 main 会话或绑定了该项目某张任务的编排会话可以迁移（workflow_caller_project_mismatch）；' +
+        '工具层必传调用会话 id，解析不出即拒（workflow_caller_unidentified）；被取代轮次的会话拒绝（round_superseded）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        targetWorkflowId: { type: 'string', required: true, description: '目标流程模板 id（必须是该票所在项目登记过的流程）' },
+        targetNodeId: { type: 'string', description: '目标节点 id（必须在目标模板里；不自动映射，必须显式指定）；终态票配合 allowFinal=true 时可省略' },
+        allowFinal: {
+          type: 'boolean',
+          description: '终态票（done / cancelled）也迁移：只换流程快照，状态保持终态，此时 targetNodeId 可省略。缺省 false（终态票被拒）',
+        },
+        reason: { type: 'string', description: '迁移理由（写进活动流）' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        try {
+          // 工具层必传调用会话 id：解析不出就拒，不写任何东西（#18 口径）。
+          service.assertCallerIdentified(actorSessionId, 'workflow')
+          const { ticket, activity } = await service.migrateTicketWorkflow(
+            String(args.ticketId ?? ''),
+            {
+              targetWorkflowId: String(args.targetWorkflowId ?? ''),
+              targetNodeId: String(args.targetNodeId ?? ''),
+              ...(args.allowFinal === true ? { allowFinal: true } : {}),
+              ...(args.reason ? { reason: String(args.reason) } : {}),
+              actor: 'main',
+            },
+            actorSessionId,
+          )
+          return json({ ok: true, ticket, activity })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_suggest_workflow_migration',
+      description:
+        '只读：给出把任务迁移到目标流程的节点建议（按节点 id 同名匹配，#33），不执行任何迁移、不写任何东西。' +
+        '目标模板里有同名节点时返回 suggestedNodeId；没有同名节点或任务停在系统态（blocked 等）时 ' +
+        'requiresManualTarget=true 并明确返回「需要人工指定目标节点」。' +
+        'candidates 列出目标模板的全部节点，blockers 列出当前会挡住迁移的拒绝条件（归档 / 终态 / 未结算轮次 / 同流程 / 模板不存在 / 未登记）。' +
+        '真正迁移用 alflow_migrate_ticket_workflow，targetNodeId 必须显式指定。' +
+        '【权限】只有该票所在项目的 main 会话或绑定了该项目某张任务的编排会话可以查看（workflow_caller_project_mismatch / workflow_caller_unidentified）。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        targetWorkflowId: { type: 'string', required: true, description: '目标流程模板 id' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        try {
+          service.assertCallerIdentified(actorSessionId, 'workflow')
+          const suggestion = await service.suggestTicketWorkflowMigration(
+            String(args.ticketId ?? ''),
+            String(args.targetWorkflowId ?? ''),
+            actorSessionId,
+          )
+          return json({ ok: true, ...suggestion })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_release',
+      description:
+        '发版回写：给每张成员票写发布记录（版本号 + 发版票 id + 时间）——发布记录是票上的通用字段，对任何票都写；' +
+        '成员票流程声明了「已上线」完成方式（completionModes 里 id=released 或 name=已上线）时再写完成方式，' +
+        '没声明就只写发布记录（updated[].completionWritten=false，不算失败）。' +
+        '仍在「待发版」节点的成员票迁到 done（带理由），并在发版票上写活动流；' +
+        '不在「待发版」节点、也不是 done 的票返回 not_awaiting_release；' +
+        '成员票必须属于发版票所在项目，跨项目的票逐条失败（member_project_mismatch），不写任何东西。' +
+        '【成员只传父任务】成员传子任务 id 逐条失败 subtask_release_via_parent（附父任务 id，不自动映射）；' +
+        '父任务写发布记录成功后级联给全部未归档、done 的子任务写同版本发布记录（覆盖旧记录）+ comment 活动，' +
+        '子任务流程声明了 released 的同时写完成方式；返回 cascaded[]。子任务不会停在「待发版」，备货列表不含子任务。' +
+        '逐票处理：单张失败不影响其它票，失败原因在 failed 里；modeId 可显式指定别的完成方式（必须是该票流程声明过的）。' +
+        '版本号不允许换行 / 控制字符（invalid_version）。' +
+        '【权限】只有发版票所在项目的 main 会话，或绑定了发版票 / 同项目某张票的编排会话可以发起；' +
+        '别的项目的 main、绑在别的项目票上的会话一律拒绝（release_caller_project_mismatch），解析不出调用会话同样拒绝（release_caller_unidentified），两种情况都不写任何东西。' +
+        '发版票汇总与成员票的活动都会记来源（会话短 id / 「由绑定在 #N 的会话发起」）。',
+      parameters: {
+        releaseTicketId: { type: 'string', required: true, description: '发版票 id' },
+        version: { type: 'string', required: true, description: '版本号，如 1.36.31' },
+        ticketIds: { type: 'array', items: { type: 'string' }, required: true, description: '成员票 id 列表（必须是发版票所在项目的票）' },
+        modeId: { type: 'string', description: '可选：显式指定完成方式 id；缺省取 released / 「已上线」' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        const ticketIds = Array.isArray(args.ticketIds) ? args.ticketIds.map((id) => String(id)) : []
+        try {
+          service.assertCallerIdentified(actorSessionId, 'release')
+          const result = await service.recordReleaseCompletion({
+            releaseTicketId: args.releaseTicketId,
+            version: String(args.version ?? ''),
+            ticketIds,
+            ...(args.modeId ? { modeId: String(args.modeId) } : {}),
+            actor: 'main',
+            actorSessionId,
+          })
+          return json({ ok: true, ...result })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_automations',
+      description:
+        '列出宿主定时任务（schedule）和本项目的绑定：名称、下次触发时间、启停状态、绑定哪套流程、最近一次投递。' +
+        '宿主没有 schedule 服务时返回 supported=false。' +
+        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以查看（automation_caller_project_mismatch / automation_caller_unidentified）。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        try {
+          await service.assertProjectCaller(args.projectId, actorSessionId, 'automation')
+          const { state } = await service.snapshot()
+          const project = state.projects.find((p) => p.id === args.projectId)
+          if (!project) return json({ ok: false, error: { code: 'project_not_found', message: `项目不存在：${args.projectId}` } })
+          const result = await readProjectAutomations(host, project)
+          return json({ ok: true, ...result })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_bind_automation',
+      description:
+        '把宿主定时任务绑到项目，并声明触发后建的票用哪套流程（不传用项目默认流程）；remove=true 解绑。' +
+        '启停和下次触发时间由宿主管，这里只存绑定关系（alflow_list_automations 看当前状态）。' +
+        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以绑定（automation_caller_project_mismatch / automation_caller_unidentified）；项目活动会记来源。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        scheduleId: { type: 'string', required: true, description: '宿主定时任务 id（schedule catalog 的 id）' },
+        workflowId: { type: 'string', description: '触发后建票用的流程；必须是项目登记过的流程，缺省用默认流程' },
+        title: { type: 'string', description: '展示名快照（可选）' },
+        remove: { type: 'boolean', description: 'true = 解绑' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const actorSessionId = sessionIdOf(exec, host)
+        try {
+          await service.assertProjectCaller(args.projectId, actorSessionId, 'automation')
+          const project = await service.setProjectAutomation({
+            projectId: args.projectId,
+            scheduleId: String(args.scheduleId ?? ''),
+            ...(args.workflowId ? { workflowId: String(args.workflowId) } : {}),
+            ...(args.title ? { title: String(args.title) } : {}),
+            ...(args.remove === true ? { remove: true } : {}),
+            actor: 'main',
+            actorSessionId,
+          })
+          return json({ ok: true, project: { id: project.id, automations: project.automations ?? [] } })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── M10-B：项目环境 ──
+  tools.register(
+    defineTool({
+      name: 'alflow_list_inbox',
+      description:
+        '查看收件箱（提醒 + agent 留言）。user_action_required = 需用户决策，disk_usage = 磁盘水位，env_ready / env_failed = 测试环境，' +
+        'agent_message = agent 给用户的留言（带 title / kind：' +
+        'review 请评价 / feedback 请确认 / info 进展）。默认只返回未读；这是提醒不是状态。' +
+        'task_stuck / task_timeout 是历史类型（M31 起不再产生，只会出现在旧数据里）。',
+      parameters: {
+        unreadOnly: { type: 'boolean', description: '只看未读，默认 true' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const items = await service.listInbox({ unreadOnly: args.unreadOnly !== false })
+        return json({ ok: true, count: items.length, inbox: items })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_pending_results',
+      description:
+        '列出「子代理已经跑完 / 绑定了会话，但还没回写结果」的节点（待回写清单）。' +
+        'main 收到子代理结束事件后先看这里；需要决策时优先用 alflow_orchestration_snapshot，它带 reason 和 suggestedAction。' +
+        '不传 projectId 时只看当前会话所属项目；不要重复派发。',
+      parameters: {
+        projectId: { type: 'string', description: '只看某个项目；不传 = 当前会话所属项目' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const { state } = await service.snapshot()
+        let projectId = args.projectId
+        if (!projectId) {
+          const sessionId = sessionIdOf(exec, host)
+          if (sessionId) {
+            const project = state.projects.find((p) => p.mainSessionId === sessionId)
+            const ticket = state.tickets.find((t) => !t.archived && t.sessionId === sessionId)
+            projectId = project?.id ?? ticket?.projectId
+          }
+        }
+        const ticketProject = new Map(state.tickets.map((t) => [t.id, t.projectId]))
+        const inProject = (x: { ticketId: string }) => !projectId || ticketProject.get(x.ticketId) === projectId
+        const [allItems, allUnbound] = await Promise.all([service.listUnsettledNodeSessions(), service.listUnboundNodeSessions()])
+        const items = allItems.filter(inProject)
+        const unbound = allUnbound.filter(inProject)
+        return json({
+          ok: true,
+          count: items.length + unbound.length,
+          protocol: [...ORCHESTRATION_PROTOCOL],
+          pending: [
+            ...items.map(({ ticketId, nodeId, ref }) => ({
+            ticketId,
+            nodeId,
+            agentName: ref.agentName,
+            sessionId: ref.sessionId,
+            round: ref.round,
+            state: ref.state,
+            bindPending: ref.bindPending,
+            supersededAt: ref.supersededAt,
+            startedAt: ref.startedAt,
+            reason: 'unsettled' as const,
+          })),
+            ...unbound.map(({ ticketId, nodeId, ref }) => ({
+              ticketId,
+              nodeId,
+              agentName: ref.agentName,
+              sessionId: ref.sessionId,
+              round: ref.round,
+              state: ref.state ?? ('unbound' as const),
+              bindPending: true,
+              supersededAt: ref.supersededAt,
+              startedAt: ref.startedAt,
+              reason: 'unbound' as const,
+            })),
+          ],
+        })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_orchestration_snapshot',
+      description:
+        '给 main 的紧凑决策视图：列出当前卡住 / 未绑定 / 待处理的轮次，每条带 reason 和 suggestedAction。' +
+        '不传 projectId 时只看当前会话所属项目；filter=all 才包含 running / orphan。' +
+        '不要用它代替 alflow_read_node_session 看完整输出。',
+      parameters: {
+        projectId: { type: 'string', description: '只看某个项目；不传 = 当前会话所属项目' },
+        filter: { type: 'string', description: 'needs_decision（默认）| all' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 50' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          let projectId = args.projectId
+          if (!projectId) {
+            // 默认只看当前会话对应的项目，避免 main 把别的项目的 open loops 当成自己的待办。
+            const sessionId = sessionIdOf(exec, host)
+            if (sessionId) {
+              const { state } = await service.snapshot()
+              const project = state.projects.find((p) => p.mainSessionId === sessionId)
+              const ticket = state.tickets.find((t) => !t.archived && t.sessionId === sessionId)
+              projectId = project?.id ?? ticket?.projectId
+            }
+          }
+          const r = await service.orchestrationSnapshot({
+            ...(projectId ? { projectId } : {}),
+            filter: args.filter === 'all' ? 'all' : 'needs_decision',
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          })
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_query_events',
+      description:
+        '按票 / 节点 / 类型 / 时间查询活动事件（activity + inbox），给 main 做审计和下钻。' +
+        '绑定在任务节点上的子会话也可调用（只读），但只能看本票；其它未绑定会话不可用。' +
+        '返回紧凑事件，不读原始会话日志；需要完整输出时再用 alflow_read_node_session。',
+      parameters: {
+        ticketId: { type: 'string', description: '任务 id' },
+        nodeId: { type: 'string', description: '节点 id' },
+        type: { type: 'string', description: '活动类型，如 dispatch / result / transition / comment / user_action_required' },
+        since: { type: 'integer', description: '只看这个时间之后的事件（毫秒时间戳）' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 50' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        try {
+          const actorSessionId = sessionIdOf(exec, host)
+          // P1-4 / 审查 F4：main 不限；绑定在任务节点上的子会话（含已归档轮次，只读）仅限本票；其它会话拒绝。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          const callerIsMain = await isMainCaller(actorSessionId, exec)
+          let ticketId = args.ticketId
+          if (!callerIsMain) {
+            if (!binding) {
+              return json({ ok: false, error: { code: 'events_actor_unbound', message: '只有项目 main 会话或绑定在任务节点上的子会话才能查询活动事件；未绑定会话不可用。' } })
+            }
+            if (ticketId && ticketId !== binding.ticketId) {
+              return json({ ok: false, error: { code: 'events_ticket_mismatch', message: '节点子代理只能查询本票的活动事件。' } })
+            }
+            ticketId = binding.ticketId
+          }
+          const r = await service.queryEvents({
+            ...(ticketId ? { ticketId } : {}),
+            ...(args.nodeId ? { nodeId: args.nodeId } : {}),
+            ...(args.type ? { type: args.type } : {}),
+            ...(args.since !== undefined ? { since: args.since } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          })
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_mark_inbox_read',
+      description: '把收件箱提醒标已读：传 ids 批量标记，或 all=true 全部标已读。处理完提醒后调用，避免收件箱堆积。',
+      parameters: {
+        ids: { type: 'array', items: { type: 'string' }, description: '要标已读的事件 id 列表' },
+        all: { type: 'boolean', description: 'true = 全部标已读' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.markInboxRead(args.all === true ? 'all' : (args.ids ?? []))
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_project_env',
+      description:
+        '设置项目的环境初始化命令（每条一个 shell 行，在 worktree 里顺序执行，单条超时 10 分钟）。' +
+        '命令在下次「准备环境」时运行，per-worktree 完成标记，命令或 lockfile 变化会重跑。' +
+        '这是用户机器上执行的 shell：设置前必须把将运行的命令给用户确认。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        setupCommands: { type: 'array', items: { type: 'string' }, required: true, description: '命令列表；空数组表示清除' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const project = await service.updateProject({ id: args.projectId, setupCommands: args.setupCommands })
+          return json({ ok: true, project: { id: project.id, name: project.name, setupCommands: project.setupCommands } })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_env_secrets',
+      description: '列出项目 secrets 的 key（不含值）。值不会出现在任何工具返回或日志里。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const { state } = await service.snapshot()
+        if (!state.projects.some((p) => p.id === args.projectId)) return json({ ok: false, error: { code: 'project_not_found', message: '项目不存在。' } })
+        const keys = await service.listSecretKeys(args.projectId)
+        return json({ ok: true, keys })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_env_secret',
+      description:
+        '设置项目的一个 secret（写入 worktree/.env 与 setup 子进程环境）。值会经过本会话上下文，敏感值建议让用户在工作台 UI 里填。' +
+        '返回只含 key 列表，值不出现在返回、活动流、日志里。同步启用后 secret 默认只给 host；只有 ALFLOW_AGENT_SAFE_ 开头才进入 Agent 环境，ALFLOW_HOST_ONLY_ 永远只给 host 发布 runner。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        key: { type: 'string', required: true, description: 'secret key（字母数字下划线）' },
+        value: { type: 'string', required: true, description: 'secret 值' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.setEnvSecrets(args.projectId, { [args.key]: args.value }, 'main')
+          return json({ ok: true, keys: r.keys, activity: r.activity })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_delete_env_secret',
+      description: '删除项目的一个 secret（下次准备环境时 .env 不再包含它）。返回只含 key 列表。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        key: { type: 'string', required: true, description: '要删除的 secret key' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.setEnvSecrets(args.projectId, { [args.key]: null }, 'main')
+          return json({ ok: true, keys: r.keys, activity: r.activity })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_export_secrets',
+      description: '用用户提供的 passphrase 把项目 secrets 加密导出为本机文件（AES-256-GCM + scrypt）。明文值不进同步服务、活动或返回值。',
+      parameters: {
+        projectId: { type: 'string', required: true },
+        passphrase: { type: 'string', required: true, description: '用户私密 passphrase；不要写入项目或日志' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          return json({ ok: true, ...(await service.exportSecrets(args.projectId as string, args.passphrase as string)) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_import_secrets',
+      description: '解密 AlFlow secrets 导出文件并写入本机项目 secrets。只接受本机绝对路径与正确 passphrase；不返回任何密钥值。',
+      parameters: {
+        file: { type: 'string', required: true, description: '本机加密文件绝对路径' },
+        passphrase: { type: 'string', required: true },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          return json({ ok: true, ...(await service.importSecrets(args.file as string, args.passphrase as string, 'main')) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── M13：测试环境租约 ──
+  tools.register(
+    defineTool({
+      name: 'alflow_set_env_template',
+      description:
+        '设置项目的测试环境模板：portPool（端口池）/ services（要端口的服务：start + health）/ db（每票独立库：command 或 sqlite）/ ' +
+        'device（kind: mumu / real / avd / ios-simulator / none；可以直接写连接参数，也可以只写 deviceId 引用 alflow_register_device 登记的设备；' +
+        'mumu / avd / ios 的 shared=false 表示每票 clone / 只读实例，true/缺省表示复用）/ online（线上环境，排队独占）。' +
+        '传 ticketId 时只覆盖该任务当前设备上的验收环境，未填字段继续继承项目模板；同项目不同任务可分别运行官网、移动端或服务端预览。' +
+        '传 ticketId 时任务必须属于 projectId 且未归档；解析后没有任何有效字段的模板（如 services: []）会被拒绝——要继承请省略该字段，要清空覆盖请显式传 {}。' +
+        '模板里的命令会在用户机器上执行 shell：设置前必须把模板内容给用户确认。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        ticketId: { type: 'string', description: '可选：只覆盖这张任务在本机使用的环境模板' },
+        template: { type: 'json', required: true, description: 'EnvTemplate 对象；传 {} 表示清空' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          if (args.ticketId) {
+            // #9 P3-2：带上 projectId 让服务层校验归属（别项目的票 / 归档票直接拒写）。
+            const ticket = await service.setTicketEnvTemplate(String(args.ticketId), args.template, 'main', {
+              ...(args.projectId ? { projectId: String(args.projectId) } : {}),
+            })
+            return json({
+              ok: true,
+              ticket: {
+                id: ticket.id,
+                number: ticket.number,
+                title: ticket.title,
+                envOverride: ticket.envOverride ?? null,
+              },
+            })
+          }
+          const project = await service.setProjectEnvTemplate(args.projectId, args.template, 'main')
+          return json({ ok: true, project: { id: project.id, name: project.name, envTemplate: project.envTemplate ?? null } })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  // ── 交付配置与验证 ──
+  tools.register(
+    defineTool({
+      name: 'alflow_get_project_delivery',
+      description: '读取项目的交付配置：项目类型（web/app/backend/library/other）、部署目标、构建信息。只返回配置，不返回 secret 值。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const { state } = await service.snapshot()
+          const project = state.projects.find((p) => p.id === args.projectId)
+          if (!project) return json({ ok: false, error: { code: 'project_not_found', message: '项目不存在。' } })
+          const delivery = project.delivery
+          const safe = delivery
+            ? {
+                ...delivery,
+                targets: delivery.targets.map((target) =>
+                  target.environment === 'production'
+                    ? {
+                        ...target,
+                        deployCommand: target.deployCommand ? '[host-only]' : undefined,
+                        publishCommand: target.publishCommand ? '[host-only]' : undefined,
+                        rollbackCommand: target.rollbackCommand ? '[host-only]' : undefined,
+                      }
+                    : target,
+                ),
+              }
+            : null
+          return json({ ok: true, delivery: safe })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_set_project_delivery',
+      description:
+        '设置项目的交付配置：targets（预上线 / 生产 / 真机 / 模拟器等目标）、build（构建命令 / 产物 / manifest）。' +
+        'deliverables 和 projectType 由 targets 自动推导，不需要单独传。' +
+        '目标里的 authSecret 只填 secret 的引用名（值在 Secrets 里），绝不要把密码 / 私钥写进配置。' +
+        'web/backend 目标用 url + healthPath + versionPath；Android 目标用 deviceSerial（adb serial）+ installCommand + versionCommand + packageName；' +
+        'iOS 目标把 UDID 填到 deviceSerial，installCommand / versionCommand 用 xcrun simctl 命令。' +
+        '设置后任务详情会显示交付状态条；再用 alflow_verify_delivery 做机器验证。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+        config: { type: 'json', required: true, description: 'ProjectDeliveryConfig；传 null 清空' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const project = await service.setProjectDelivery(args.projectId, args.config, 'main')
+          return json({ ok: true, delivery: project.delivery ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_prepare_release',
+      description:
+        '在“发布准备”节点构建 production buildProfile、生成 ReleasePlan 并记录服务器 commit / App version / hash / 渠道。' +
+        '只准备计划，不执行真实服务器部署，不发布 App；默认需要通过的测试服务器回归，main 可填写 overrideReason 在掌握用户授权和证据后代为覆盖。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        overrideReason: { type: 'string', description: '仅 main：测试服务器回归尚未通过但已决定准备正式计划时填写，写清用户要求、已知风险和依据。' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.prepareReleasePlan(args.ticketId, 'main', {
+            ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
+          })
+          return json({ ok: true, ticket, release: ticket.release ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_execute_release',
+      description:
+        '执行已经由用户本人批准的 ReleasePlan。host 发布器逐个目标更新真实服务器 / App 渠道；Agent 不能伪造审批，' +
+        '也不能把商店 submitted 或外部 waiting 状态当成 live。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticketId = args.ticketId as string
+          const effects = new Map<string, string>()
+          const ticket = await service.executeProductionRelease(ticketId, 'agent-requested-host-broker', {
+            beforeTarget: async ({ projectId, planHash, commit, target }) => {
+            },
+            afterTarget: async ({ targetId, status }) => {
+            },
+          })
+          return json({ ok: true, ticket, release: ticket.release ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_revert_merge',
+      description:
+        '在“撤销合并”恢复节点，用 git revert 撤销已进入共享 main 的 merge commit 并推送；' +
+        '禁止 reset 公共 main。成功后仍应转入 blocked 并关联 hotfix。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        reason: { type: 'string', required: true, description: '撤销合并原因' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.revertMergedCommit(args.ticketId, args.reason, 'main')
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_rollback_release',
+      description:
+        '在“回滚正式发布”恢复节点，由 host 逐目标执行 rollbackCommand。服务器必须回滚并复验；' +
+        'App 无可靠安装回滚时标 unsupported，只能暂停分发 / 功能开关 / 新版本修复。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        reason: { type: 'string', required: true, description: '正式发布回滚原因' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.rollbackProductionRelease(args.ticketId, args.reason, 'main')
+          return json({ ok: true, ticket, rollback: ticket.release?.rollback ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_record_build',
+      description:
+        '构建完成后记录 commit / 版本 / APK hash 到 build/alflow-build-manifest.json。部署前调用；' +
+        'verifyDelivery 会用安装包 hash 反查这个清单，判断设备上的包是否包含本任务。' +
+        'artifactPath 不填用项目 build.artifact；versionName / versionCode 可选，填了还能用于版本号反查。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        artifactPath: { type: 'string', description: '构建产物（相对 worktree）；不填用 build.artifact' },
+        versionName: { type: 'string', description: '可选，APK versionName' },
+        versionCode: { type: 'string', description: '可选，APK versionCode' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.recordBuild(
+            args.ticketId,
+            {
+              ...(typeof args.artifactPath === 'string' && args.artifactPath ? { artifactPath: args.artifactPath } : {}),
+              ...(typeof args.versionName === 'string' && args.versionName ? { versionName: args.versionName } : {}),
+              ...(typeof args.versionCode === 'string' && args.versionCode ? { versionCode: args.versionCode } : {}),
+            },
+            'main',
+          )
+          return json({ ok: true, ...r })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_verify_delivery',
+      description:
+        '机器验证任务的交付状态并写回 ticket.delivery：代码是否合入主干、预上线 / 生产的健康检查与版本、' +
+        '真机 / 模拟器安装包 hash（反查 build/alflow-build-manifest.json 的 commit）。' +
+        '只读取证，不改工作区；没有证据的目标保持 unverified，不会伪装成已验证。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const ticket = await service.verifyTicketDelivery(args.ticketId, { actor: 'main' })
+          return json({ ok: true, delivery: ticket.delivery ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_deploy_preview',
+      description:
+        '从工单 worktree 的当前 HEAD 部署分支验收预览：执行项目构建配置、启动独立端口 / 数据库 / 可选设备，' +
+        '并记录实际 commit。进入显式声明 requiresPreview=true 的节点后工作台会自动部署；主会话和需要验收预览的节点子会话也可手动重试。该工具本身只准备预览；main 需要代表用户验收时应走 alflow_move_ticket + overrideReason，且不会因此自动合并代码。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        device: { type: 'string', description: '可选：mumu | real | avd | ios-simulator | none；不填使用项目测试环境模板' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const sessionId = sessionIdOf(exec)
+        const isMain = !!sessionId && mainSessions.has(sessionId)
+        if (!isMain) {
+          const { state } = await service.snapshot()
+          const ticket = state.tickets.find((t) => t.id === args.ticketId)
+          const step = ticket ? findStep(ticket.workflowSteps, ticket.status) : undefined
+          if (!ticket || step?.requiresPreview !== true) {
+            return json({ ok: false, error: { code: 'preview_node_only', message: '节点子代理只能在需要验收预览的节点（如功能测试）调用该工具。' } })
+          }
+        }
+        const device = args.device as string | undefined
+        if (
+          device !== undefined &&
+          device !== 'mumu' &&
+          device !== 'real' &&
+          device !== 'avd' &&
+          device !== 'ios-simulator' &&
+          device !== 'none'
+        ) {
+          return json({ ok: false, error: { code: 'invalid_device', message: 'device 只能是 mumu / real / avd / ios-simulator / none。' } })
+        }
+        try {
+          const r = await service.deployPreview(args.ticketId, {
+            actor: isMain ? 'main' : 'preview-node',
+            ...(device ? { device: device as 'mumu' | 'real' | 'avd' | 'ios-simulator' | 'none' } : {}),
+          })
+          return json({ ok: true, reused: r.reused, waiting: r.waiting, queue: r.queue ?? [], run: r.run ?? null, env: r.ticket.env ?? null })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_acquire_env',
+      description:
+        '为任务申请测试环境（端口号隔离 + 每票独立库 + 设备：MuMu / AVD 默认复用已注册实例、iOS 模拟器按 UDID 启动；真机 / 线上排队独占）。' +
+        '返回 lease：服务端口、独立库名、设备 serial / udid、线上环境；waiting=true 表示在排队（真机被别的票占着，或真机当前离线），' +
+        '排队期间不占端口也不建库，资源空出来 / 真机连上后 host 会自动放行并记一条 env_ready 收件箱事件。幂等：已有环境时直接返回。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        device: { type: 'string', description: 'mumu | real | avd | ios-simulator | none；不填按项目模板的 device.kind。模板配了设备时可以按票切换' },
+        online: { type: 'boolean', description: '是否要连线上环境（排队独占）；默认 false' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        const device = args.device as string | undefined
+        if (device !== undefined && device !== 'mumu' && device !== 'real' && device !== 'avd' && device !== 'ios-simulator' && device !== 'none') {
+          return json({ ok: false, error: { code: 'invalid_device', message: 'device 只能是 mumu / real / avd / ios-simulator / none。' } })
+        }
+        try {
+          const r = await service.acquireEnv(args.ticketId, {
+            ...(device ? { device: device as 'mumu' | 'real' | 'avd' | 'ios-simulator' | 'none' } : {}),
+            online: args.online === true,
+            actor: 'main',
+          })
+          return json({ ok: true, waiting: r.waiting, lease: r.lease, queue: r.queue ?? [], ticketId: r.ticket.id, number: r.ticket.number })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_release_env',
+      description:
+        '释放任务的测试环境：停服务 → 清 adb reverse → 关闭/删除非共享的 MuMu / AVD / iOS 实例 → 删独立库。' +
+        '共享实例保留；只删这张票自己建的资源，不动项目基线实例、真机上的 App 和线上环境。幂等。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const r = await service.releaseEnv(args.ticketId, { actor: 'main' })
+          return json({ ok: r.ok, released: r.released, steps: r.steps, ...(r.error ? { error: r.error } : {}) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_env_status',
+      description:
+        '查看测试环境：端口池占用、设备 / 线上的持有者与排队队列、各任务租约（端口 / 库 / 设备 / 线上 / 排队 / 错误）。' +
+        '传 ticketId 时附带该任务的完整租约（含步骤日志）。',
+      parameters: {
+        projectId: { type: 'string', description: '项目 id；不填看全部' },
+        ticketId: { type: 'string', description: '任务 id；要看某张票的完整租约时传' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const status = await service.envStatus({ ...(args.projectId ? { projectId: args.projectId } : {}), ...(args.ticketId ? { ticketId: args.ticketId } : {}) })
+          return json({ ok: true, ...status })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_register_device',
+      description:
+        '登记一台设备到设备表（真机 / MuMu / AVD / iOS 模拟器）。登记一次即可，之后模板用 device.deviceId 引用。' +
+        'kind=real：serial 可省略（申请时自动发现第一台 USB/Wi-Fi ADB）；kind=mumu：instanceIndex；' +
+        'kind=avd：avdName（emulator -list-avds 里的名字）；kind=ios-simulator：udid（xcrun simctl list devices 里的 UDID）。' +
+        'shared=true/缺省=复用已注册实例；false=每票 clone/只读实例。iOS 用 appPath + bundleId；Android 用 apk + packageName。',
+      parameters: {
+        kind: { type: 'string', required: true, description: 'real | mumu | avd | ios-simulator' },
+        id: { type: 'string', description: '可选，自定义设备 id；不填自动生成' },
+        label: { type: 'string', description: '显示名' },
+        serial: { type: 'string', description: 'adb serial（real / mumu / avd）' },
+        instanceIndex: { type: 'number', description: 'MuMu 实例 index' },
+        avdName: { type: 'string', description: 'AVD 名称' },
+        udid: { type: 'string', description: 'iOS 模拟器 UDID' },
+        adbPort: { type: 'number', description: 'adb 端口（可选）' },
+        shared: { type: 'boolean', description: 'true/缺省=复用；false=每票 clone/只读' },
+        packageName: { type: 'string', description: 'Android 包名' },
+        apk: { type: 'string', description: 'Android APK（相对 worktree）' },
+        appPath: { type: 'string', description: 'iOS .app（相对 worktree）' },
+        bundleId: { type: 'string', description: 'iOS bundle id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          const device = await service.registerDevice({
+            kind: args.kind as 'real' | 'mumu' | 'avd' | 'ios-simulator',
+            ...(typeof args.id === 'string' && args.id ? { id: args.id } : {}),
+            ...(typeof args.label === 'string' && args.label ? { label: args.label } : {}),
+            ...(typeof args.serial === 'string' && args.serial ? { serial: args.serial } : {}),
+            ...(typeof args.instanceIndex === 'number' ? { instanceIndex: args.instanceIndex } : {}),
+            ...(typeof args.avdName === 'string' && args.avdName ? { avdName: args.avdName } : {}),
+            ...(typeof args.udid === 'string' && args.udid ? { udid: args.udid } : {}),
+            ...(typeof args.adbPort === 'number' ? { adbPort: args.adbPort } : {}),
+            ...(typeof args.shared === 'boolean' ? { shared: args.shared } : {}),
+            ...(typeof args.packageName === 'string' && args.packageName ? { packageName: args.packageName } : {}),
+            ...(typeof args.apk === 'string' && args.apk ? { apk: args.apk } : {}),
+            ...(typeof args.appPath === 'string' && args.appPath ? { appPath: args.appPath } : {}),
+            ...(typeof args.bundleId === 'string' && args.bundleId ? { bundleId: args.bundleId } : {}),
+          })
+          return json({ ok: true, device })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_list_devices',
+      description: '查看设备表里已登记的设备（真机 / MuMu / AVD / iOS 模拟器），含在线状态与最后在线时间。',
+      parameters: {},
+      output: objectOutput,
+      async execute() {
+        try {
+          return json({ ok: true, devices: await service.listDevices() })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_remove_device',
+      description: '从设备表移除一台设备。不会关停正在运行的实例，也不会卸载 App。',
+      parameters: {
+        id: { type: 'string', required: true, description: '设备 id' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        try {
+          return json({ ok: true, ...(await service.removeDevice(args.id)) })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  /**
+   * 确认工具只用到同步引擎里「副作用 hold 读写」这一小部分；开源版没有同步引擎，恒为 undefined。
+   */
+  interface SideEffectHoldEngine {
+    listActiveSideEffects(ticketId?: string): Array<{ targetKey: string; state: string }>
+    reconcile(ticketId: string, keys: string[], statement: string): Promise<Record<string, unknown>>
+  }
+  let holdEngine: SideEffectHoldEngine | undefined
+
+
+  /**
+   * #35：运行账本 unknown effect 与副作用 hold 共用的确认工具。
+   * 结论只能由项目 main 会话或绑定本票的编排会话给出；审计如实写 actor=main + 证据全文，
+   * 不伪装成用户点击。工具不重试任何外部操作，只解除阻塞。
+   */
+  tools.register(
+    defineTool({
+      name: 'alflow_confirm_side_effect',
+      description:
+        '核实并确认一项结果未知的副作用（DSH 在工具结果回写前退出、工具报错、副作用 hold），解除它对 Run 恢复和同目标后续操作的阻塞。' +
+        '只有项目 main 会话或绑定本票的编排会话可以调用；节点子会话、未绑定会话、绑定在别的票的会话会被拒绝。' +
+        '系统不会自动重试任何外部操作，也不会把这件事交给用户：拿不到证据时按保守规则直接给结论——' +
+        'merge / push / pr / deploy / notify 无法证实按已执行（evidence 写「证据不足，按已执行处理：…」）；' +
+        'commit / other / acceptance 按未执行（evidence 写「证据不足，按未执行处理：…」）。确认后是否回滚、是否重做由你按流程另行决定。' +
+        '按 kind 的核实手段：merge → alflow_merge_check、git ls-remote、主干祖先关系、refs/alflow/pre-merge/* 备份 ref、票面 mergedRev；' +
+        'push → git ls-remote 与本地 HEAD 比对；commit → git log / git status；pr → 远端分支、gh pr list --head；' +
+        'deploy → 健康检查、版本接口、目标机器实际版本、alflow_verify_delivery；notify → alflow_list_inbox、活动流；acceptance → 重新只读验收。',
+      parameters: {
+        ticketId: { type: 'string', required: true, description: '任务 id' },
+        effectId: { type: 'string', description: '运行账本里的 effect id（工具返回或宿主确认指令里给出）；与 targetKeys 至少一个' },
+        targetKeys: { type: 'string', description: '副作用 hold 的 targetKey，多个用英文逗号分隔；与 effectId 至少一个（没有同步服务时总是 hold_not_found）' },
+        outcome: { type: 'string', required: true, description: 'executed | not_executed' },
+        evidence: {
+          type: 'string',
+          required: true,
+          description: '必填：核实手段与结果（命令、输出摘要、commit / 版本号），最多 2000 字；不要粘贴令牌 / 密码等凭据。证据不足时按保守规则写固定前缀。',
+        },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const ticketId = String(args.ticketId ?? '').trim()
+        const effectId = String(args.effectId ?? '').trim()
+        const targetKeys = String(args.targetKeys ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+        // 与活动流截断长度一致，运行账本 / holdRelease statement 不再无上限落盘。
+        const evidence = String(args.evidence ?? '').trim().slice(0, 2000)
+        const outcome = args.outcome === 'executed' || args.outcome === 'not_executed' ? args.outcome : undefined
+        if (!effectId && targetKeys.length === 0) {
+          return json({ ok: false, error: { code: 'confirm_target_required', message: '需要 effectId（运行账本）或 targetKeys（副作用 hold），至少一个。' } })
+        }
+        if (!outcome) {
+          return json({ ok: false, error: { code: 'invalid_outcome', message: 'outcome 只能是 executed 或 not_executed。' } })
+        }
+        if (!evidence) {
+          return json({ ok: false, error: { code: 'evidence_required', message: 'evidence 必填：写明核实手段与结果；拿不到证据时按保守规则写「证据不足，按已执行 / 未执行处理：…」。' } })
+        }
+        const sessionId = sessionIdOf(exec, host)
+        if (!ticketId) return json({ ok: false, error: { code: 'ticket_not_found', message: '任务不存在。' } })
+        const { state } = await service.snapshot()
+        const ticket = state.tickets.find((item) => item.id === ticketId)
+        if (!ticket) return json({ ok: false, error: { code: 'ticket_not_found', message: '任务不存在。' } })
+        // 调用方口径与 record_* 一致：项目 main 会话或绑定本票的编排会话；只允许一个 owner（main）。
+        const ownsTicket = !!sessionId && (
+          ticket.sessionId === sessionId
+          || ticket.creatorSessionId === sessionId
+          || state.projects.find((item) => item.id === ticket.projectId)?.mainSessionId === sessionId
+        )
+        if (!ownsTicket) {
+          const nodeChild = !!sessionId && Object.values(ticket.nodeSessions ?? {}).some((ref) => ref.sessionId === sessionId)
+          return json({
+            ok: false,
+            error: nodeChild || (sessionId && await isMainCaller(sessionId, exec))
+              ? {
+                  code: 'confirm_actor_forbidden',
+                  message: nodeChild
+                    ? '节点子会话不能替 main 下结论：把实际核实结果（命令、输出、commit / 版本号）报告给 main，由 main 调用本工具确认。'
+                    : '当前会话绑定在另一张任务上，只能确认自己绑定的任务；请由该任务的 main 会话调用。',
+                }
+              : {
+                  code: 'confirm_actor_unbound',
+                  message: '当前会话未绑定到本任务，不能确认副作用结果；由项目 main 会话或绑定本票的编排会话调用。',
+                },
+          })
+        }
+        const confirm = options.runtimeConfirm
+        // 先校验两本账的目标都真实存在，再落账：确认一个不存在的目标不能被当成成功（整次不生效）。
+        if (targetKeys.length > 0) {
+          if (!holdEngine) {
+            return json({ ok: false, error: { code: 'hold_not_found', message: '同步服务未启用，不存在需要释放的副作用 hold。', missing: targetKeys } })
+          }
+        }
+        if (effectId && !confirm) {
+          return json({ ok: false, error: { code: 'service_unavailable', message: '宿主没有提供运行账本确认通道。' } })
+        }
+        let effect: RuntimeEffect | undefined
+        let alreadySettled = false
+        if (effectId) {
+          const settled = await confirm!({
+            effectId,
+            ticketId,
+            outcome,
+            evidence,
+            decidedBy: 'main',
+            ...(sessionId ? { actorSessionId: sessionId } : {}),
+          })
+          if (settled.error) return json({ ok: false, error: settled.error })
+          effect = settled.effect
+          alreadySettled = settled.alreadySettled
+          if (!effect) {
+            return json({ ok: false, error: { code: 'effect_not_unknown', message: `effect ${effectId} 不存在，或不是等待确认的状态，或与已有结论不一致。` } })
+          }
+        }
+        let holdRelease: { ok: boolean; released?: string[]; error?: { code: string; message: string } } | undefined
+        if (targetKeys.length > 0) {
+          try {
+            await holdEngine!.reconcile(ticketId, targetKeys, `main 确认结果：${outcome === 'executed' ? '已执行' : '未执行'}；依据：${evidence}`)
+            holdRelease = { ok: true, released: targetKeys }
+          } catch (error) {
+            // 两本账独立：运行账本已结清的部分不回滚，只在返回里标明 holdRelease 部分失败。
+            holdRelease = { ok: false, error: toError(error) }
+          }
+          // 释放失败时不写成「已释放」：结论照记，但标明同步服务尚未释放，重试同一组 targetKeys 会再写一条（带新标注）。
+          await service.comment(
+            ticketId,
+            `main 确认副作用 hold 结果：${outcome === 'executed' ? '已执行' : '未执行'}（${targetKeys.join('、')}）${holdRelease.ok ? '' : '（同步服务释放失败，hold 仍在，待重试）'}；依据：${evidence}`,
+            'main',
+            sessionId,
+            // comment() 只从 attribution 记 actorSessionId；审计要能追到是哪个会话给的结论。
+            { actorSessionId: sessionId },
+          ).catch(() => undefined)
+        }
+        return json({
+          ok: true,
+          ...(alreadySettled ? { alreadySettled: true } : {}),
+          settled: {
+            ...(effect ? { effects: [effect] } : {}),
+            ...(targetKeys.length > 0 ? { targetKeys } : {}),
+          },
+          runResumed: !!effect && !alreadySettled,
+          ...(holdRelease ? { sync: holdRelease } : {}),
+          message: holdRelease && !holdRelease.ok
+            ? `运行账本已结清；同步服务 hold 释放失败（${holdRelease.error?.code ?? 'unknown'}），hold 仍在，稍后对同一组 targetKeys 重试本工具。重试会再写一条带「释放失败」标注的活动，不会重复结清运行账本。`
+            : '阻塞已解除。系统没有重试任何外部操作；是否回滚 / 重做由你按流程决定。',
+        })
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_install_workbench_update',
+      description:
+        '在当前 DSH 进程内热更新工作台插件：校验本地 tgz 后原地替换 allowlist 产物，并交给 DSH HMR 卸载旧插件、加载新插件。' +
+        '不移动 generation link、不重启 Harness，也不重派正在运行的主/子 Agent。只接受比当前版本更新的 dsh-workbench-alflow 包。',
+      parameters: {
+        tgzPath: { type: 'string', required: true, description: 'npm pack 生成的 tgz 绝对路径' },
+        expectedSha256: { type: 'string', description: '可选；候选 tgz 的 SHA-256，不匹配会拒绝安装' },
+      },
+      output: objectOutput,
+      async execute(args) {
+        if (!options.runtimeUpdate) {
+          return json({
+            ok: false,
+            error: { code: 'runtime_update_unavailable', message: '当前宿主没有接入工作台热更新器。' },
+          })
+        }
+        try {
+          return json({
+            ok: true,
+            update: await options.runtimeUpdate({
+              tgzPath: args.tgzPath,
+              ...(typeof args.expectedSha256 === 'string' && args.expectedSha256
+                ? { expectedSha256: args.expectedSha256 }
+                : {}),
+            }),
+          })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+}
+
+function toError(error: unknown): { code: string; message: string } {
+  if (error && typeof error === 'object' && 'code' in error && 'message' in error) {
+    return { code: String((error as { code: unknown }).code), message: String((error as { message: unknown }).message) }
+  }
+  return { code: 'internal', message: error instanceof Error ? error.message : String(error) }
+}
+
+export type { Ticket }

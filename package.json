@@ -1,0 +1,65 @@
+{
+  "name": "dsh-workbench-alflow",
+  "version": "1.36.41",
+  "private": true,
+  "description": "AlFlow 开源版：本地工单 + workflow 节点驱动状态 + main 会话协调的 DSH 工作台插件（不含登录与跨设备能力）。",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dsh/server.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./dsh/server.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "dsh/*.js",
+    "lib/",
+    "templates/",
+    "roles/",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/"
+  ],
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.0.4",
+    "@deepseek-ai/dsh-scope": "0.2.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "0.2.0-rc.2",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "esbuild": "^0.24.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "dsh-desktop-workbenches",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "check": "node scripts/check-package.mjs",
+    "verify": "npm run build && tsc --noEmit && npm test && npm run check",
+    "pack:local": "npm pack"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

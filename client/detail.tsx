@@ -1,0 +1,2716 @@
+// 任务详情：占满整个工作台面板（不再是看板旁边的窄抽屉）。
+// 顶栏：返回 / 编号 / 当前节点 / 优先级 / 归档 / 删除；正文两列：
+//   主列 = 标题描述 +「任务轨迹」时间流（所有角色、main 和用户互动混排）；侧列 = 流转 + 环境 + 合并。
+// 节点轮次来自 ticket.nodeRounds：历史轮次 + 最新一轮，老票缺的轮次由 host 第一次打开时按活动流找回。
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { Activity, ExecutionRecord, InboxEvent, NodeRoundView, Project, RuntimeView, StopStatus, StopStatusKind, Ticket, TicketExecutionKind, TicketExecutionStatus, Transcript, TranscriptItem, WorkflowDef } from './api'
+import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LABEL, SYSTEM_LABEL, childBucket, childDeliveryLabel, childProgress, columnLabel, command, conversationToolLabel, executionDeviceLabel, gateTargets, isGateStep, isUserGateTicket, keyOutputItems, legalTargets, newestFirst, processStepItems, processStepSummary, remainingSteps, waitReasonOf } from './api'
+import { SkipRemainingDialog } from './skip-dialog'
+import { EffectConfirmationPanel } from './runtime-banner'
+import { INBOX_BANNER_CLAMP, inboxBannerDetail, inboxBannerHeadline } from './inbox-labels'
+import { TicketEnvSection } from './env'
+import { RichText } from './rich-text'
+import { DeliverySection, SubtaskDelivery } from './delivery'
+import { localPathForFile, openDocHref, setDocNotice as installDocNoticeSink, setDocTarget, type DocNotice, type OpenDocOutcome } from './open'
+import { clearReplyDraft, isEmptyReplyDraft, loadReplyDraft, saveReplyDraft } from './reply-draft'
+import { buildTaskTimeline, buildTaskTrace } from './task-trace'
+import { sessionBridgePolicy } from '../src/domain/session-bridge'
+import { navigateFromUi, showTicketSessionGuarded } from './navigation'
+
+interface MergeCheckView {
+  ok: boolean
+  reasons: string[]
+  warnings: string[]
+  commits: string[]
+  diffStat: string
+  conflictFiles: string[]
+  behind: number
+  ahead: number
+  /** #30 父任务的子任务清单（merge_check 返回）。 */
+  children?: Array<{ ticketId: string; number: number; status: string; branch?: string; contained: boolean; onMain: boolean; qaVerdict?: 'pass' | 'fail'; worktreeDirty: boolean; conflictFiles: string[] }>
+}
+
+interface ServiceLike {
+  showSession(sessionId: string): void
+  /** DSH 归档会话 id（#16 §3.3 预检）；旧壳没有就不预检。 */
+  archivedSessionIds?(): string[]
+  currentSession?(): string | undefined
+  workspaceFor?(sessionId: string): { path?: string } | undefined
+  /** DSH 宿主工作台归属校验：true = 该会话绑定在当前工作台上，留在主视图不会触发退出工作台。 */
+  ownsSession?(sessionId: string): boolean
+}
+
+const btn: React.CSSProperties = { padding: '4px 10px', fontSize: 13, lineHeight: '20px', borderRadius: 8, whiteSpace: 'nowrap', cursor: 'pointer' }
+const ghostBtn: React.CSSProperties = { ...btn, background: 'transparent', border: '1px solid var(--af-border-soft)' }
+/** 文字链式小按钮（重试 / 关闭），颜色随所在行。 */
+const linkBtn: React.CSSProperties = { padding: 0, border: 0, background: 'transparent', color: 'inherit', textDecoration: 'underline', fontSize: 'inherit', lineHeight: 'inherit', cursor: 'pointer' }
+const moveBtn: React.CSSProperties = { ...btn, background: 'var(--af-accent-soft)', border: '1px solid var(--af-accent)', color: 'var(--af-accent)' }
+const mono = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }
+const roundKey = (nodeId: string, round: number) => `${nodeId}#${round}`
+const kTokens = (n?: number) => (typeof n === 'number' && n > 0 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : '')
+const usageLine = (u?: NodeRoundView['usage']) =>
+  [
+    kTokens(u?.inputTokens) && `输入 ${kTokens(u?.inputTokens)}`,
+    kTokens(u?.cacheReadTokens) && `缓存 ${kTokens(u?.cacheReadTokens)}`,
+    kTokens(u?.outputTokens) && `输出 ${kTokens(u?.outputTokens)}`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+const AGENT_KIND_LABEL: Record<string, string> = { review: '请验收', feedback: '请确认', info: '进展' }
+const STOP_STYLE: Record<StopStatusKind, { color: string; bg: string; border: string }> = {
+  waiting_feedback: { color: 'var(--af-warn)', bg: 'var(--af-warn-soft)', border: 'var(--af-warn)' },
+  waiting_env: { color: 'var(--af-accent)', bg: 'var(--af-accent-soft)', border: 'var(--af-accent)' },
+  error_blocked: { color: 'var(--af-danger)', bg: 'var(--af-danger-soft)', border: 'var(--af-danger)' },
+  stopped: { color: 'var(--af-text)', bg: 'var(--af-surface-2)', border: 'var(--af-border)' },
+}
+const EXEC_STYLE: Record<TicketExecutionKind, { color: string; bg: string; border: string }> = {
+  running: { color: 'var(--af-accent)', bg: 'var(--af-accent-soft)', border: 'var(--af-accent)' },
+  waiting_feedback: { color: 'var(--af-warn)', bg: 'var(--af-warn-soft)', border: 'var(--af-warn)' },
+  waiting_env: { color: 'var(--af-accent)', bg: 'var(--af-accent-soft)', border: 'var(--af-accent)' },
+  waiting_children: { color: 'var(--af-text-2)', bg: 'rgba(127,127,127,0.10)', border: 'var(--af-border)' },
+  waiting_advance: { color: 'var(--af-text-2)', bg: 'rgba(127,127,127,0.10)', border: 'var(--af-border)' },
+  waiting_dispatch: { color: 'var(--af-warn)', bg: 'var(--af-warn-soft)', border: 'var(--af-warn)' },
+  not_started: { color: 'var(--af-text-2)', bg: 'rgba(127,127,127,0.08)', border: 'var(--af-border)' },
+  error_blocked: { color: 'var(--af-danger)', bg: 'var(--af-danger-soft)', border: 'var(--af-danger)' },
+  stopped: { color: 'var(--af-text-2)', bg: 'var(--af-surface-2)', border: 'var(--af-border)' },
+}
+
+/** 一节：细分隔线 + 小标题（右侧可放该节的主操作）。
+ *
+ * `collapsible`：任务正文下面的横向折叠节（流转 / 环境 / 测试环境 / 合并），默认收起、点标题展开。 */
+function Section(props: { title: string; right?: React.ReactNode; children: React.ReactNode; collapsible?: boolean }) {
+  if (props.collapsible) {
+    return (
+      <details style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 10, flex: '1 1 260px', minWidth: 240 }}>
+        <summary style={{ fontSize: 13, fontWeight: 600, opacity: 0.72, cursor: 'pointer' }}>{props.title}</summary>
+        <div style={{ marginTop: 8 }}>
+          {props.right && <div style={{ marginBottom: 6 }}>{props.right}</div>}
+          {props.children}
+        </div>
+      </details>
+    )
+  }
+  return (
+    <section style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 12, marginTop: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <span style={{ fontSize: 13, fontWeight: 600, opacity: 0.72 }}>{props.title}</span>
+        {props.right}
+      </div>
+      {props.children}
+    </section>
+  )
+}
+
+function LoadingSpinner({ label, size = 11 }: { label?: string; size?: number }) {
+  return (
+    <span
+      role="status"
+      aria-label={label ?? '正在加载'}
+      title={label ?? '正在加载'}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
+    >
+      <span
+        className="af-rec-spinner"
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: '50%',
+          border: '2px solid var(--af-border)',
+          borderTopColor: 'var(--af-accent)',
+          display: 'inline-block',
+          flexShrink: 0,
+        }}
+      />
+      {label && <span>{label}</span>}
+    </span>
+  )
+}
+
+function AgentMessageCard(props: {
+  message: InboxEvent
+  onReply: (message: InboxEvent) => void
+  onMarkRead: (ids: string[]) => void
+}) {
+  const { message: m, onReply, onMarkRead } = props
+  const [isOpen, setIsOpen] = useState(!m.read)
+  const kind = m.kind ? AGENT_KIND_LABEL[m.kind] ?? m.kind : undefined
+  return (
+    <div
+      style={{
+        border: '1px solid var(--af-border-soft)',
+        borderLeft: `3px solid ${m.read ? 'var(--af-border)' : 'var(--af-accent)'}`,
+        borderRadius: 10,
+        padding: '8px 10px',
+        background: m.read ? 'var(--af-surface-2)' : 'var(--af-accent-soft)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <span
+          title={m.actor}
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: '50%',
+            flexShrink: 0,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: 11,
+            fontWeight: 700,
+            color: '#fff',
+            background: m.actor === 'host' ? 'var(--af-text-2)' : 'var(--af-accent)',
+          }}
+        >
+          {(m.actor || 'A').slice(0, 1).toUpperCase()}
+        </span>
+        <strong style={{ fontSize: 13, minWidth: 0 }}>{m.title || '留言'}</strong>
+        {kind && (
+          <span style={{ fontSize: 10, padding: '0 6px', borderRadius: 999, background: 'rgba(127,127,127,0.12)', color: 'var(--af-text-2)' }}>{kind}</span>
+        )}
+        <span style={{ fontSize: 11, opacity: 0.5 }}>{new Date(m.createdAt).toLocaleString('zh-CN', { hour12: false })}</span>
+        {!m.read && <span title="未读" style={{ width: 7, height: 7, borderRadius: 4, background: 'var(--af-warn)', flexShrink: 0 }} />}
+        <span style={{ flex: 1 }} />
+        <button type="button" style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }} onClick={() => onReply(m)}>
+          回复
+        </button>
+        {!m.read && (
+          <button type="button" style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }} onClick={() => onMarkRead([m.id])}>
+            标为已读
+          </button>
+        )}
+      </div>
+      <div style={{ marginTop: 5, opacity: 0.92, maxHeight: isOpen ? undefined : 72, overflow: 'hidden', position: 'relative' }}>
+        <RichText text={m.detail} ticketId={m.ticketId ?? ''} style={{ fontSize: 13 }} />
+        {!isOpen && <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 28, background: 'linear-gradient(transparent, var(--af-surface, transparent))' }} />}
+      </div>
+      <button
+        type="button"
+        style={{ ...btn, padding: '1px 6px', fontSize: 11, background: 'transparent', color: 'var(--af-accent)', marginTop: 2 }}
+        onClick={() => setIsOpen((value) => !value)}
+      >
+        {isOpen ? '收起' : '展开全文'}
+      </button>
+    </div>
+  )
+}
+
+function UnreadMessageActions(props: { messages: InboxEvent[]; onMarkRead: (ids: string[]) => void }) {
+  const unread = props.messages.filter((message) => !message.read)
+  if (!unread.length) return null
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '4px 0' }}>
+      <span style={{ fontSize: 11, color: 'var(--af-warn)', fontWeight: 600 }}>{unread.length} 条未读互动</span>
+      <button
+        type="button"
+        style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }}
+        onClick={() => props.onMarkRead(unread.map((message) => message.id))}
+      >
+        全部已读
+      </button>
+    </div>
+  )
+}
+
+function summaryLine(text: string, max = 160): string {
+  const line = text
+    .split(/\r?\n/)
+    .map((value) => value.trim())
+    .find((value) => value && !value.startsWith('```')) ?? ''
+  const normalized = line.replace(/\*\*/g, '').replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim()
+  return normalized.length > max ? `${normalized.slice(0, max - 1)}…` : normalized
+}
+
+function runningStepText(item: TranscriptItem | undefined): string {
+  if (item?.kind === 'reasoning') return '正在思考'
+  if (item?.kind === 'tool') {
+    const label = conversationToolLabel(item.tool, item.text)
+    return ['读取文件', '读取图片', '搜索', '搜索网页', '访问网页', '写入文件', '编辑文件', '运行命令', '运行代码'].includes(label)
+      ? `正在${label}`
+      : '正在调用工具'
+  }
+  if (item?.kind === 'result') return '正在继续处理'
+  return '正在分析请求'
+}
+
+/** DSH 会话同款折叠行：一行动作标题 + 摘要，点开才展示正文。 */
+function StepDisclosure(props: {
+  title: string
+  summary?: string
+  open: boolean
+  onToggle: () => void
+  children: React.ReactNode
+}) {
+  const { title, summary, open, onToggle, children } = props
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        style={{
+          width: '100%',
+          minHeight: 26,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '3px 2px',
+          border: 'none',
+          background: 'transparent',
+          color: 'inherit',
+          cursor: 'pointer',
+          textAlign: 'left',
+          fontFamily: 'inherit',
+        }}
+      >
+        <span aria-hidden="true" style={{ width: 12, flexShrink: 0, fontSize: 10, opacity: 0.55, textAlign: 'center' }}>
+          {open ? '▾' : '▸'}
+        </span>
+        <span style={{ flexShrink: 0, fontSize: 12, fontWeight: 600, color: 'var(--af-text-2)' }}>{title}</span>
+        {summary && (
+          <span
+            title={summary}
+            style={{ minWidth: 0, fontSize: 11.5, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            {summary}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div style={{ marginLeft: 18, marginTop: 2, marginBottom: 4, paddingLeft: 10, borderLeft: '1px solid var(--af-border-soft)' }}>
+          {children}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ReasoningStepRow({ item, ticketId }: { item: TranscriptItem; ticketId: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <StepDisclosure title="思考" summary={summaryLine(item.text)} open={open} onToggle={() => setOpen((value) => !value)}>
+      <div style={{ opacity: 0.82, paddingBottom: 4 }}>
+        <RichText text={item.text} ticketId={ticketId} style={{ fontSize: 12.5, lineHeight: 1.55 }} />
+      </div>
+    </StepDisclosure>
+  )
+}
+
+function ResultStepRow({ item }: { item: TranscriptItem }) {
+  const [open, setOpen] = useState(false)
+  const exit = item.exitCode !== undefined && item.exitCode !== null
+    ? `退出码 ${item.exitCode}`
+    : item.isError ? '执行失败' : ''
+  const summary = [exit, summaryLine(item.text) || '无输出'].filter(Boolean).join(' · ')
+  return (
+    <StepDisclosure title="输出" summary={summary} open={open} onToggle={() => setOpen((value) => !value)}>
+      <pre
+        style={{
+          ...mono,
+          margin: '2px 0 4px',
+          padding: '7px 8px',
+          borderRadius: 6,
+          background: item.isError ? 'rgba(192,57,43,0.08)' : 'rgba(127,127,127,0.07)',
+          color: item.isError ? 'var(--af-danger)' : undefined,
+          fontSize: 11.5,
+          lineHeight: 1.5,
+          whiteSpace: 'pre-wrap',
+          overflowWrap: 'anywhere',
+          maxHeight: 260,
+          overflow: 'auto',
+        }}
+      >
+        {item.text || '无输出'}
+      </pre>
+    </StepDisclosure>
+  )
+}
+
+function ProcessItemRow({ item, ticketId }: { item: TranscriptItem; ticketId: string }) {
+  if (item.kind === 'reasoning') return <ReasoningStepRow item={item} ticketId={ticketId} />
+  if (item.kind === 'result') return <ResultStepRow item={item} />
+  const title = item.kind === 'tool' ? conversationToolLabel(item.tool, item.text) : '任务'
+  const rawSummary = item.kind === 'task' ? summaryLine(item.text, 240) : item.text.trim()
+  const genericCall = item.kind === 'tool' && /^(?:[A-Za-z0-9_]+ · )?[A-Za-z0-9_]+\(…\)$/.test(rawSummary)
+  const summary = (genericCall ? '' : rawSummary) || (item.kind === 'task' ? '已收到任务' : '已调用')
+  return (
+    <div
+      title={item.kind === 'task' ? item.text : summary}
+      style={{ minHeight: 26, display: 'flex', alignItems: 'center', gap: 6, padding: '3px 2px', fontSize: 12 }}
+    >
+      <span aria-hidden="true" style={{ width: 12, flexShrink: 0, textAlign: 'center', opacity: 0.4 }}>•</span>
+      <span style={{ flexShrink: 0, fontWeight: 600, color: 'var(--af-text-2)' }}>{title}</span>
+      <span style={{ minWidth: 0, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>
+    </div>
+  )
+}
+
+const ACTOR_LABEL: Record<string, string> = { user: '你', host: '系统', main: 'main' }
+
+/** 活动记录一行：时间 + 操作者 + 富文本正文；超长内容（如 main 的回话）默认折叠，可展开。 */
+function ActivityRow({ activity, ticketId }: { activity: Activity; ticketId: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const text = activity.text || ''
+  const long = text.length > 420
+  const actor = ACTOR_LABEL[activity.actor] ?? activity.actor
+  const isReply = activity.type === 'reply'
+  const isError = activity.type === 'error'
+  const accent = isError ? 'var(--af-danger)' : isReply ? 'var(--af-accent)' : activity.type === 'result' ? 'var(--af-ok)' : 'var(--af-border)'
+  return (
+    <div
+      style={{
+        display: 'flex',
+        gap: 8,
+        padding: '7px 9px',
+        borderRadius: 8,
+        background: isReply ? 'var(--af-accent-soft)' : isError ? 'var(--af-danger-soft)' : 'transparent',
+        borderLeft: `2px solid ${accent}`,
+      }}
+    >
+      <span style={{ fontSize: 11, opacity: 0.55, fontVariantNumeric: 'tabular-nums', flexShrink: 0, paddingTop: 2 }}>
+        {new Date(activity.at).toLocaleTimeString('zh-CN', { hour12: false })}
+      </span>
+      <span
+        title={activity.actor}
+        style={{
+          fontSize: 11,
+          flexShrink: 0,
+          padding: '1px 6px',
+          borderRadius: 999,
+          border: '1px solid var(--af-border-soft)',
+          background: 'var(--af-surface-2)',
+          color: isReply ? 'var(--af-accent)' : 'var(--af-text-2)',
+          maxHeight: 18,
+          lineHeight: '14px',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          maxWidth: 110,
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {actor}
+      </span>
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={long && !expanded ? { maxHeight: 132, overflow: 'hidden', position: 'relative' } : undefined}>
+          <RichText text={text} ticketId={ticketId} />
+          {long && !expanded && (
+            <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 36, background: 'linear-gradient(transparent, var(--af-surface, transparent))' }} />
+          )}
+        </div>
+        {long && (
+          <button
+            type="button"
+            style={{ ...btn, padding: '2px 6px', fontSize: 11, marginTop: 4, background: 'transparent', color: 'var(--af-accent)' }}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? '收起' : `展开全文（${text.length} 字）`}
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function ExecutionRecordCard(props: {
+  record: ExecutionRecord
+  ticketId: string
+  deviceNames?: Record<string, string>
+}) {
+  const { record, ticketId, deviceNames } = props
+  if (record.kind === 'reasoning') {
+    return (
+      <div style={{ borderLeft: '2px solid var(--af-border-soft)', padding: '3px 0 3px 8px' }}>
+        <ReasoningStepRow item={{ kind: 'reasoning', at: record.at, text: record.text }} ticketId={ticketId} />
+      </div>
+    )
+  }
+  let device: string | undefined
+  return (
+    <div style={{ borderLeft: '2px solid var(--af-accent)', padding: '5px 0 5px 9px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 3 }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--af-accent)' }}>执行记录</span>
+        <span style={{ fontSize: 11, opacity: 0.5 }}>
+          {new Date(record.at).toLocaleString('zh-CN', { hour12: false })}
+        </span>
+        {device && <span style={{ fontSize: 11, opacity: 0.5 }}>来自「{device}」</span>}
+      </div>
+      <RichText text={record.text} ticketId={ticketId} style={{ fontSize: 14 }} />
+    </div>
+  )
+}
+
+export function Detail(props: {
+  ticket: Ticket
+  project?: Project
+  workflows?: WorkflowDef[]
+  roleLabel?: Record<string, string>
+  unreadInbox?: InboxEvent[]
+  activities: Activity[]
+  service?: ServiceLike
+  onChanged: () => Promise<void>
+  onClose: () => void
+  onError: (msg: string) => void
+  /** M20：同项目的任务，用来找父任务 / 子任务。 */
+  relatedTickets?: Ticket[]
+  /** M20：点父任务 / 子任务时打开对应详情。 */
+  onOpenTicket?: (id: string) => void
+  /** 这张票的 agent 留言（含已读），详情里按时间展示并支持逐条回复。 */
+  ticketInbox?: InboxEvent[]
+  deviceNames?: Record<string, string>
+  localDeviceId?: string
+  /** #16 open_round：展开并滚到该轮卡片（seq 变化即触发；ticketId 防止换票后误滚同名轮次）。 */
+  roundFocus?: { ticketId?: string; node: string; round: number; seq: number } | null
+  /** #49：运行账本快照；详情页据此展示该票待手动确认的 unknown 副作用（原顶部横幅迁入）。 */
+  runtime?: RuntimeView | null
+  /** 副作用确认成功后刷新运行账本与任务状态。 */
+  onRuntimeChanged?: () => void
+}) {
+  const { ticket, project, workflows = [], roleLabel = {}, unreadInbox = [], ticketInbox = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, deviceNames = {}, localDeviceId, roundFocus, runtime = null, onRuntimeChanged } = props
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState(ticket.title)
+  const [description, setDescription] = useState(ticket.description)
+  // 执行记录：每一轮子代理一份（历史轮次 + 最新一轮），各自读一份 transcript；运行中的轮次每 2.5s 刷新。
+  const [rounds, setRounds] = useState<NodeRoundView[]>([])
+  const [executionRecords, setExecutionRecords] = useState<Ticket['executionRecords']>([])
+  const [ticketActivities, setTicketActivities] = useState<Activity[]>([])
+  const shownActivities = ticketActivities.length ? ticketActivities : activities
+  const traceTree = useMemo(() => buildTaskTrace({
+    ticket,
+    executionRecords: executionRecords ?? [],
+    rounds,
+    messages: ticketInbox,
+    activities: shownActivities,
+  }), [ticket, executionRecords, rounds, ticketInbox, shownActivities])
+  const [roundsLoaded, setRoundsLoaded] = useState(false)
+  const [stopStatus, setStopStatus] = useState<StopStatus | null>(null)
+  const [executionStatus, setExecutionStatus] = useState<TicketExecutionStatus | null>(null)
+  const [redispatchBusy, setRedispatchBusy] = useState(false)
+  const [redispatchNotice, setRedispatchNotice] = useState('')
+  const [requestDispatchBusy, setRequestDispatchBusy] = useState(false)
+  const [requestDispatchNotice, setRequestDispatchNotice] = useState('')
+  const [waitReasonBusy, setWaitReasonBusy] = useState(false)
+  const [continueBusy, setContinueBusy] = useState(false)
+  const [continueNotice, setContinueNotice] = useState('')
+  const [transcripts, setTranscripts] = useState<Record<string, Transcript>>({})
+  const traceTimeline = useMemo(() => {
+    const roundActivityAt: Record<string, number> = {}
+    for (const [key, transcript] of Object.entries(transcripts)) {
+      const at = Math.max(
+        transcript.updatedAt ?? 0,
+        ...transcript.items.map((item) => item.at ?? 0),
+      )
+      if (at > 0) roundActivityAt[key] = at
+    }
+    return buildTaskTimeline(traceTree, {
+      rounds,
+      executionRecords: executionRecords ?? [],
+      roundActivityAt,
+    })
+  }, [traceTree, rounds, executionRecords, transcripts])
+  const traceMessages = useMemo(
+    () => traceTimeline.flatMap((item) => item.kind === 'message' ? [item.message] : []),
+    [traceTimeline],
+  )
+  const traceExecutionCount = useMemo(
+    () => traceTimeline.filter((item) => item.kind === 'round' || item.kind === 'record').length,
+    [traceTimeline],
+  )
+  const traceInteractionCount = useMemo(
+    () => traceTimeline.filter((item) => item.kind === 'message' || item.kind === 'interaction').length,
+    [traceTimeline],
+  )
+  // 每一轮的工作步骤默认折叠；回复正文直接展示，符合 DSH 会话的阅读顺序。
+  const [stepsOpen, setStepsOpen] = useState<Record<string, boolean>>({})
+  const [sessionIds, setSessionIds] = useState<Record<string, string>>({})
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({})
+  const [folded, setFolded] = useState<Record<string, boolean>>({})
+  // #16 open_round：轮次卡片默认展开，导航打开 = folded=false + 滚到卡片。
+  const scrolledRoundSeqRef = useRef(-1)
+  useEffect(() => {
+    if (!roundFocus || (roundFocus.ticketId && roundFocus.ticketId !== ticket.id)) return
+    const key = roundKey(roundFocus.node, roundFocus.round)
+    setFolded((m) => (m[key] === false ? m : { ...m, [key]: false }))
+  }, [roundFocus?.seq])
+  useEffect(() => {
+    if (!roundFocus || (roundFocus.ticketId && roundFocus.ticketId !== ticket.id)) return
+    if (scrolledRoundSeqRef.current === roundFocus.seq) return
+    const key = roundKey(roundFocus.node, roundFocus.round)
+    // 轮次列表是异步拉的：等目标轮次出现后再滚（同 seq 只滚一次）。
+    if (!rounds.some((r) => roundKey(r.nodeId, r.round) === key)) return
+    scrolledRoundSeqRef.current = roundFocus.seq
+    const frame = requestAnimationFrame(() => {
+      const card = Array.from(document.querySelectorAll<HTMLElement>('[data-round-key]'))
+        .find((node) => node.dataset.roundKey === key)
+      card?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [roundFocus?.seq, rounds])
+  const loadedRef = useRef<Set<string>>(new Set())
+  // 读取失败的轮次 60 秒内不自动重试。否则详情每 2 秒轮询会把已删除/远端会话
+  // 反复打成本机 not found，既刷满问题账本，也持续占用宿主日志读取。
+  const transcriptRetryRef = useRef<Map<string, number>>(new Map())
+  const snapshotRequestedRef = useRef(false)
+  const ticketRef = useRef(ticket.id)
+  ticketRef.current = ticket.id
+  const runningKey = rounds
+    .filter((r) => !r.finishedAt && !r.remote && r.live !== false)
+    .map((r) => roundKey(r.nodeId, r.round))
+    .join(',')
+  const [check, setCheck] = useState<MergeCheckView | null>(null)
+  const [mergeResult, setMergeResult] = useState<{ merged: boolean; summary: string; conflictFiles: string[] } | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [envBusy, setEnvBusy] = useState(false)
+  const [bindBusy, setBindBusy] = useState(false)
+  const [bindNotice, setBindNotice] = useState('')
+  const currentSessionId = service?.currentSession?.()
+  const boundToCurrent = !!currentSessionId && ticket.creatorSessionId === currentSessionId
+  const sessionBridge = sessionBridgePolicy(ticket, localDeviceId ?? ticket.executionDeviceId)
+  // 回复任务：统一投给任务 main；host 会自动带上任务 / 节点上下文。
+  // 未发送的回复按 ticket 存 localStorage，离开详情再回来不丢。
+  const [initialReplyDraft] = useState(() => loadReplyDraft(ticket.id))
+  const [replyText, setReplyText] = useState(initialReplyDraft?.text ?? '')
+  const [replyBusy, setReplyBusy] = useState(false)
+  const [replyError, setReplyError] = useState('')
+  const [replyNotice, setReplyNotice] = useState('')
+  const replyRef = useRef<HTMLTextAreaElement>(null)
+  /** 正在回复某条 agent 留言。 */
+  const [replyQuote, setReplyQuote] = useState<{ id: string; title: string } | null>(initialReplyDraft?.quote ?? null)
+  /** 回复直投目标：留言来自仍在运行的节点子代理时直投它，否则回退 main。 */
+  const [replyNode, setReplyNode] = useState<{ nodeId: string; round: number } | null>(initialReplyDraft?.node ?? null)
+  const [attachments, setAttachments] = useState<Array<{ name: string; path: string }>>(initialReplyDraft?.attachments ?? [])
+  const fileRef = useRef<HTMLInputElement>(null)
+  const draftTicketRef = useRef<string | null>(null)
+  useEffect(() => {
+    // 切换任务时先读新票的草稿；同一票内状态变化则落盘。
+    if (draftTicketRef.current !== ticket.id) {
+      draftTicketRef.current = ticket.id
+      const draft = loadReplyDraft(ticket.id)
+      setReplyText(draft?.text ?? '')
+      setReplyQuote(draft?.quote ?? null)
+      setReplyNode(draft?.node ?? null)
+      setAttachments(draft?.attachments ?? [])
+      setReplyError('')
+      return
+    }
+    const draft = { text: replyText, attachments, quote: replyQuote, node: replyNode, savedAt: Date.now() }
+    if (isEmptyReplyDraft(draft)) clearReplyDraft(ticket.id)
+    else saveReplyDraft(ticket.id, draft)
+  }, [ticket.id, replyText, attachments, replyQuote, replyNode])
+
+  // 正文里的本地文档链接走 DSH document preview；http(s) 走右侧内置浏览器。
+  const docSessionId = ticket.creatorSessionId ?? ticket.sessionId ?? project?.mainSessionId ?? service?.currentSession?.()
+  const docWorkspacePath = docSessionId ? service?.workspaceFor?.(docSessionId)?.path : undefined
+  useEffect(() => {
+    setDocTarget({ sessionId: docSessionId, workspacePath: docWorkspacePath })
+    return () => setDocTarget(undefined)
+  }, [docSessionId, docWorkspacePath])
+  const [docNotice, setDocNotice] = useState<(DocNotice & { id: number }) | null>(null)
+  // RichText 正文链接的失败 / 信息提示走详情底部 snackbar，8 s 自动消失（D6 / R6-3）。
+  useEffect(() => {
+    installDocNoticeSink((notice) => setDocNotice({ ...notice, id: Date.now() }))
+    return () => installDocNoticeSink(undefined)
+  }, [])
+  useEffect(() => {
+    if (!docNotice) return
+    const timer = setTimeout(() => setDocNotice(null), 8000)
+    return () => clearTimeout(timer)
+  }, [docNotice])
+
+  // 执行记录里按节点回复：每个节点/轮次一个内联输入框。
+  const [nodeReply, setNodeReply] = useState<{ nodeId: string; round: number } | null>(null)
+  const [nodeReplyText, setNodeReplyText] = useState('')
+  const [nodeReplyBusy, setNodeReplyBusy] = useState(false)
+  const [nodeReplyError, setNodeReplyError] = useState('')
+  // M20 子任务：详情里直接在当前任务下建子任务。
+  const [subtaskTitle, setSubtaskTitle] = useState('')
+  const [subtaskError, setSubtaskError] = useState('')
+  const [subtaskBusy, setSubtaskBusy] = useState(false)
+  // M21：迁 done 但还有后续节点时，先弹确认框（列剩余节点 + 原因）。
+  const [skipAsk, setSkipAsk] = useState<{ to: string; nodes: Array<{ nodeId: string; title: string }> } | null>(null)
+  // 历史轮次可能停在对齐前的旧节点上：先看票里留的旧节点名，再看当前快照。
+  const nodeLabel = (id: string) => id === '__main__'
+    ? '任务主会话'
+    : ticket.legacyStepLabels?.[id] ?? columnLabel(ticket.workflowSteps, id)
+  const targets = legalTargets(ticket)
+  // gate 节点（模板 gate: true）出边必须带 verdict；详情里给一个结论选择，否则用户从 UI 过不去。
+  const gate = isGateStep(ticket.workflowSteps, ticket.status)
+  const currentStep = ticket.workflowSteps.find((s) => (s.id ?? s.name) === ticket.status)
+  const userApproval = isUserGateTicket(ticket)
+  const releaseApproval = userApproval && currentStep?.approvalKind === 'release'
+  const releasePlanStep = currentStep?.requiresReleasePlan === true
+  const productionReleaseStep =
+    currentStep?.deploymentScope === 'production'
+    || currentStep?.requiresReleaseLive === true
+    || (currentStep?.requiresReleaseApproval === true && currentStep?.recoveryKind === undefined)
+  const mergeCurrentStep = currentStep?.opens_pr === true
+    || currentStep?.evidence === 'merge'
+    || currentStep?.requiresAcceptedCommit === true
+  const mergeActionAvailable = ticket.status === 'done' || mergeCurrentStep
+  const recoveryKind = currentStep?.recoveryKind
+  const previewStep = currentStep?.requiresPreview === true
+  const [verdict, setVerdict] = useState<'pass' | 'fail'>('pass')
+  const [acceptanceNote, setAcceptanceNote] = useState('')
+  const [recoveryAction, setRecoveryAction] = useState<'merge-revert' | 'release-rollback' | null>(null)
+  const [recoveryReason, setRecoveryReason] = useState('')
+  const [recoveryBusy, setRecoveryBusy] = useState(false)
+  const [releaseTargetAsk, setReleaseTargetAsk] = useState<{
+    targetId: string
+    status: 'live' | 'failed'
+    label: string
+  } | null>(null)
+  const [releaseTargetEvidence, setReleaseTargetEvidence] = useState('')
+  const [releaseTargetBusy, setReleaseTargetBusy] = useState(false)
+  // gate 上按结论过滤按钮：fail 只留打回边（+ 系统态），pass 不留打回边；老快照没有打回边时不过滤。
+  const shownTargets = userApproval
+    ? gateTargets(ticket.workflowEdges, ticket.status, targets, verdict).filter((to) =>
+        ticket.workflowEdges.some(
+          (e) => e.from === ticket.status && e.to === to && (verdict === 'fail' ? e.kind === 'reject' : e.kind !== 'reject'),
+        ),
+      )
+    : gate
+      ? gateTargets(ticket.workflowEdges, ticket.status, targets, verdict)
+      : targets
+
+  useEffect(() => {
+    setTitle(ticket.title)
+    setDescription(ticket.description)
+  }, [ticket.id, ticket.title, ticket.description])
+
+  useEffect(() => {
+    setRecoveryAction(null)
+    setRecoveryReason('')
+    setReleaseTargetAsk(null)
+    setReleaseTargetEvidence('')
+  }, [ticket.id])
+
+  const save = async () => {
+    const r = await command({ op: 'ticket.update', input: { ticketId: ticket.id, patch: { title, description } } })
+    if (!r.ok) return onError(r.error?.message ?? '保存失败')
+    setEditing(false)
+    await onChanged()
+  }
+
+  const loadTranscript = async (view: NodeRoundView) => {
+    if (!view.sessionId || view.remote) return
+    const key = roundKey(view.nodeId, view.round)
+    const retryAt = transcriptRetryRef.current.get(key) ?? 0
+    if (retryAt > Date.now()) return
+    const forTicket = ticket.id
+    const r = await command<{ sessionId: string; transcript: Transcript }>({
+      op: 'ticket.readNodeSession',
+      input: { ticketId: forTicket, nodeId: view.nodeId, round: view.round },
+    })
+    if (ticketRef.current !== forTicket) return
+    if (!r.ok) {
+      setReadErrors((m) => ({ ...m, [key]: r.error?.message ?? '读取失败' }))
+      transcriptRetryRef.current.set(key, Date.now() + 60_000)
+      return
+    }
+    transcriptRetryRef.current.delete(key)
+    loadedRef.current.add(key)
+    setReadErrors((m) => {
+      const next = { ...m }
+      delete next[key]
+      return next
+    })
+    if (!r.result) return
+    setTranscripts((m) => ({ ...m, [key]: r.result!.transcript }))
+    setSessionIds((m) => ({ ...m, [key]: r.result!.sessionId }))
+  }
+
+  const interrupt = async (nodeId: string) => {
+    const r = await command({ op: 'ticket.interruptNode', input: { ticketId: ticket.id, nodeId } })
+    if (!r.ok) return onError(r.error?.message ?? '中断失败')
+    await onChanged()
+  }
+
+  // 会话已经不在宿主里、但这一轮没有 finishedAt：手动标记结束，任务才能继续流转。
+  const finishRound = async (nodeId: string) => {
+    const r = await command({ op: 'ticket.finishNode', input: { ticketId: ticket.id, nodeId } })
+    if (!r.ok) return onError(r.error?.message ?? '标记结束失败')
+    await onChanged()
+  }
+
+  const continueExecution = async () => {
+    if (continueBusy) return
+    setContinueBusy(true)
+    setContinueNotice('')
+    try {
+      // 防跳出兜底：右侧主视图若停在未绑定工作台的会话（普通会话 / 子代理会话），
+      // 一旦后端投递消息触发 sessions.list 刷新，DSH 宿主 selectionChanged() 会直接退出工作台。
+      // 所以发消息前先切回这张票已绑定工作台的创建者 main 会话。
+      const cur = service?.currentSession?.()
+      // 某些工作台客户端注册缺少 entry name 时，ownsSession 会抛
+      // “Workbench registration requires a client package entry name.”。
+      // 这时不让它阻断“继续执行”，按“已归属”处理，命令仍正常发后端。
+      const owned = (id?: string | null) => {
+        if (!id) return false
+        if (!service?.ownsSession) return true
+        try {
+          return service.ownsSession(id)
+        } catch {
+          return true
+        }
+      }
+      const curOwned = owned(cur)
+      const home = ticket.creatorSessionId ?? ticket.sessionId
+      const homeOwned = owned(home)
+      if (service && home && homeOwned && !curOwned) {
+        // 与 selectTicket 提交侧共用同一套归档 / 未知会话守卫（#16 §3.3）。
+        showTicketSessionGuarded(service, ticket.number, home, onError)
+      }
+      const r = await command<{ via: 'subagent' | 'main_fallback'; nodeId: string; sessionId: string; fallbackReason?: string }>({
+        op: 'ticket.continueNode',
+        input: { ticketId: ticket.id, ...(stopStatus?.nodeId ? { nodeId: stopStatus.nodeId } : {}) },
+      })
+      if (!r.ok || !r.result) {
+        onError(r.error?.message ?? '继续执行失败')
+        return
+      }
+      setContinueNotice(
+        r.result.via === 'subagent'
+          ? '已继续执行原来的子代理'
+          : '原会话无法直接恢复，已转交主会话继续执行',
+      )
+      await onChanged()
+    } finally {
+      setContinueBusy(false)
+    }
+  }
+
+  const createSubtask = async () => {
+    const title = subtaskTitle.trim()
+    if (!title || subtaskBusy) return
+    setSubtaskBusy(true)
+    setSubtaskError('')
+    try {
+      const r = await command({ op: 'ticket.create', input: { projectId: ticket.projectId, parentId: ticket.id, title, actor: 'user' } })
+      if (!r.ok) {
+        setSubtaskError(r.error?.message ?? '新建子任务失败')
+        return
+      }
+      setSubtaskTitle('')
+      await onChanged()
+    } finally {
+      setSubtaskBusy(false)
+    }
+  }
+
+  const moveTo = async (to: string, skip?: { reason: string }) => {
+    const r = releaseApproval
+      ? await command({
+          op: 'ticket.decideReleaseApproval',
+          input: { ticketId: ticket.id, decision: verdict, to, note: acceptanceNote.trim() || undefined },
+        })
+      : userApproval
+      ? await command({
+          op: 'ticket.decideAcceptance',
+          input: { ticketId: ticket.id, decision: verdict, to, note: acceptanceNote.trim() || undefined },
+        })
+      : await command({
+          op: 'ticket.move',
+          input: {
+            ticketId: ticket.id,
+            to,
+            actor: 'user',
+            ...(gate ? { verdict } : {}),
+            ...(skip ? { skipRemaining: true, skipReason: skip.reason } : {}),
+          },
+        })
+    if (!r.ok) onError(r.error?.message ?? '迁移失败')
+    await onChanged()
+  }
+
+  const deployPreview = async () => {
+    const r = await command({ op: 'ticket.deployPreview', input: { ticketId: ticket.id } })
+    if (!r.ok) return onError(r.error?.message ?? '验收预览准备失败')
+    await onChanged()
+  }
+
+  const prepareRelease = async () => {
+    const r = await command({ op: 'ticket.prepareRelease', input: { ticketId: ticket.id } })
+    if (!r.ok) return onError(r.error?.message ?? '生成发布计划失败')
+    await onChanged()
+  }
+
+  const executeRelease = async () => {
+    if (!window.confirm('将按用户已批准的计划更新真实服务器 / App 发布渠道，确认继续？')) return
+    const r = await command({ op: 'ticket.executeRelease', input: { ticketId: ticket.id } })
+    if (!r.ok) return onError(r.error?.message ?? '执行正式发布失败')
+    await onChanged()
+  }
+
+  const openReleaseTargetConfirm = (targetId: string, status: 'live' | 'failed', label: string) => {
+    setReleaseTargetAsk({ targetId, status, label })
+    setReleaseTargetEvidence('')
+  }
+
+  const confirmReleaseTarget = async () => {
+    if (!releaseTargetAsk || releaseTargetBusy) return
+    const evidence = releaseTargetEvidence.trim()
+    if (!evidence) return onError(releaseTargetAsk.status === 'live' ? '请填写商店链接或发布证据' : '请填写失败原因')
+    setReleaseTargetBusy(true)
+    try {
+      const r = await command({
+        op: 'ticket.confirmReleaseTarget',
+        input: {
+          ticketId: ticket.id,
+          targetId: releaseTargetAsk.targetId,
+          status: releaseTargetAsk.status,
+          evidence,
+        },
+      })
+      if (!r.ok) return onError(r.error?.message ?? '确认发布目标失败')
+      setReleaseTargetAsk(null)
+      setReleaseTargetEvidence('')
+      await onChanged()
+    } finally {
+      setReleaseTargetBusy(false)
+    }
+  }
+
+  const submitRecovery = async () => {
+    if (!recoveryAction || recoveryBusy) return
+    const reason = recoveryReason.trim()
+    if (!reason) return onError(recoveryAction === 'merge-revert' ? '请填写撤销合并原因' : '请填写正式发布回滚原因')
+    setRecoveryBusy(true)
+    try {
+      const r =
+        recoveryAction === 'merge-revert'
+          ? await command({ op: 'ticket.revertMerge', input: { ticketId: ticket.id, reason } })
+          : await command({ op: 'ticket.rollbackRelease', input: { ticketId: ticket.id, reason } })
+      if (!r.ok) {
+        return onError(r.error?.message ?? (recoveryAction === 'merge-revert' ? '撤销合并失败' : '回滚正式发布失败'))
+      }
+      setRecoveryAction(null)
+      setRecoveryReason('')
+      await onChanged()
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const moveWithSkipCheck = (to: string) => {
+    if (to === 'done') {
+      const nodes = remainingSteps(ticket)
+      if (nodes.length) {
+        setSkipAsk({ to, nodes })
+        return
+      }
+    }
+    void moveTo(to)
+  }
+
+  const sendReply = async () => {
+    const text = replyText.trim()
+    if (!text || replyBusy) return
+    setReplyBusy(true)
+    setReplyError('')
+    setReplyNotice('')
+    try {
+      const r = await command({
+        op: 'ticket.reply',
+        input: {
+          ticketId: ticket.id,
+          text,
+          target: replyNode ? 'node' : 'ticket',
+          ...(replyNode ? { nodeId: replyNode.nodeId, round: replyNode.round } : {}),
+          ...(replyQuote ? { replyTo: replyQuote.id } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        },
+      })
+      if (!r.ok) {
+        setReplyError(r.error?.message ?? '回复失败')
+        return
+      }
+      setReplyText('')
+      setReplyQuote(null)
+      setReplyNode(null)
+      setAttachments([])
+      clearReplyDraft(ticket.id)
+      if (replyRef.current) replyRef.current.style.height = 'auto'
+      await onChanged()
+    } finally {
+      setReplyBusy(false)
+    }
+  }
+
+  const replyToMessage = (m: InboxEvent) => {
+    const ref = m.nodeId ? ticket.nodeSessions?.[m.nodeId] : undefined
+    const direct = !!ref?.sessionId && !ref.finishedAt && !ref.interruptedAt && !ref.supersededAt
+    setReplyQuote({ id: m.id, title: m.title || '留言' })
+    setReplyNode(direct && m.nodeId ? { nodeId: m.nodeId, round: ref?.round ?? 0 } : null)
+    replyRef.current?.focus()
+  }
+
+  const markMessagesRead = async (ids: string[]) => {
+    if (!ids.length) return
+    const r = await command({ op: 'inbox.markRead', input: { ids } })
+    if (r.ok) await onChanged()
+  }
+
+  const sendNodeReply = async () => {
+    if (!nodeReply) return
+    const text = nodeReplyText.trim()
+    if (!text || nodeReplyBusy) return
+    setNodeReplyBusy(true)
+    setNodeReplyError('')
+    setReplyNotice('')
+    try {
+      const r = await command({
+        op: 'ticket.reply',
+        input: { ticketId: ticket.id, text, target: 'node', nodeId: nodeReply.nodeId, round: nodeReply.round },
+      })
+      if (!r.ok) {
+        setNodeReplyError(r.error?.message ?? '回复失败')
+        return
+      }
+      setNodeReplyText('')
+      setNodeReply(null)
+      await onChanged()
+    } finally {
+      setNodeReplyBusy(false)
+    }
+  }
+
+  // 回复框：默认一行高，内容多了向下长（最多 ~6 行），发送后回到一行。
+  const fitReply = (el: HTMLTextAreaElement) => {
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`
+  }
+  // 草稿恢复时内容可能已经有好几行，自动把输入框撑到对应高度。
+  useEffect(() => {
+    if (replyRef.current) fitReply(replyRef.current)
+  }, [replyText])
+
+  // 打开详情 / 任务有更新（新一轮派发、回写）时重拉轮次列表；新出现且「已完成」或「会话已经没了」的轮次补读一次输出
+  // （停止的那轮也有值得看的输出，不能停在「读取输出…」）。还有没结束的轮次时每 5s 重拉一次：
+  // 子代理会不会突然没了（Harness 重启 / 一次性跑完）只有宿主知道。
+  useEffect(() => {
+    let alive = true
+    let busy = false
+    const run = async () => {
+      if (busy || document.hidden) return
+      busy = true
+      try {
+        const r = await command<{
+          rounds: NodeRoundView[]
+          executionRecords?: Ticket['executionRecords']
+          activities?: Activity[]
+          stopStatus?: StopStatus
+          executionStatus?: TicketExecutionStatus
+        }>({
+          op: 'ticket.nodeRounds',
+          input: { ticketId: ticket.id, snapshotRequest: !snapshotRequestedRef.current },
+        })
+        if (!alive || !r.ok || !r.result) return
+        snapshotRequestedRef.current = true
+        const list = r.result.rounds
+        setRounds((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list)
+        setExecutionRecords((previous) => (
+          JSON.stringify(previous) === JSON.stringify(r.result!.executionRecords ?? [])
+            ? previous
+            : r.result!.executionRecords ?? []
+        ))
+        if (r.result.activities) {
+          setTicketActivities((previous) => (
+            JSON.stringify(previous) === JSON.stringify(r.result!.activities)
+              ? previous
+              : r.result!.activities!
+          ))
+        }
+        setStopStatus((previous) => (
+          JSON.stringify(previous) === JSON.stringify(r.result!.stopStatus ?? null)
+            ? previous
+            : r.result!.stopStatus ?? null
+        ))
+        setExecutionStatus((previous) => (
+          JSON.stringify(previous) === JSON.stringify(r.result!.executionStatus ?? null)
+            ? previous
+            : r.result!.executionStatus ?? null
+        ))
+        setRoundsLoaded(true)
+        await Promise.all(
+          list
+            .filter((x) => x.sessionId && !x.remote && (x.finishedAt || x.live === false) && !loadedRef.current.has(roundKey(x.nodeId, x.round)))
+            .map((x) => loadTranscript(x)),
+        )
+      } finally {
+        busy = false
+      }
+    }
+    void run()
+    const timer = setInterval(() => void run(), 2000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticket.id, ticket.updatedAt])
+
+  // 换了一张票：清掉上一张的输出缓存。回复草稿不在这里清：
+  // 上面的草稿 effect 会按 ticket.id 读取新票的草稿并覆盖回复状态。
+  useEffect(() => {
+    setRounds([])
+    setExecutionRecords([])
+    setTicketActivities([])
+    setTranscripts({})
+    setSessionIds({})
+    setReadErrors({})
+    setFolded({})
+    setStepsOpen({})
+    setNodeReply(null)
+    setNodeReplyText('')
+    setNodeReplyError('')
+    loadedRef.current = new Set()
+    transcriptRetryRef.current = new Map()
+    snapshotRequestedRef.current = false
+  }, [ticket.id])
+
+  // 运行中的轮次：每 2.5s 读一次输出并滚到底；已完成的轮次不打断用户往上翻。
+  const roundsRef = useRef(rounds)
+  roundsRef.current = rounds
+  useEffect(() => {
+    if (!runningKey) return
+    let busy = false
+    const tick = async () => {
+      if (busy || document.hidden) return
+      busy = true
+      try {
+        const keys = new Set(runningKey.split(','))
+        await Promise.all(
+          roundsRef.current.filter((x) => keys.has(roundKey(x.nodeId, x.round))).map((x) => loadTranscript(x).catch(() => undefined)),
+        )
+      } finally {
+        busy = false
+      }
+    }
+    void tick()
+    const timer = setInterval(() => void tick(), 2500)
+    return () => clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticket.id, runningKey])
+
+  const runCheck = async () => {
+    setMergeResult(null)
+    const r = await command<MergeCheckView>({ op: 'ticket.mergeCheck', input: { ticketId: ticket.id } })
+    if (!r.ok) return onError(r.error?.message ?? '检查失败')
+    setCheck(r.result!)
+  }
+
+  const runMerge = async () => {
+    const r = await command<{ merged: boolean; summary: string; conflictFiles: string[] }>({
+      op: 'ticket.merge',
+      input: { ticketId: ticket.id, mode: 'no-ff' },
+    })
+    if (!r.ok) return onError(r.error?.message ?? '合并失败')
+    setMergeResult(r.result!)
+    setCheck(null)
+    await onChanged()
+  }
+
+  const runAbort = async () => {
+    const r = await command<{ summary: string }>({ op: 'ticket.mergeAbort', input: { ticketId: ticket.id } })
+    if (!r.ok) return onError(r.error?.message ?? '回滚失败')
+    setMergeResult(null)
+    await onChanged()
+  }
+
+  const template = workflows.find((w) => w.templateId === ticket.workflowId)
+  const [remapTo, setRemapTo] = useState('')
+
+  const prepareEnv = async () => {
+    const cmds = project?.setupCommands ?? []
+    if (cmds.length && !window.confirm(`将在任务工作区里依次执行以下 ${cmds.length} 条命令：\n\n${cmds.join('\n')}\n\n确认执行？`)) return
+    setEnvBusy(true)
+    const r = await command<{ setup?: { ok: boolean; skipped: boolean } }>({
+      op: 'ticket.prepareWorktree',
+      input: { ticketId: ticket.id, confirmSetup: true },
+    })
+    setEnvBusy(false)
+    if (!r.ok) return onError(r.error?.message ?? '准备环境失败')
+    await onChanged()
+  }
+
+  const redispatch = async () => {
+    if (redispatchBusy) return
+    setRedispatchBusy(true)
+    setRedispatchNotice('')
+    try {
+      const r = await command({
+        op: 'ticket.redispatch',
+        input: { ticketId: ticket.id, nodeId: ticket.status },
+      })
+      if (!r.ok) return onError(r.error?.message ?? '重新派发失败')
+      setRedispatchNotice('已请主会话根据上一轮上下文重新选择执行模式并派发；若 1 分钟内仍没有新轮次，请检查主会话。')
+      await onChanged()
+    } finally {
+      setRedispatchBusy(false)
+    }
+  }
+
+  const requestDispatch = async () => {
+    if (requestDispatchBusy) return
+    setRequestDispatchBusy(true)
+    setRequestDispatchNotice('')
+    try {
+      const r = await command({
+        op: 'ticket.requestDispatch',
+        input: { ticketId: ticket.id, nodeId: ticket.status },
+      })
+      if (!r.ok) return onError(r.error?.message ?? '请求派发失败')
+      setRequestDispatchNotice('已请主会话安排当前节点执行；若 1 分钟内仍没有新轮次，请检查主会话。')
+      await onChanged()
+    } finally {
+      setRequestDispatchBusy(false)
+    }
+  }
+
+  const markWaitingForUser = async () => {
+    if (waitReasonBusy) return
+    setWaitReasonBusy(true)
+    try {
+      const r = await command({
+        op: 'ticket.setWaitReason',
+        input: {
+          ticketId: ticket.id,
+          reason: 'waiting_human',
+          note: '你手动标记为等待回复：main 表示需要你确认或回复',
+        },
+      })
+      if (!r.ok) return onError(r.error?.message ?? '标记失败')
+      await onChanged()
+    } finally {
+      setWaitReasonBusy(false)
+    }
+  }
+
+  const roleText = ticket.assigneeRole ? roleLabel[ticket.assigneeRole] ?? ticket.assigneeRole : '未指定角色'
+  // 这张票用的流程模板：和项目默认模板不同时，看板列会和其它票不一样（比如简易看板的「进行中」）。
+  const workflowName = workflows.find((w) => w.templateId === ticket.workflowId)?.name ?? ticket.workflowId
+  const nonDefaultWorkflow = !!project?.defaultWorkflowId && ticket.workflowId !== project.defaultWorkflowId
+  // M20 父子关系：父任务链接、子任务列表、完成进度。
+  const parentTicket = ticket.parentId ? relatedTickets.find((t) => t.id === ticket.parentId) : undefined
+  const childTickets = relatedTickets.filter((t) => t.parentId === ticket.id && !t.archived)
+  const doneChildren = childTickets.filter((t) => t.status === 'done' || t.status === 'cancelled').length
+  // #30：父任务子任务进度摘要（x/y 完成 · 分桶）与集成状态。
+  const childrenProgress = childTickets.length ? childProgress(childTickets) : undefined
+  const childStatusText = (c: Ticket): string => {
+    const bucket = childBucket(c)
+    if (bucket === 'done') return childDeliveryLabel(c, ticket).replace(/^完成 · /, '')
+    if (c.waitReason === 'waiting_env' || c.env?.status === 'waiting' || c.env?.status === 'provisioning') return '等待环境'
+    if (c.waitReason === 'no_agent') return '待派发'
+    return c.status === 'blocked' ? (SYSTEM_LABEL[c.status] ?? CHILD_BUCKET_LABEL.blocked) : CHILD_BUCKET_LABEL[bucket]
+  }
+  const integrationLine = (() => {
+    const integration = ticket.integration
+    if (!integration || !childTickets.length) return undefined
+    if (integration.status === 'conflict' && integration.conflict) {
+      // M2：冲突所在仓库（关联仓库冲突收尾要带 repositoryId）；旧记录没有 repositoryId → 主仓库。
+      const repositoryId = integration.conflict.repositoryId ?? 'primary'
+      const repoLabel = repositoryId === 'primary'
+        ? '主仓库'
+        : `仓库 ${project?.repositories?.find((item) => item.id === repositoryId)?.name ?? repositoryId}`
+      const concludeArgs = repositoryId === 'primary' ? 'concludeMerge=true' : `concludeMerge=true, repositoryId=${repositoryId}`
+      return { color: 'var(--af-danger)', text: `集成冲突：#${integration.conflict.number}（${repoLabel} · ${integration.conflict.files.slice(0, 5).join(', ') || integration.conflict.branch}）· 在本任务该仓库 worktree 解决后用 alflow_commit_worktree(${concludeArgs}) 收尾` }
+    }
+    if (integration.status === 'deferred') {
+      return { color: 'var(--af-warn)', text: `待集成：${integration.deferredReason ?? '父任务 worktree 有未提交改动'}` }
+    }
+    // merged[] 每个「子任务 × 仓库」一条，按子任务去重计数；skipped 分「已在父分支」和其它原因（父任务无代码交付 / 分支不存在）——
+    // 后两类是「没并入」：主行只给数量，明细（哪个子任务、为什么）放 hover。
+    const mergedChildren = new Set(integration.merged.map((m) => m.ticketId)).size
+    const contained = integration.skipped.filter((s) => s.reason === INTEGRATION_SKIP_CONTAINED).length
+    const notMerged = integration.skipped.filter((s) => s.reason !== INTEGRATION_SKIP_CONTAINED)
+    const parts = [`已并入 ${mergedChildren} 个子任务分支`]
+    if (contained) parts.push(`${contained} 个已在父分支`)
+    if (notMerged.length) parts.push(`${notMerged.length} 个未并入`)
+    const detail = notMerged.map((s) => `#${s.number}：${s.reason}`).join('\n')
+    return {
+      color: notMerged.length && !mergedChildren ? 'var(--af-warn)' : 'var(--af-ok)',
+      text: `集成：${parts.join(' · ')}${integration.head ? ` · HEAD ${integration.head.slice(0, 8)}` : ''}`,
+      ...(detail ? { detail } : {}),
+    }
+  })()
+  // 顶栏的「执行」状态：和任务所在节点（进行中 / 需求评审…）分开，节点是流程位置，不代表还有子代理在跑。
+  const open = rounds.filter((r) => !r.finishedAt && !r.supersededAt && !r.interruptedAt)
+  const stuckCount = open.filter((r) => r.state === 'stuck').length
+  const endedCount = open.filter((r) => r.state === 'ended_no_result').length
+  const runningCount = open.filter((r) => r.live !== false && r.state !== 'stuck' && r.state !== 'ended_no_result').length
+  const waitingCount = open.filter((r) => r.bindPending || !r.sessionId).length
+  const stoppedCount = open.filter((r) => r.live === false).length
+  const openChildren = childTickets.filter((c) => c.status !== 'done' && c.status !== 'cancelled')
+  const exec = executionStatus
+    ? {
+        text: `${executionStatus.label}${executionStatus.deviceName ? ` · ${executionStatus.deviceName}` : ''}`,
+        color: EXEC_STYLE[executionStatus.kind].color,
+      }
+    : stopStatus
+      ? { text: stopStatus.label, color: STOP_STYLE[stopStatus.kind].color }
+      : stuckCount
+        ? { text: '异常阻塞', color: 'var(--af-danger)' }
+        : runningCount
+          ? { text: '执行中', color: 'var(--af-accent)' }
+          : waitingCount
+            ? { text: '异常阻塞', color: 'var(--af-danger)' }
+            : stoppedCount || endedCount
+              ? { text: '已停止', color: 'var(--af-warn)' }
+            : openChildren.length
+              ? { text: '等待子任务完成', color: 'var(--af-text-2)' }
+            : waitReasonOf(ticket)
+              ? { text: waitReasonOf(ticket)!, color: 'var(--af-warn)' }
+              : ticket.autoAdvance
+                ? { text: '等待派发', color: 'var(--af-warn)' }
+              : rounds.length
+                ? ticket.status === 'done' || ticket.status === 'cancelled'
+                  ? { text: '已结束', color: 'var(--af-ok)' }
+                  : { text: '等待流转', color: 'var(--af-ok)' }
+                : { text: '未派发', color: 'rgba(127,127,127,0.7)' }
+
+  return (
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', containerType: 'inline-size' }}>
+      <style>{`@container (max-width: 880px){.af-detail-grid{grid-template-columns:minmax(0,1fr) !important}.af-detail-side{order:-1}}`}</style>
+      <style>{`
+        @keyframes af-rec-spin { to { transform: rotate(360deg) } }
+        .af-rec-spinner { animation: af-rec-spin .75s linear infinite; box-sizing: border-box }
+        @media (prefers-reduced-motion: reduce) { .af-rec-spinner { animation: none } }
+      `}</style>
+
+      {/* 顶栏 */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, rowGap: 6, flexWrap: 'wrap', flexShrink: 0, paddingBottom: 10, borderBottom: '1px solid var(--af-border-soft)' }}>
+        <button type="button" style={ghostBtn} onClick={onClose} title="返回看板（Esc）">
+          ← 返回
+        </button>
+        <span style={{ fontSize: 12, opacity: 0.6, whiteSpace: 'nowrap' }}>#{ticket.number}</span>
+        {ticket.archived && <span style={{ fontSize: 11, opacity: 0.7, border: '1px solid var(--af-border)', borderRadius: 6, padding: '1px 6px', whiteSpace: 'nowrap' }}>已归档</span>}
+        <span style={{ fontSize: 13, opacity: 0.82, whiteSpace: 'nowrap' }}>
+          节点：{SYSTEM_LABEL[ticket.status] ?? columnLabel(ticket.workflowSteps, ticket.status)} · {roleText}
+        </span>
+        <span
+          style={{ fontSize: 12, opacity: nonDefaultWorkflow ? 0.9 : 0.55, color: nonDefaultWorkflow ? 'var(--af-warn)' : undefined, whiteSpace: 'nowrap' }}
+          title={
+            nonDefaultWorkflow
+              ? `这张票用的是「${workflowName}」，和项目默认模板不同；所以它的节点列和其它票不一样。新建任务时不要指定 workflowId 就会跟项目默认。`
+              : `流程模板：${workflowName}`
+          }
+        >
+          流程：{workflowName}
+        </span>
+        {roundsLoaded && (
+          <span
+            style={{ fontSize: 11, color: exec.color, border: '1px solid currentColor', borderRadius: 6, padding: '1px 7px', whiteSpace: 'nowrap' }}
+            title={
+              runningCount
+                ? '有子代理正在运行'
+                : stoppedCount
+                  ? sessionBridge.readOnly
+                    ? '有轮次的会话已经结束但还没有提交结果；当前任务仅支持查看和回复'
+                    : '有轮次的会话已经结束但还没有提交结果，可在「任务轨迹」里标记结束'
+                  : ticket.autoAdvance
+                    ? '当前节点通过后已进入下一节点，等待 main 安排执行；超时只标记不通知'
+                  : exec.text === '等待流转'
+                    ? '这一轮已完成，任务还停在当前节点；可以由 main 流转，也可以在详情里手动操作'
+                    : '当前没有子代理在运行'
+            }
+          >
+            {exec.text}
+          </span>
+        )}
+        {(ticket.execMode === 'plan' || ticket.execMode === 'goal') && (
+          <span
+            style={{ fontSize: 11, color: 'var(--af-accent)', border: '1px solid currentColor', borderRadius: 6, padding: '1px 7px', whiteSpace: 'nowrap' }}
+            title="执行模式由 main 根据任务上下文和会话能力显式选择；系统不会根据节点名称自动猜测"
+          >
+            {MODE_LABEL[ticket.execMode]}
+          </span>
+        )}
+        <span style={{ flex: 1 }} />
+        {sessionBridge.readOnly ? (
+          <span
+            title="任务已经移交或由其他设备执行；这里只展示会话内容并允许回复，不提供会话绑定或直接控制"
+            style={{ fontSize: 12, opacity: 0.8, border: '1px solid var(--af-border-soft)', background: 'var(--af-surface-2)', borderRadius: 999, padding: '2px 10px', whiteSpace: 'nowrap' }}
+          >
+            {sessionBridge.transferred ? '任务已移交' : '其他设备执行'} · 仅查看和回复
+          </span>
+        ) : (
+          <>
+            <span
+              title="回复会发给创建这张任务的主会话（main）；不对时点右边按钮重新绑定"
+              style={{ fontSize: 12, opacity: 0.8, border: '1px solid var(--af-border-soft)', background: 'var(--af-surface-2)', borderRadius: 999, padding: '2px 10px', whiteSpace: 'nowrap' }}
+            >
+              创建会话 {ticket.creatorSessionId ? (boundToCurrent ? '当前会话' : '已绑定') : '未绑定'}
+            </span>
+            <button
+              type="button"
+              style={{ ...ghostBtn, ...(bindBusy ? { opacity: 0.55, cursor: 'default' } : {}) }}
+              disabled={bindBusy}
+              title="把这张票的回复绑定到当前会话（创建它的 main）"
+              onClick={() => {
+                const sid = service?.currentSession?.()
+                if (!sid) return onError('当前会话不可用，无法绑定创建者。')
+                setBindBusy(true)
+                setBindNotice('')
+                void command({ op: 'ticket.bindCreator', input: { ticketId: ticket.id, sessionId: sid } })
+                  .then((r) => {
+                    if (!r.ok) {
+                      onError(r.error?.message ?? '绑定创建者失败')
+                      return
+                    }
+                    setBindNotice('已绑定当前会话')
+                    window.setTimeout(() => setBindNotice(''), 2000)
+                    void onChanged()
+                  })
+                  .catch((error) => onError(String(error)))
+                  .finally(() => setBindBusy(false))
+              }}
+            >
+              {bindBusy ? '绑定中…' : boundToCurrent ? '当前会话已绑定' : '绑定当前会话'}
+            </button>
+            {bindNotice && <span style={{ fontSize: 12, color: 'var(--af-ok)' }}>{bindNotice}</span>}
+          </>
+        )}
+        <select
+          value={ticket.priority}
+          aria-label="优先级"
+          onChange={(e) =>
+            void command({ op: 'ticket.update', input: { ticketId: ticket.id, patch: { priority: e.target.value as Ticket['priority'] } } }).then(onChanged)
+          }
+          style={{ fontSize: 13, padding: '4px 8px' }}
+        >
+          {(['none', 'low', 'medium', 'high', 'urgent'] as const).map((p) => (
+            <option key={p} value={p}>
+              {PRIORITY_LABEL[p]}
+            </option>
+          ))}
+        </select>
+        <button type="button" style={ghostBtn} onClick={() => void command({ op: 'ticket.archive', input: { ticketId: ticket.id, archived: !ticket.archived } }).then(onChanged)}>
+          {ticket.archived ? '恢复' : '归档'}
+        </button>
+        {!confirmDelete ? (
+          <button type="button" style={ghostBtn} onClick={() => setConfirmDelete(true)}>
+            删除
+          </button>
+        ) : (
+          <button
+            type="button"
+            style={{ ...btn, color: 'var(--af-danger)', border: '1px solid var(--af-danger)', background: 'var(--af-danger-soft)' }}
+            onClick={() => void command({ op: 'ticket.delete', input: { ticketId: ticket.id } }).then((r) => (r.ok ? onClose() : onError(r.error?.message ?? '删除失败')))}
+          >
+            确认删除
+          </button>
+        )}
+      </div>
+
+      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', paddingRight: 4 }}>
+        {/* #49：未委派 / 委派失败的 unknown 副作用在这里手动确认（面板顶部横幅已移除）。 */}
+        <EffectConfirmationPanel
+          runtime={runtime}
+          ticketId={ticket.id}
+          onChanged={() => {
+            void onChanged()
+            onRuntimeChanged?.()
+          }}
+          onError={onError}
+        />
+        {stopStatus && (
+          <div
+            data-stop-status={stopStatus.kind}
+            style={{
+              background: STOP_STYLE[stopStatus.kind].bg,
+              border: `1px solid ${STOP_STYLE[stopStatus.kind].border}`,
+              borderRadius: 10,
+              padding: '9px 12px',
+              marginTop: 10,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 260px' }}>
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: STOP_STYLE[stopStatus.kind].color,
+                  flexShrink: 0,
+                }}
+              />
+              <strong style={{ fontSize: 13, color: STOP_STYLE[stopStatus.kind].color, whiteSpace: 'nowrap' }}>{stopStatus.label}</strong>
+              <span style={{ fontSize: 13, opacity: 0.88, overflowWrap: 'anywhere' }}>{stopStatus.detail}</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {stopStatus.kind === 'waiting_feedback' && (
+                <button
+                  type="button"
+                  style={{ ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600 }}
+                  onClick={() => {
+                    if (stopStatus.feedbackInboxId) {
+                      setReplyQuote({ id: stopStatus.feedbackInboxId, title: stopStatus.feedbackTitle || '留言' })
+                    }
+                    replyRef.current?.focus()
+                  }}
+                >
+                  去回复
+                </button>
+              )}
+              {stopStatus.canContinue && !sessionBridge.readOnly && (
+                <button
+                  type="button"
+                  disabled={continueBusy}
+                  style={
+                    stopStatus.kind === 'waiting_feedback'
+                      ? ghostBtn
+                      : { ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600 }
+                  }
+                  title="继续原来的子代理；原会话无法直接恢复时会自动转交主会话"
+                  onClick={() => void continueExecution()}
+                >
+                  {continueBusy ? '发送中…' : '继续执行'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {continueNotice && !sessionBridge.readOnly && (
+          <div
+            role="status"
+            onClick={() => setContinueNotice('')}
+            style={{
+              background: 'var(--af-accent-soft)',
+              color: 'var(--af-accent)',
+              borderRadius: 8,
+              padding: '6px 10px',
+              fontSize: 13,
+              marginTop: 8,
+              cursor: 'pointer',
+            }}
+          >
+            {continueNotice}
+          </div>
+        )}
+        {unreadInbox.length > 0 && (
+          <div
+            style={{
+              background: 'var(--af-warn-soft)',
+              color: 'var(--af-warn)',
+              borderRadius: 10,
+              padding: '8px 12px',
+              fontSize: 13,
+              marginTop: 8,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            <span style={INBOX_BANNER_CLAMP}>
+              {/* M30：共享标签映射（Record<InboxType, string>），不再把非超时事件一律显示成「停滞」；正文最多 2 行。 */}
+              {unreadInbox.map(inboxBannerHeadline).join(' / ')} 提醒 ·{' '}
+              {unreadInbox[0] ? inboxBannerDetail(unreadInbox[0]) : ''}
+            </span>
+            <button type="button" style={btn} onClick={() => void command({ op: 'inbox.markRead', input: { ids: unreadInbox.map((e) => e.id) } }).then(onChanged)}>
+              知道了
+            </button>
+          </div>
+        )}
+        {(executionStatus?.kind === 'waiting_dispatch' || executionStatus?.kind === 'not_started') && (
+          <div
+            style={{
+              background: 'var(--af-warn-soft)',
+              color: 'var(--af-warn)',
+              borderRadius: 10,
+              padding: '8px 12px',
+              fontSize: 13,
+              marginTop: 8,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            <span style={{ minWidth: 0 }}>
+              {executionStatus.reasonCode === 'plan_mode_limited' ? (
+                <>
+                  <strong>计划模式受限</strong> · 子代理已给出计划，但无法退出计划模式
+                  {sessionBridge.readOnly ? '；当前任务仅支持查看和回复。' : '，需要 main 重新选择执行模式并派发。'}
+                  {redispatchNotice && <span style={{ display: 'block', fontSize: 12, marginTop: 4 }}>{redispatchNotice}</span>}
+                </>
+              ) : (
+                <>
+                  <strong>当前节点还没有子代理</strong>
+                  {sessionBridge.readOnly
+                    ? ' · 当前任务仅支持查看会话和回复消息。'
+                    : executionStatus.kind === 'not_started'
+                      ? ' · 可以请求派发；如果 main 已经在等你反馈，点右侧「标记等待反馈」。'
+                      : ' · 已自动流转，等待编排会话派发。'}
+                  {requestDispatchNotice && <span style={{ display: 'block', fontSize: 12, marginTop: 4 }}>{requestDispatchNotice}</span>}
+                </>
+              )}
+            </span>
+            {sessionBridge.readOnly ? (
+              <span style={{ fontSize: 12, flexShrink: 0, opacity: 0.72 }}>仅查看状态 · 可通过下方回复框发送消息</span>
+            ) : (
+              <span style={{ display: 'inline-flex', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  style={btn}
+                  disabled={redispatchBusy || requestDispatchBusy}
+                  onClick={() => void (executionStatus.reasonCode === 'plan_mode_limited' ? redispatch() : requestDispatch())}
+                >
+                  {redispatchBusy || requestDispatchBusy
+                    ? '处理中…'
+                    : executionStatus.reasonCode === 'plan_mode_limited'
+                      ? '请求重新派发'
+                      : '请求派发'}
+                </button>
+                <button
+                  type="button"
+                  style={{ ...btn, background: 'transparent' }}
+                  disabled={waitReasonBusy}
+                  onClick={() => void markWaitingForUser()}
+                  title="main 在聊天里说需要用户反馈时，手动把工作台状态同步为等待用户反馈"
+                >
+                  {waitReasonBusy ? '标记中…' : '标记等待反馈'}
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* 标题 / 描述 */}
+        <div style={{ padding: '12px 0 4px' }}>
+          {editing ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <input value={title} onChange={(e) => setTitle(e.target.value)} style={{ padding: '7px 10px', fontSize: 16 }} />
+              <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={5} style={{ padding: '8px 10px', fontSize: 14 }} />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button type="button" style={btn} onClick={() => void save()}>
+                  保存
+                </button>
+                <button type="button" style={btn} onClick={() => setEditing(false)}>
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              onClick={(event) => {
+                // 链接 / 图片自己处理点击，不要因为点文档进入编辑模式。
+                if ((event.target as HTMLElement).closest('a, img')) return
+                setEditing(true)
+              }}
+              style={{ cursor: 'text' }}
+              title="点击编辑标题 / 描述"
+            >
+              <strong style={{ fontSize: 20, lineHeight: 1.35, overflowWrap: 'anywhere' }}>{ticket.title}</strong>
+              {ticket.description ? (
+                <div style={{ opacity: 0.9, margin: '8px 0 0', maxWidth: 960 }}>
+                  <RichText text={ticket.description} ticketId={ticket.id} style={{ fontSize: 14 }} />
+                </div>
+              ) : (
+                <div style={{ fontSize: 13, opacity: 0.45, marginTop: 6 }}>点击补充描述…</div>
+              )}
+            </div>
+          )}
+        </div>
+        {childTickets.length > 0 && (
+          <div style={{ fontSize: 12, margin: '0 0 8px', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span style={{ opacity: 0.55 }}>{childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}</span>
+            {openChildren.map((c) => (
+              <span
+                key={c.id}
+                onClick={() => onOpenTicket?.(c.id)}
+                style={{
+                  cursor: onOpenTicket ? 'pointer' : 'default',
+                  color: 'var(--af-accent)',
+                  border: '1px solid var(--af-border-soft)',
+                  borderRadius: 999,
+                  padding: '0 6px',
+                  whiteSpace: 'nowrap',
+                }}
+                title="打开子任务"
+              >
+                ↳ #{c.number}{' '}
+                {childStatusText(c)}
+              </span>
+            ))}
+            {integrationLine && (
+              <span style={{ fontSize: 11, color: integrationLine.color, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }} title={integrationLine.detail ?? integrationLine.text}>
+                {integrationLine.text}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="af-detail-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 0, alignItems: 'start' }}>
+          {/* 主列 */}
+          <div style={{ minWidth: 0 }}>
+            {ticket.parentId ? (
+              <SubtaskDelivery ticket={ticket} parent={parentTicket} onOpenParent={parentTicket ? () => onOpenTicket?.(parentTicket.id) : undefined} />
+            ) : (
+              <DeliverySection ticket={ticket} project={project} deviceNames={deviceNames} onChanged={onChanged} onError={onError} />
+            )}
+
+            <section style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 10 }}>
+                <strong style={{ fontSize: 14 }}>任务轨迹</strong>
+                <span style={{ fontSize: 11, color: 'var(--af-text-2)' }}>
+                  所有角色的执行内容、main 和用户互动按时间倒序混排。
+                </span>
+                <span style={{ flex: 1 }} />
+                <span style={{ fontSize: 10, opacity: 0.55 }}>
+                  {traceExecutionCount} 条执行 · {traceInteractionCount} 条互动
+                </span>
+              </div>
+              <div id="af-detail-task-trace" role="region" aria-label="任务轨迹">
+              {(ticket.skippedSteps ?? []).length > 0 && (
+                <div style={{ background: 'var(--af-warn-soft)', color: 'var(--af-warn)', borderRadius: 4, padding: 6, fontSize: 12, marginBottom: 8 }}>
+                  跳过：{(ticket.skippedSteps ?? []).map((s) => s.title).join('、')}
+                  {ticket.skippedSteps?.at(-1)?.reason ? `（原因：${ticket.skippedSteps.at(-1)?.reason}）` : ''}
+                </div>
+              )}
+              {ticket.deployedAt && (
+                <div style={{ color: 'var(--af-ok)', fontSize: 12, marginBottom: 6 }}>
+                  部署 · {new Date(ticket.deployedAt).toLocaleString('zh-CN', { hour12: false })}
+                  {shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text ? ` · ${shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text}` : ''}
+                </div>
+              )}
+              <UnreadMessageActions messages={traceMessages} onMarkRead={(ids) => void markMessagesRead(ids)} />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {traceTimeline.map((row) => {
+                const rolePill = (label: string) => (
+                  <span style={{ fontSize: 10, opacity: 0.65, border: '1px solid var(--af-border-soft)', borderRadius: 999, padding: '1px 6px', whiteSpace: 'nowrap' }}>
+                    {label}
+                  </span>
+                )
+                if (row.kind === 'record') {
+                  const role = row.main ? 'main' : nodeLabel(row.nodeId ?? '')
+                  return (
+                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
+                      {rolePill(role)}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <ExecutionRecordCard record={row.record} ticketId={ticket.id} deviceNames={deviceNames} />
+                      </div>
+                    </div>
+                  )
+                }
+                if (row.kind === 'message') {
+                  const role = row.message.nodeId ? nodeLabel(row.message.nodeId) : 'main'
+                  return (
+                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
+                      {rolePill(role)}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <AgentMessageCard
+                          message={row.message}
+                          onReply={replyToMessage}
+                          onMarkRead={(ids) => void markMessagesRead(ids)}
+                        />
+                      </div>
+                    </div>
+                  )
+                }
+                if (row.kind === 'interaction' || row.kind === 'event') {
+                  const role = row.nodeId
+                    ? nodeLabel(row.nodeId)
+                    : row.kind === 'interaction' && row.activity.actor === 'user'
+                      ? '用户'
+                      : row.main
+                        ? 'main'
+                        : '任务'
+                  return (
+                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
+                      {rolePill(role)}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <ActivityRow activity={row.activity} ticketId={ticket.id} />
+                      </div>
+                    </div>
+                  )
+                }
+                const r = row.round
+                const key = roundKey(r.nodeId, r.round)
+                const tr = transcripts[key]
+                const stored = newestFirst((executionRecords ?? [])
+                  .filter((record) => (
+                    (record.nodeId ?? ticket.status) === r.nodeId &&
+                    (record.round === undefined || record.round === r.round)
+                  )))
+                const digestBody: TranscriptItem[] = stored.map((record) => ({
+                  kind: record.kind,
+                  at: record.at,
+                  text: record.text,
+                }))
+                let isRemote = false
+                const isRecordOnly = !isRemote && !r.sessionId && !r.bindPending
+                let roundDeviceName: string | undefined
+                // 没回写结果不等于还在跑：live=false 说明会话已经不在宿主里了。
+                const isSuperseded = !!r.supersededAt
+                const isInterrupted = !!r.interruptedAt
+                const isStuck = r.state === 'stuck'
+                const isUnbound = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && (r.bindPending || !r.sessionId)
+                const isRunning = !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && !isStuck && (
+                  isRemote ? r.live === true : r.live !== false
+                )
+                const isStopped = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && r.live === false
+                // 本机会话在就展示完整会话（含工具过程）；其它设备只拿得到轻量执行记录。
+                const orderedItems = !isRemote && tr?.items.length ? newestFirst(tr.items) : digestBody
+                const body = keyOutputItems(orderedItems)
+                const processBody = processStepItems(orderedItems)
+                const loadingSession = !isRemote && !!r.sessionId && !tr && digestBody.length === 0 && !readErrors[key]
+                const stepsVisible = stepsOpen[key] === true
+                const stepsSummary = processBody.length
+                  ? isRunning
+                    ? runningStepText(processBody[0])
+                    : [processStepSummary(processBody), tr?.errors ? `${tr.errors} 个错误` : ''].filter(Boolean).join(' · ')
+                  : ''
+                const statusLabel = isSuperseded
+                  ? '已取代'
+                  : isInterrupted
+                    ? '已中断'
+                    : isStuck
+                      ? '卡住'
+                      : isRecordOnly
+                        ? (r.finishedAt ? '已完成' : '历史记录')
+                      : isRemote
+                        ? isRunning
+                          ? '运行中'
+                          : r.finishedAt
+                            ? '已完成'
+                            : '历史记录'
+                        : isUnbound
+                          ? '正在启动'
+                          : isRunning
+                            ? '运行中'
+                            : isStopped
+                              ? '已停止'
+                              : '已完成'
+                const statusColor = isStuck
+                  ? 'var(--af-danger)'
+                  : isSuperseded || isInterrupted || isStopped
+                    ? 'var(--af-warn)'
+                    : isRunning || isUnbound
+                      ? 'var(--af-accent)'
+                      : isRecordOnly
+                        ? 'var(--af-text-2)'
+                      : 'var(--af-ok)'
+                const hidden = folded[key] === true
+                const when = row.at ? new Date(row.at).toLocaleTimeString() : ''
+                const usageText = usageLine(r.usage)
+                return (
+                  <div key={key} data-round-key={key} style={{ border: '1px solid rgba(127,127,127,0.25)', borderRadius: 4, padding: '8px 10px' }}>
+                    <div
+                      style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}
+                      title="点击收起 / 展开这一轮"
+                      onClick={() => {
+                        // #16 复审 F2：展开态点击本地收起（不是契约动作）；折叠态才走 ui.navigate(open_round) 展开。
+                        if (!hidden) {
+                          setFolded((m) => ({ ...m, [key]: true }))
+                          return
+                        }
+                        void navigateFromUi({ action: 'open_round', ticket: ticket.id, node: r.nodeId, round: r.round })
+                      }}
+                    >
+                      <span style={{ fontSize: 10, opacity: 0.5, width: 10, flexShrink: 0 }}>{hidden ? '▸' : '▾'}</span>
+                      {/* 状态放最前面：节点名可能是「进行中」，不加标识会被读成「还在跑」。 */}
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 600,
+                          whiteSpace: 'nowrap',
+                          color: statusColor,
+                          border: '1px solid currentColor',
+                          borderRadius: 3,
+                          padding: '0 5px',
+                        }}
+                        title={
+                          isStuck
+                            ? sessionBridge.readOnly
+                              ? `子代理卡住：${r.stuckReason ?? '长时间没有进展'}；当前任务仅支持查看和回复`
+                              : `子代理卡住：${r.stuckReason ?? '长时间没有进展'}；可以中断或查看会话后决定`
+                            : isRecordOnly
+                              ? '这一轮保留了执行记录内容'
+                            : isStopped
+                              ? sessionBridge.readOnly
+                                ? '会话已经结束，但这一轮没有提交结果；当前任务仅支持查看和回复'
+                                : '会话已经结束，但这一轮没有提交结果；标记结束后任务才能继续流转'
+                              : isRunning
+                                ? isRemote
+                                  ? `来自「${roundDeviceName}」的执行正在进行`
+                                  : '子代理正在运行'
+                                : isUnbound
+                                  ? '子代理正在启动'
+                                  : isSuperseded
+                                    ? '这一轮已被新一轮或任务终态取代'
+                                    : isInterrupted
+                                      ? '这一轮被中断，等待续跑或人工处理'
+                                      : isRemote
+                                        ? `由「${roundDeviceName}」执行`
+                                        : '这一轮已完成'
+                        }
+                      >
+                        {statusLabel}
+                      </span>
+                      {isRunning && <LoadingSpinner label="正在执行" size={12} />}
+                      <span style={{ fontSize: 12, opacity: 0.55 }}>节点</span>
+                      <strong style={{ fontSize: 13 }} title="节点是流程位置（看板的列），不是执行状态；执行状态看最前面的徽章">
+                        「{nodeLabel(r.nodeId)}」
+                      </strong>
+                      {r.latest && r.finishedAt && ticket.status === r.nodeId && ticket.status !== 'done' && ticket.status !== 'cancelled' && (
+                        <span
+                          style={{ fontSize: 10, opacity: 0.75, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', whiteSpace: 'nowrap' }}
+                          title="这一轮已完成，任务还停在这个节点；可以由 main 流转，也可以在详情里手动操作"
+                        >
+                          待流转
+                        </span>
+                      )}
+                      <span style={{ fontSize: 12, opacity: 0.6 }}>第 {r.round} 轮</span>
+                      {r.reused && (
+                        <span
+                          style={{ fontSize: 10, color: 'var(--af-accent)', border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', whiteSpace: 'nowrap' }}
+                          title={`复用第 ${r.reusedFromRound ?? '?'} 轮子代理`}
+                        >
+                          复用
+                        </span>
+                      )}
+                      <span style={{ fontSize: 11, ...mono, opacity: 0.5 }}>{r.agentName}</span>
+                      {isRemote && (
+                        <span style={{ fontSize: 11, opacity: 0.55, whiteSpace: 'nowrap' }}>
+                          来自「{roundDeviceName}」
+                        </span>
+                      )}
+                      <span style={{ flex: 1 }} />
+                      <span
+                        style={{ fontSize: 12, whiteSpace: 'nowrap', opacity: 0.6 }}
+                      >
+                        {when}
+                      </span>
+                      {usageText && (
+                        <span style={{ fontSize: 11, ...mono, opacity: 0.5, whiteSpace: 'nowrap' }} title="本轮 token 用量：输入 / 缓存命中 / 输出">
+                          {usageText}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        style={{ ...btn, color: nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round ? 'var(--af-accent)' : undefined }}
+                        title="针对这个节点回复：消息会发给任务 main，并带上任务 / 节点 / 轮次"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setNodeReply({ nodeId: r.nodeId, round: r.round })
+                          setNodeReplyText('')
+                          setNodeReplyError('')
+                        }}
+                      >
+                        回复
+                      </button>
+                      {(isRunning || isStuck) && r.sessionId && !isRemote && !sessionBridge.readOnly && (
+                        <button
+                          type="button"
+                          style={btn}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void interrupt(r.nodeId)
+                          }}
+                        >
+                          中断
+                        </button>
+                      )}
+                      {isStopped && !sessionBridge.readOnly && (
+                        <button
+                          type="button"
+                          style={btn}
+                          title="会话已经结束但没有提交结果：标记这一轮结束（不会改任务状态）"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void finishRound(r.nodeId)
+                          }}
+                        >
+                          标记结束
+                        </button>
+                      )}
+                    </div>
+                    {!hidden && (
+                      <>
+                        {processBody.length > 0 && (
+                          <div style={{ marginTop: 6 }}>
+                            <StepDisclosure
+                              title="工作步骤"
+                              summary={stepsSummary}
+                              open={stepsVisible}
+                              onToggle={() => setStepsOpen((m) => ({ ...m, [key]: !stepsVisible }))}
+                            >
+                              <div style={{ maxHeight: 320, overflow: 'auto', padding: '1px 0 3px' }}>
+                                {processBody.map((it, i) => (
+                                  <ProcessItemRow key={i} item={it} ticketId={ticket.id} />
+                                ))}
+                                {tr?.dropped ? (
+                                  <div style={{ fontSize: 11, opacity: 0.48, padding: '4px 2px' }}>较早的步骤已省略</div>
+                                ) : null}
+                              </div>
+                            </StepDisclosure>
+                          </div>
+                        )}
+                        {r.summary && (
+                          <div style={{ opacity: 0.92, marginTop: 6, maxWidth: 960 }}>
+                            <RichText text={r.summary} ticketId={ticket.id} style={{ fontSize: 14 }} />
+                          </div>
+                        )}
+                        {body.length > 0 && (
+                          <div style={{ marginTop: r.summary ? 4 : 6, maxWidth: 960, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            {body.map((it, i) => (
+                              <RichText key={i} text={it.text} ticketId={ticket.id} style={{ fontSize: 14 }} />
+                            ))}
+                          </div>
+                        )}
+                        {loadingSession && (
+                          <div style={{ fontSize: 12, opacity: 0.6, marginTop: 6 }}>
+                            <LoadingSpinner label="正在载入会话…" />
+                          </div>
+                        )}
+                        {!loadingSession && body.length === 0 && !r.summary && (
+                          isRunning ? (
+                            <div style={{ fontSize: 12, opacity: 0.6, marginTop: 6 }}>
+                              <LoadingSpinner label={isRemote ? `正在等待「${roundDeviceName}」的输出…` : '正在等待回复…'} />
+                            </div>
+                          ) : isRemote && processBody.length === 0 ? (
+                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>还没有收到这一轮的会话内容。</div>
+                          ) : processBody.length > 0 ? (
+                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>这一轮没有文字回复。</div>
+                          ) : (!!tr || digestBody.length > 0) ? (
+                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>本轮没有可显示的回复。</div>
+                          ) : null
+                        )}
+                        {!r.sessionId && !isRemote && digestBody.length === 0 && !r.summary && (
+                          <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>这一轮没有可查看的会话内容。</div>
+                        )}
+                        {readErrors[key] && <div style={{ color: 'var(--af-danger)', marginTop: 4 }}>{readErrors[key]}</div>}
+                      </>
+                    )}
+                    {nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round && (
+                      <div
+                        style={{ marginTop: 8, display: 'flex', gap: 6, alignItems: 'flex-start', borderTop: '1px dashed var(--af-border)', paddingTop: 8 }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <textarea
+                          value={nodeReplyText}
+                          rows={2}
+                          placeholder={`回复「${nodeLabel(r.nodeId)}」第 ${r.round} 轮…`}
+                          onChange={(e) => setNodeReplyText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return
+                            e.preventDefault()
+                            void sendNodeReply()
+                          }}
+                          style={{ flex: 1, fontSize: 14, lineHeight: 1.55, padding: '8px 10px', borderRadius: 10, boxSizing: 'border-box', resize: 'vertical', minHeight: 48 }}
+                        />
+                        <button type="button" style={{ ...btn, alignSelf: 'flex-end' }} disabled={nodeReplyBusy || !nodeReplyText.trim()} onClick={() => void sendNodeReply()}>
+                          {nodeReplyBusy ? '发送中…' : '发送'}
+                        </button>
+                      </div>
+                    )}
+                    {nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round && nodeReplyError && (
+                      <div style={{ color: 'var(--af-danger)', fontSize: 12, marginTop: 4 }}>{nodeReplyError}</div>
+                    )}
+                  </div>
+                )
+              })}
+              </div>
+              </div>
+            </section>
+
+          </div>
+
+          {/* 任务正文下面的横向折叠区（默认收起），用 order:-1 排到回复 / 执行记录之前 */}
+          <div className="af-detail-side" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-start', marginTop: 4, order: -1 }}>
+            <Section title="关联任务" collapsible>
+              <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {parentTicket ? (
+                  <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    ↳ 父任务{' '}
+                    <span
+                      style={{ color: 'var(--af-accent)', cursor: onOpenTicket ? 'pointer' : 'default' }}
+                      onClick={() => onOpenTicket?.(parentTicket.id)}
+                      title="点击打开父任务"
+                    >
+                      #{parentTicket.number} {parentTicket.title}
+                    </span>
+                  </div>
+                ) : (
+                  <div style={{ opacity: 0.5 }}>顶层任务</div>
+                )}
+                {childTickets.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <div style={{ opacity: 0.7 }}>{childrenProgress?.text ?? `子任务 ${doneChildren}/${childTickets.length} 完成`}</div>
+                    {integrationLine && (
+                      <div style={{ color: integrationLine.color }} title={integrationLine.detail ?? integrationLine.text}>
+                        {integrationLine.text}
+                      </div>
+                    )}
+                    {childTickets.map((c) => (
+                      <div
+                        key={c.id}
+                        onClick={() => onOpenTicket?.(c.id)}
+                        style={{ cursor: onOpenTicket ? 'pointer' : 'default', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title="点击打开子任务"
+                      >
+                        ↳ #{c.number} {c.title} ·{' '}
+                        {childStatusText(c)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 4, marginTop: 2 }}>
+                  <input
+                    value={subtaskTitle}
+                    onChange={(e) => setSubtaskTitle(e.target.value)}
+                    placeholder="新子任务标题"
+                    aria-label="新子任务标题"
+                    style={{ fontSize: 12, padding: 3, flex: 1, minWidth: 0 }}
+                  />
+                  <button type="button" style={btn} disabled={subtaskBusy || !subtaskTitle.trim()} onClick={() => void createSubtask()}>
+                    {subtaskBusy ? '创建中…' : '新建子任务'}
+                  </button>
+                </div>
+                {subtaskError && <div style={{ color: 'var(--af-danger)' }}>{subtaskError}</div>}
+              </div>
+            </Section>
+
+            <Section title="流转" collapsible>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', fontSize: 12 }}>
+                {previewStep && (
+                  <button type="button" style={moveBtn} onClick={() => void deployPreview()}>
+                    部署当前分支预览
+                  </button>
+                )}
+                {releasePlanStep && (
+                  <button type="button" style={moveBtn} onClick={() => void prepareRelease()}>
+                    生成正式发布计划
+                  </button>
+                )}
+                {productionReleaseStep && (
+                  <button type="button" style={moveBtn} onClick={() => void executeRelease()}>
+                    执行已批准发布
+                  </button>
+                )}
+                {recoveryKind === 'merge-revert' && (
+                  <button
+                    type="button"
+                    style={moveBtn}
+                    onClick={() => {
+                      setRecoveryAction('merge-revert')
+                      setRecoveryReason('')
+                    }}
+                  >
+                    撤销共享 main 合并
+                  </button>
+                )}
+                {recoveryKind === 'release-rollback' && (
+                  <button
+                    type="button"
+                    style={moveBtn}
+                    onClick={() => {
+                      setRecoveryAction('release-rollback')
+                      setRecoveryReason('')
+                    }}
+                  >
+                    回滚正式发布
+                  </button>
+                )}
+                {gate && targets.length > 0 && (
+                  <select
+                    value={verdict}
+                    aria-label="审查结论"
+                    onChange={(e) => setVerdict(e.target.value as 'pass' | 'fail')}
+                    style={{ fontSize: 12, padding: 2 }}
+                    title="gate 节点：流转时要带审查结论（pass / fail）"
+                  >
+                    <option value="pass">结论：通过</option>
+                    <option value="fail">结论：不通过</option>
+                  </select>
+                )}
+                {shownTargets.map((to) => (
+                  <button
+                    key={to}
+                    type="button"
+                    style={moveBtn}
+                    onClick={() => void moveWithSkipCheck(to)}
+                  >
+                    → {SYSTEM_LABEL[to] ?? columnLabel(ticket.workflowSteps, to)}
+                  </button>
+                ))}
+                {shownTargets.length === 0 && <span style={{ fontSize: 12, opacity: 0.5 }}>终态，不能再流转</span>}
+              </div>
+              {recoveryAction && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: 10,
+                    border: '1px solid var(--af-warn)',
+                    borderRadius: 8,
+                    background: 'var(--af-warn-soft)',
+                    fontSize: 12,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  <div style={{ fontWeight: 600 }}>
+                    {recoveryAction === 'merge-revert' ? '撤销已进入共享 main 的合并' : '回滚正式环境发布'}
+                  </div>
+                  <div style={{ opacity: 0.82, margin: '3px 0 6px' }}>
+                    {recoveryAction === 'merge-revert'
+                      ? '将以 git revert 生成新的撤销提交并推送到 main，不重写共享历史。撤销后任务进入 blocked，可关联后续修复。'
+                      : '将逐项执行本次正式发布目标的 rollbackCommand，并重新验证服务器结果。App 不能保证回滚已安装版本；无法可靠回滚的目标会明确标为未支持或暂停。'}
+                  </div>
+                  <textarea
+                    value={recoveryReason}
+                    onChange={(event) => setRecoveryReason(event.target.value)}
+                    placeholder={
+                      recoveryAction === 'merge-revert'
+                        ? '必填：为什么需要撤销这次合并'
+                        : '必填：回滚原因、影响范围和后续处理'
+                    }
+                    aria-label={recoveryAction === 'merge-revert' ? '撤销合并原因' : '正式发布回滚原因'}
+                    style={{ width: '100%', minHeight: 58, fontSize: 12, padding: 6, boxSizing: 'border-box' }}
+                  />
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                    <button type="button" style={moveBtn} disabled={recoveryBusy || !recoveryReason.trim()} onClick={() => void submitRecovery()}>
+                      {recoveryBusy ? '处理中…' : '确认执行'}
+                    </button>
+                    <button
+                      type="button"
+                      style={ghostBtn}
+                      disabled={recoveryBusy}
+                      onClick={() => {
+                        setRecoveryAction(null)
+                        setRecoveryReason('')
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+              {userApproval && (
+                <div style={{ marginTop: 6, fontSize: 12 }}>
+                  <div style={{ opacity: 0.75, marginBottom: 4 }}>
+                    这里只能由你本人确认；确认会绑定当前预览版本，之后有新提交会自动判定过期。
+                  </div>
+                  {/* #30：验收对象是集成结果——正常路径显示父任务 QA 报告；没有 QA 节点的兜底路径才提示「父任务未单独测试」。 */}
+                  {childTickets.length > 0 && (
+                    <div
+                      data-testid="integration-evidence"
+                      style={{ marginTop: 4, padding: '6px 10px', border: '1px solid var(--af-border-soft)', borderRadius: 8, fontSize: 11, lineHeight: 1.6 }}
+                    >
+                      <div>
+                        集成自 {childTickets.length} 个子任务（{childrenProgress?.text}）
+                        {ticket.integration?.head ? ` · 预览 commit ${ticket.integration.head.slice(0, 12)}` : ''}
+                      </div>
+                      {ticket.functionalTest?.verdict === 'pass' ? (
+                        <div style={{ color: 'var(--af-ok)' }}>
+                          父任务 QA 通过{ticket.functionalTest.summary ? `：${ticket.functionalTest.summary.replace(/\s+/g, ' ').slice(0, 160)}` : ''}
+                        </div>
+                      ) : (
+                        <div style={{ color: 'var(--af-warn)' }}>父任务未单独测试 · 证据来自 {doneChildren} 个已完成的子任务</div>
+                      )}
+                    </div>
+                  )}
+                  <textarea
+                    value={acceptanceNote}
+                    onChange={(e) => setAcceptanceNote(e.target.value)}
+                    placeholder="验收备注（不通过时写明需要修改什么）"
+                    aria-label="用户验收备注"
+                    style={{ width: '100%', minHeight: 54, fontSize: 12, padding: 6 }}
+                  />
+                </div>
+              )}
+              {ticket.release?.plan && (
+                <div style={{ marginTop: 8, padding: 8, border: '1px solid var(--af-border-soft)', borderRadius: 8, fontSize: 11, lineHeight: 1.6 }}>
+                  <div style={{ fontWeight: 600 }}>
+                    正式发布计划 · {ticket.release.plan.commit.slice(0, 12)}
+                    {ticket.release.approval && ` · ${ticket.release.approval.decision === 'approved' ? '用户已批准' : '用户已拒绝'}`}
+                  </div>
+                  {ticket.release.plan.targets.map((target) => {
+                    const execution = ticket.release?.execution?.targets.find((x) => x.targetId === target.targetId)
+                    return (
+                      <div key={target.targetId} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span>
+                          {target.label}
+                          {target.versionName ? ` · ${target.versionName}(${target.versionCode ?? '-'})` : ''}
+                          {target.artifactHash ? ` · ${target.artifactHash.slice(0, 10)}` : ''}
+                          {execution ? ` · ${execution.status}` : ''}
+                        </span>
+                        {productionReleaseStep && (execution?.status === 'submitted' || execution?.status === 'waiting_external') && (
+                          <>
+                            <button type="button" style={moveBtn} onClick={() => openReleaseTargetConfirm(target.targetId, 'live', target.label)}>确认已发布</button>
+                            <button type="button" style={moveBtn} onClick={() => openReleaseTargetConfirm(target.targetId, 'failed', target.label)}>标记失败</button>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {releaseTargetAsk && (
+                    <div style={{ marginTop: 6, padding: 8, border: '1px solid var(--af-border-soft)', borderRadius: 6 }}>
+                      <div style={{ fontWeight: 600 }}>
+                        {releaseTargetAsk.status === 'live' ? '确认已发布' : '标记发布失败'} · {releaseTargetAsk.label}
+                      </div>
+                      <textarea
+                        value={releaseTargetEvidence}
+                        onChange={(event) => setReleaseTargetEvidence(event.target.value)}
+                        placeholder={releaseTargetAsk.status === 'live' ? '必填：商店链接或发布证据' : '必填：失败原因'}
+                        aria-label={releaseTargetAsk.status === 'live' ? '发布证据' : '发布失败原因'}
+                        style={{ width: '100%', minHeight: 46, fontSize: 12, padding: 6, marginTop: 4, boxSizing: 'border-box' }}
+                      />
+                      <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
+                        <button
+                          type="button"
+                          style={moveBtn}
+                          disabled={releaseTargetBusy || !releaseTargetEvidence.trim()}
+                          onClick={() => void confirmReleaseTarget()}
+                        >
+                          {releaseTargetBusy ? '提交中…' : '确认'}
+                        </button>
+                        <button
+                          type="button"
+                          style={ghostBtn}
+                          disabled={releaseTargetBusy}
+                          onClick={() => {
+                            setReleaseTargetAsk(null)
+                            setReleaseTargetEvidence('')
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              {ticket.release?.rollback && (
+                <div style={{ marginTop: 8, padding: 8, border: '1px solid var(--af-border-soft)', borderRadius: 8, fontSize: 11, lineHeight: 1.6 }}>
+                  <div style={{ fontWeight: 600 }}>正式发布回滚 · {ticket.release.rollback.status}</div>
+                  {ticket.release.rollback.targets.map((target) => (
+                    <div key={target.targetId}>
+                      {target.targetId} · {target.status}
+                      {target.detail ? ` · ${target.detail}` : ''}
+                      {target.error ? ` · ${target.error}` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(ticket.env?.preview || ticket.functionalTest || ticket.acceptance) && (
+                <div style={{ marginTop: 6, fontSize: 11, opacity: 0.75, lineHeight: 1.55 }}>
+                  {ticket.env?.preview && <div>当前预览：{ticket.env.preview.branch} @ {ticket.env.preview.commit.slice(0, 12)}</div>}
+                  {ticket.functionalTest && (
+                    <div>
+                      功能测试：{ticket.functionalTest.verdict === 'pass' ? '通过' : '不通过'} @ {ticket.functionalTest.commit.slice(0, 12)}
+                    </div>
+                  )}
+                  {ticket.acceptance && (
+                    <div>
+                      {ticket.acceptance.decidedBy === 'main' ? 'main 代用户确认' : '用户确认'}：
+                      {ticket.acceptance.decision === 'accepted' ? '通过' : '不通过'} @ {ticket.acceptance.commit.slice(0, 12)}
+                    </div>
+                  )}
+                </div>
+              )}
+              {ticket.needsMapping && (
+                <div style={{ background: 'var(--af-warn-soft)', color: 'var(--af-warn)', borderRadius: 4, padding: 6, fontSize: 12, marginTop: 8 }}>
+                  <div>流程模板已改版，当前节点「{ticket.status}」不存在，请映射到新节点：</div>
+                  <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
+                    <select value={remapTo} onChange={(e) => setRemapTo(e.target.value)} style={{ flex: 1, fontSize: 12, padding: 2 }}>
+                      <option value="">选择新节点…</option>
+                      {(template?.steps ?? []).map((s) => (
+                        <option key={s.id ?? s.name} value={s.id ?? s.name}>
+                          {s.title || s.name || s.id}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      style={btn}
+                      disabled={!remapTo}
+                      onClick={() =>
+                        void command({ op: 'ticket.remap', input: { ticketId: ticket.id, to: remapTo } }).then(async (r) => {
+                          if (!r.ok) onError(r.error?.message ?? '映射失败')
+                          setRemapTo('')
+                          await onChanged()
+                        })
+                      }
+                    >
+                      映射
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Section>
+
+            <Section
+              title="环境"
+              collapsible
+              right={
+                <button type="button" style={btn} disabled={envBusy} onClick={() => void prepareEnv()}>
+                  {envBusy ? '准备中…' : ticket.worktree ? '重新准备' : '准备环境'}
+                </button>
+              }
+            >
+              {ticket.worktree ? (
+                <div style={{ fontSize: 12, opacity: 0.8, overflowWrap: 'anywhere', ...mono }}>
+                  {ticket.worktree.branch}
+                  <br />
+                  {ticket.worktree.path}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, opacity: 0.5 }}>还没有准备工作区</div>
+              )}
+              {ticket.worktree?.setupHash && (
+                <div style={{ fontSize: 11, opacity: 0.55, marginTop: 2 }}>环境 {ticket.worktree.setupFailed ? '初始化失败' : '就绪'}</div>
+              )}
+              {ticket.worktree?.setupFailed && (
+                <div style={{ background: 'var(--af-danger-soft)', color: 'var(--af-danger)', borderRadius: 4, padding: 6, fontSize: 12, marginTop: 4 }}>
+                  环境初始化失败，派发已被拒绝。修复项目环境命令后重新准备。
+                </div>
+              )}
+            </Section>
+
+            <Section title="测试环境" collapsible>
+              <TicketEnvSection ticket={ticket} project={project} onChanged={onChanged} />
+            </Section>
+
+            <Section title="合并到主仓" collapsible>
+              {ticket.parentId ? (
+                // #30：子任务不单独合并——分支随父任务一起合入主干。
+                <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ opacity: 0.8 }}>{childDeliveryLabel(ticket, parentTicket).replace(/^完成 · /, ticket.status === 'done' ? '完成 · ' : '')}</div>
+                  <div style={{ opacity: 0.6 }}>子任务不单独合并：分支先并入父任务分支，再随父任务一起合入主干（一次合并、一个回滚点）。</div>
+                  {parentTicket && (
+                    <button type="button" style={btn} onClick={() => onOpenTicket?.(parentTicket.id)}>
+                      打开父任务 #{parentTicket.number}
+                    </button>
+                  )}
+                </div>
+              ) : (<>
+              {!check && !mergeResult && (
+                <button
+                  type="button"
+                  style={btn}
+                  onClick={() => void runCheck()}
+                  disabled={!mergeActionAvailable}
+                  title={
+                    !mergeActionAvailable
+                      ? '任务进入代码合并节点或 done 后才能合并'
+                      : '检查是否可以合入主干并推送'
+                  }
+                >
+                  合并检查
+                </button>
+              )}
+              {check && (
+                <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ color: check.reasons.length ? 'var(--af-danger)' : 'var(--af-ok)', fontWeight: 600 }}>{check.ok ? '可以合并' : '有阻塞项'}</div>
+                  {check.reasons.map((r) => (
+                    <div key={r} style={{ color: 'var(--af-danger)' }}>
+                      · {r}
+                    </div>
+                  ))}
+                  {check.warnings.map((w) => (
+                    <div key={w} style={{ color: 'var(--af-warn)' }}>
+                      · {w}
+                    </div>
+                  ))}
+                  <div style={{ opacity: 0.7 }}>
+                    {check.commits.length} 个提交 · 领先 {check.ahead} · 落后 {check.behind}
+                  </div>
+                  {!!check.children?.length && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, paddingLeft: 8, borderLeft: '2px solid var(--af-border-soft)' }}>
+                      <div style={{ opacity: 0.7 }}>子任务分支（{check.children.length}）</div>
+                      {check.children.map((child) => (
+                        <div key={child.ticketId} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', ...mono, fontSize: 11 }}>
+                          <span>#{child.number}</span>
+                          <span style={{ color: child.status === 'done' ? 'var(--af-ok)' : 'var(--af-warn)' }}>{child.status === 'done' ? CHILD_BUCKET_LABEL.done : child.status === 'blocked' ? CHILD_BUCKET_LABEL.blocked : '进行中'}</span>
+                          {child.branch && <span style={{ opacity: 0.7 }}>{child.branch}</span>}
+                          <span style={{ color: child.contained ? 'var(--af-ok)' : child.conflictFiles.length ? 'var(--af-danger)' : 'var(--af-warn)' }}>
+                            {child.contained ? '已并入父分支' : child.conflictFiles.length ? `预演冲突：${child.conflictFiles.join(', ')}` : '待并入父分支'}
+                          </span>
+                          {child.onMain && <span style={{ opacity: 0.6 }}>已在 main</span>}
+                          {child.qaVerdict && <span style={{ opacity: 0.7 }}>QA {child.qaVerdict}</span>}
+                          {child.worktreeDirty && <span style={{ color: 'var(--af-warn)' }}>worktree 有改动</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {check.commits.slice(0, 5).map((c) => (
+                    <div key={c} style={{ ...mono, fontSize: 11, opacity: 0.7, overflowWrap: 'anywhere' }}>
+                      {c}
+                    </div>
+                  ))}
+                  {check.diffStat && <pre style={{ fontSize: 10, opacity: 0.6, margin: 0, whiteSpace: 'pre-wrap' }}>{check.diffStat}</pre>}
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button type="button" style={btn} disabled={check.reasons.length > 0} onClick={() => void runMerge()}>
+                      确认合并并推送主干（--no-ff）
+                    </button>
+                    <button type="button" style={btn} onClick={() => setCheck(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+              {mergeResult && (
+                <div style={{ fontSize: 12 }}>
+                  <div style={{ color: mergeResult.merged ? 'var(--af-ok)' : 'var(--af-danger)', fontWeight: 600 }}>{mergeResult.merged ? '合并成功' : '合并中止'}</div>
+                  <div style={{ opacity: 0.8, whiteSpace: 'pre-wrap' }}>{mergeResult.summary}</div>
+                  {mergeResult.conflictFiles.length > 0 && <div>冲突文件：{mergeResult.conflictFiles.join(', ')}</div>}
+                  {mergeResult.merged && (
+                    <button type="button" style={{ ...btn, background: 'transparent', color: 'var(--af-danger)', marginTop: 4 }} onClick={() => void runAbort()}>
+                      回滚到备份 ref
+                    </button>
+                  )}
+                </div>
+              )}
+              {ticket.mergedAt && !mergeResult && <div style={{ fontSize: 12, opacity: 0.7 }}>已合并 · {new Date(ticket.mergedAt).toLocaleString()}</div>}
+              </>)}
+            </Section>
+          </div>
+        </div>
+      </div>
+      {/* 吸底回复框：DSH 同款圆角卡片（28px 圆角 / 14px 字号 / 发丝边），统一发给创建这张票的 main。 */}
+      <div style={{ flexShrink: 0, background: 'transparent', padding: '10px 2px 4px' }}>
+        <div
+          style={{
+            borderRadius: 'var(--af-radius-panel, 28px)',
+            background: 'var(--af-surface-2)',
+            border: '1px solid var(--af-border-soft)',
+            boxShadow: 'var(--af-shadow-soft)',
+            padding: '10px 10px 10px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          {(replyQuote || attachments.length > 0) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', paddingTop: 4, paddingLeft: 2 }}>
+          {replyQuote && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 12,
+                background: 'var(--af-accent-soft)',
+                color: 'var(--af-accent)',
+                borderRadius: 999,
+                padding: '2px 10px',
+                maxWidth: 420,
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>回复留言：{replyQuote.title}</span>
+              <button type="button" aria-label="取消引用" onClick={() => setReplyQuote(null)} style={{ border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 }}>
+                ×
+              </button>
+            </span>
+          )}
+          {replyNode && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 11,
+                background: 'rgba(127,127,127,0.10)',
+                color: 'var(--af-text-2)',
+                borderRadius: 999,
+                padding: '2px 8px',
+                maxWidth: 260,
+              }}
+              title="这条回复会直接投给该节点仍在运行的子代理；子代理已结束则自动回退 main"
+            >
+              直投节点：{nodeLabel(replyNode.nodeId)}
+              <button type="button" aria-label="取消直投" onClick={() => setReplyNode(null)} style={{ border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 }}>
+                ×
+              </button>
+            </span>
+          )}
+          {attachments.map((a) => (
+            <span
+              key={a.path}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 12,
+                border: '1px solid var(--af-border)',
+                borderRadius: 999,
+                padding: '2px 10px',
+                maxWidth: 260,
+              }}
+              title={a.path}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</span>
+              <button type="button" aria-label="移除附件" onClick={() => setAttachments((list) => list.filter((x) => x.path !== a.path))} style={{ border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', padding: 0, lineHeight: 1 }}>
+                ×
+              </button>
+            </span>
+          ))}
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end' }}>
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? [])
+              const next = files
+                .map((f) => ({ name: f.name, path: localPathForFile(f) || (f as File & { path?: string }).path || '' }))
+                .filter((a) => !!a.path)
+              if (next.length < files.length) setReplyError('当前环境拿不到文件路径，附件没有加入；可以把文件放进任务工作区再写路径。')
+              if (next.length) {
+                setAttachments((list) => {
+                  const seen = new Set(list.map((a) => a.path))
+                  return [...list, ...next.filter((a) => !seen.has(a.path))]
+                })
+              }
+              e.target.value = ''
+            }}
+          />
+          <button
+            type="button"
+            title="添加附件（图片 / 文件，按路径交给 main 读取）"
+            aria-label="添加附件"
+            onClick={() => fileRef.current?.click()}
+            style={{
+              width: 32,
+              height: 32,
+              flexShrink: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: 0,
+              border: 0,
+              borderRadius: '50%',
+              background: 'transparent',
+              color: 'var(--af-text-2)',
+              cursor: 'pointer',
+              marginBottom: 2,
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="m21.4 11.05-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.66 5.66l-9.2 9.2a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </button>
+          <textarea
+            ref={replyRef}
+            className="af-composer-ta"
+            value={replyText}
+            rows={1}
+            placeholder="输入消息…"
+            onChange={(e) => {
+              setReplyText(e.target.value)
+              fitReply(e.target)
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return
+              e.preventDefault()
+              void sendReply()
+            }}
+            style={{ flex: 1, padding: '4px 0', fontSize: 14, lineHeight: '24px', minHeight: 32, boxSizing: 'border-box', resize: 'none', overflow: 'auto', border: 0, borderRadius: 0, outline: 0, background: 'transparent', color: 'var(--af-text)' }}
+          />
+          <button
+            type="button"
+            aria-label="发送"
+            title="发送（Enter 发送，Shift+Enter 换行）"
+            disabled={replyBusy || !replyText.trim()}
+            onClick={() => void sendReply()}
+            style={{
+              width: 32,
+              height: 32,
+              padding: 0,
+              border: 0,
+              borderRadius: '50%',
+              background: 'var(--af-accent)',
+              color: '#fff',
+              cursor: 'pointer',
+              flexShrink: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 2,
+              opacity: replyBusy || !replyText.trim() ? 0.45 : 1,
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 19V5M5 12l7-7 7 7" />
+            </svg>
+          </button>
+          </div>
+        </div>
+        {replyError && <div style={{ color: 'var(--af-danger)', fontSize: 12, marginTop: 6, paddingLeft: 6 }}>{replyError}</div>}
+        {replyNotice && (
+          <div role="status" style={{ color: 'var(--af-text-2)', fontSize: 12, marginTop: 6, paddingLeft: 6 }}>
+            {replyNotice}
+          </div>
+        )}
+      </div>
+      {docNotice && (
+        <div
+          role={docNotice.tone === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          style={{
+            position: 'fixed',
+            left: 0,
+            right: 0,
+            bottom: 18,
+            display: 'flex',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            zIndex: 50,
+          }}
+        >
+          <div
+            style={{
+              pointerEvents: 'auto',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              maxWidth: 'min(720px, calc(100vw - 32px))',
+              padding: '8px 12px',
+              background: 'var(--af-surface)',
+              color: docNotice.tone === 'error' ? 'var(--af-danger)' : 'var(--af-text)',
+              border: '1px solid var(--af-border)',
+              borderRadius: 'var(--af-radius-md)',
+              boxShadow: 'var(--af-shadow-soft)',
+              fontSize: 12,
+              lineHeight: '18px',
+            }}
+          >
+            <span style={{ minWidth: 0 }}>{docNotice.text}</span>
+            {docNotice.retryable && (
+              <button
+                type="button"
+                style={{ ...btn, padding: '2px 8px', fontSize: 12, background: 'var(--af-accent-soft)', border: '1px solid var(--af-accent)', color: 'var(--af-accent)' }}
+                onClick={() => {
+                  setDocNotice(null)
+                  docNotice.retry()
+                }}
+              >
+                重试
+              </button>
+            )}
+            <button type="button" aria-label="关闭提示" style={{ ...btn, padding: '2px 6px', fontSize: 12, background: 'transparent', border: 0, color: 'var(--af-text-2)' }} onClick={() => setDocNotice(null)}>
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+      <SkipRemainingDialog
+        ask={skipAsk}
+        onConfirm={(reason) => {
+          const to = skipAsk?.to
+          setSkipAsk(null)
+          if (to) void moveTo(to, { reason })
+        }}
+        onCancel={() => setSkipAsk(null)}
+      />
+    </div>
+  )
+}

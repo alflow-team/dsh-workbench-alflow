@@ -1,0 +1,8 @@
+# AlFlow 个人版工作台（dsh-workbench-alflow）
+# 把 host 入口插入 Harness 插件树。数据目录放在 DSH 数据目录下，
+# 与插件安装目录分离：卸载工作台不会删除数据。
+- insert:
+    - id: alflow-workbench
+      name: dsh-workbench-alflow
+      config:
+        root: !!js dshHomePath('alflow-workbench')

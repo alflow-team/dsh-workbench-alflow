@@ -1,0 +1,572 @@
+import { useEffect, useState, type CSSProperties } from 'react'
+import type { AutoUpdateStatus } from '../src/runtime/auto-update'
+import { command, fetchRuntime } from './api'
+
+export type AutoUpdateAction = 'details' | 'confirm' | 'restart-now' | 'restart-when-idle' | 'retry' | 'retry-restart'
+
+export interface AutoUpdateNotice {
+  text: string
+  tone: 'info' | 'ok' | 'warn'
+  active: boolean
+  title?: string
+  actions: AutoUpdateAction[]
+}
+
+function versionParts(value: string): number[] | undefined {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(value.trim())
+  return match ? match.slice(1, 4).map(Number) : undefined
+}
+
+function targetVersionIsRunning(status: AutoUpdateStatus): boolean {
+  if (!status.version) return false
+  const current = versionParts(status.currentVersion)
+  const target = versionParts(status.version)
+  if (!current || !target) return status.currentVersion === status.version
+  for (let index = 0; index < 3; index += 1) {
+    if (current[index]! !== target[index]!) return current[index]! > target[index]!
+  }
+  return true
+}
+
+/** Only an older running host may request the native restart bridge. */
+export function requiresNativeRestart(status: AutoUpdateStatus | undefined): status is AutoUpdateStatus {
+  return status?.phase === 'restarting'
+    && Boolean(status.version)
+    && !targetVersionIsRunning(status)
+}
+
+/** Pure copy mapping for the single quiet status line under the AlFlow toolbar. */
+export function autoUpdateNotice(status: AutoUpdateStatus | undefined): AutoUpdateNotice | undefined {
+  if (!status || status.phase === 'idle' || status.phase === 'checking') return undefined
+  const version = status.version ? ` ${status.version}` : ''
+  const title = [status.summary, status.error].filter(Boolean).join('\n') || undefined
+  if (status.phase === 'available') {
+    return {
+      text: `发现新版本${version}${status.summary ? ` · ${status.summary}` : ''}`,
+      tone: 'info',
+      active: false,
+      title,
+      actions: ['details', 'confirm'],
+    }
+  }
+  if (status.phase === 'downloading') {
+    return { text: `正在下载新版本${version}…`, tone: 'info', active: true, title, actions: [] }
+  }
+  if (status.phase === 'restart-choice') {
+    return {
+      text: `新版本${version} 已下载`,
+      tone: 'info',
+      active: false,
+      title,
+      actions: ['details', 'restart-now', 'restart-when-idle'],
+    }
+  }
+  if (status.phase === 'waiting') {
+    return {
+      text: `新版本${version} 已就绪 · 当前任务结束后自动重启`,
+      tone: 'info',
+      active: false,
+      title,
+      actions: ['details', 'restart-now'],
+    }
+  }
+  if (status.phase === 'installing') {
+    return { text: `正在准备重启${version}…`, tone: 'info', active: true, title, actions: [] }
+  }
+  if (status.phase === 'restarting') {
+    if (targetVersionIsRunning(status)) {
+      return {
+        text: `已更新到 ${status.version || status.currentVersion}`,
+        tone: 'ok',
+        active: false,
+        title,
+        actions: [],
+      }
+    }
+    return {
+      text: `正在重启以应用新版本${version}…`,
+      tone: 'info',
+      active: true,
+      title,
+      actions: ['restart-now'],
+    }
+  }
+  if (status.phase === 'updated') {
+    return { text: `已更新到${version || ` ${status.currentVersion}`}`, tone: 'ok', active: false, title, actions: [] }
+  }
+  if (status.phase === 'error') {
+    return {
+      text: status.restartRequired
+        ? `新版本${version} 已安装 · 请完整退出并重开 DSH`
+        : `更新${version} 未完成 · 请重试`,
+      tone: 'warn',
+      active: false,
+      title,
+      actions: status.restartRequired ? ['details', 'retry-restart'] : ['details', 'retry'],
+    }
+  }
+  return undefined
+}
+
+type DesktopBridge = {
+  dshDesktop?: {
+    restartHarness?: () => Promise<{ ok?: boolean; error?: string } | boolean | void>
+  }
+  desktopNext?: {
+    command?: (input: { type: string }) => Promise<unknown>
+  }
+}
+
+export const DSH_RESTART_TIMEOUT_MS = 210_000
+
+type RestartBridgeResult =
+  | { ok: true }
+  | { ok: false; error: string; retryable?: boolean }
+
+const directRestartKeys = new Set<string>()
+const panelRestartOwner = `alflow-panel-${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+function restartKeyOf(status: AutoUpdateStatus): string | undefined {
+  if (!status.version) return undefined
+  return `${status.version}:${status.restartRequestId || '0'}`
+}
+
+function claimRestartLease(key: string, claimOwner: string, now: number): boolean {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return true
+  const storageKey = `alflow.restart.claim.${key}`
+  try {
+    const previous = JSON.parse(window.localStorage.getItem(storageKey) || 'null') as {
+      owner?: string
+      expiresAt?: number
+    } | null
+    if (previous?.owner && Number(previous.expiresAt) > now) return false
+    window.localStorage.setItem(storageKey, JSON.stringify({
+      owner: claimOwner,
+      expiresAt: now + DSH_RESTART_TIMEOUT_MS + 30_000,
+    }))
+    return true
+  } catch {
+    return true
+  }
+}
+
+function releaseRestartLease(key: string, claimOwner: string): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return
+  const storageKey = `alflow.restart.claim.${key}`
+  try {
+    const previous = JSON.parse(window.localStorage.getItem(storageKey) || 'null') as { owner?: string } | null
+    if (!previous?.owner || previous.owner === claimOwner) window.localStorage.removeItem(storageKey)
+  } catch {
+    // 本地存储不可用时没有可释放的租约。
+  }
+}
+
+export function launchNativeRestart(
+  status: AutoUpdateStatus,
+  deps: {
+    restart?: () => Promise<RestartBridgeResult>
+    reportRestartFailed?: (message: string) => Promise<unknown>
+    now?: () => number
+  } = {},
+): boolean {
+  if (!requiresNativeRestart(status)) return false
+  const key = restartKeyOf(status)
+  if (!key || directRestartKeys.has(key)) return false
+  if (!claimRestartLease(key, panelRestartOwner, (deps.now ?? Date.now)())) return false
+  directRestartKeys.add(key)
+  const restart = deps.restart ?? (() => restartDshHarness())
+  const reportRestartFailed = deps.reportRestartFailed
+    ?? ((message: string) => command({ op: 'workbench.restartFailed', input: { message } }))
+  void restart().then((result) => {
+    if (result.ok) return
+    directRestartKeys.delete(key)
+    releaseRestartLease(key, panelRestartOwner)
+    return reportRestartFailed(result.error)
+  }).catch(() => {
+    directRestartKeys.delete(key)
+    releaseRestartLease(key, panelRestartOwner)
+  })
+  return true
+}
+
+/**
+ * Call DSH's own desktop bridge; absence of the bridge is a soft inline failure.
+ * DSH Desktop exposes restartHarness directly. DSH NEXT exposes its official
+ * quit-and-relaunch flow through desktopNext.command({type:'restart-app'}).
+ * `reload` is only a UI/plugin hot reload and does not replace the Host process.
+ */
+export async function restartDshHarness(target?: DesktopBridge): Promise<RestartBridgeResult> {
+  return restartDshHarnessWithTimeout(target, DSH_RESTART_TIMEOUT_MS)
+}
+
+export async function restartDshHarnessWithTimeout(
+  target: DesktopBridge | undefined,
+  timeoutMs: number,
+): Promise<RestartBridgeResult> {
+  const host = target ?? (typeof window === 'undefined' ? undefined : window as unknown as DesktopBridge)
+  const bridge = host?.dshDesktop
+  const restart = bridge?.restartHarness
+  const timeout = Symbol('restart-timeout')
+  const withTimeout = async (operation: Promise<unknown>): Promise<unknown | typeof timeout> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<typeof timeout>((resolve) => {
+          timer = setTimeout(() => resolve(timeout), timeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  try {
+    if (typeof restart === 'function') {
+      const result = await withTimeout(Promise.resolve(bridge!.restartHarness!()))
+      if (result === timeout) {
+        return {
+          ok: false,
+          retryable: false,
+          error: `DSH 重启桥在 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒内没有响应。`,
+        }
+      }
+      if (result === false || (result && typeof result === 'object' && 'ok' in result && result.ok === false)) {
+        const error = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
+          ? result.error
+          : undefined
+        return { ok: false, error: error || 'DSH 没有开始自动重启。' }
+      }
+      return { ok: true }
+    }
+    if (typeof host?.desktopNext?.command === 'function') {
+      const result = await withTimeout(Promise.resolve(host.desktopNext.command({ type: 'restart-app' })))
+      if (result === timeout) {
+        return {
+          ok: false,
+          retryable: false,
+          error: `DSH NEXT 官方退出重启在 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒内没有完成。`,
+        }
+      }
+      if (result === false || (result && typeof result === 'object' && 'ok' in result && result.ok === false)) {
+        const error = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
+          ? result.error
+          : undefined
+        return { ok: false, error: error || 'DSH NEXT 没有开始退出重启。' }
+      }
+      return { ok: true }
+    }
+    return { ok: false, retryable: false, error: '当前 DSH 不支持自动重启，请手动重启。' }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+export interface UpdateWatcherDeps {
+  readRuntime?: () => Promise<{ autoUpdate?: AutoUpdateStatus }>
+  restart?: () => Promise<RestartBridgeResult>
+  reportRestartFailed?: (message: string) => Promise<unknown>
+  checkUpdate?: () => Promise<unknown>
+  intervalMs?: number
+  verifyDelayMs?: number
+  wait?: (ms: number) => Promise<void>
+  claimRestart?: (version: string, owner: string, now: number) => boolean
+  releaseRestart?: (version: string, owner: string) => void
+  ownerId?: string
+}
+
+/**
+ * Client-level watcher, registered independent of whether the AlFlow right
+ * panel is mounted. It triggers the DSH restart bridge as soon as the host
+ * reports `restarting`, so an accepted update can finish while the user is in chat.
+ */
+export function startUpdateWatcher(deps: UpdateWatcherDeps = {}): () => void {
+  if (!deps.readRuntime && (typeof window === 'undefined' || typeof document === 'undefined')) {
+    return () => undefined
+  }
+  const readRuntime = deps.readRuntime ?? (() => fetchRuntime())
+  const restart = deps.restart ?? (() => restartDshHarness())
+  const reportRestartFailed = deps.reportRestartFailed ?? ((message: string) =>
+    command({ op: 'workbench.restartFailed', input: { message } }))
+  const checkUpdate = deps.checkUpdate ?? (() => command({ op: 'workbench.checkUpdate', input: {} }))
+  const intervalMs = deps.intervalMs ?? 5_000
+  const verifyDelayMs = deps.verifyDelayMs ?? 1_500
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const owner = deps.ownerId ?? `alflow-client-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const claimRestart = deps.claimRestart ?? claimRestartLease
+  const releaseRestart = deps.releaseRestart ?? releaseRestartLease
+  let disposed = false
+  let running = false
+  let attemptedVersion: string | undefined
+  let timer: ReturnType<typeof setInterval> | undefined
+  const claimedKeys = new Set<string>()
+
+  const releaseClaims = () => {
+    for (const key of claimedKeys) {
+      directRestartKeys.delete(key)
+      releaseRestart(key, owner)
+    }
+    claimedKeys.clear()
+  }
+
+  const tick = async () => {
+    if (disposed || running) return
+    running = true
+    try {
+      const runtime = await readRuntime()
+      const status = runtime.autoUpdate
+      const now = Date.now()
+      if (requiresNativeRestart(status)) {
+        const restartKey = restartKeyOf(status)!
+        if (
+          !directRestartKeys.has(restartKey)
+          && attemptedVersion !== restartKey
+          && claimRestart(restartKey, owner, now)
+        ) {
+          attemptedVersion = restartKey
+          directRestartKeys.add(restartKey)
+          claimedKeys.add(restartKey)
+          const result = await restart()
+          if (!result.ok) {
+            await wait(verifyDelayMs)
+            let settledVersion: string | undefined
+            try {
+              settledVersion = (await readRuntime()).autoUpdate?.currentVersion
+            } catch {
+              // Host 尚未恢复时保持原失败路径，交给下一轮重试。
+            }
+            directRestartKeys.delete(restartKey)
+            claimedKeys.delete(restartKey)
+            releaseRestart(restartKey, owner)
+            if (settledVersion !== status.version) {
+              await reportRestartFailed(result.error).catch(() => undefined)
+            }
+          } else {
+            await wait(verifyDelayMs)
+            let settledVersion: string | undefined
+            try {
+              settledVersion = (await readRuntime()).autoUpdate?.currentVersion
+            } catch {
+              // 重启中的 Host 暂时不可达，按“尚未确认切换”处理。
+            }
+            if (settledVersion !== status.version) {
+              directRestartKeys.delete(restartKey)
+              claimedKeys.delete(restartKey)
+              releaseRestart(restartKey, owner)
+              await reportRestartFailed(
+                `DSH 报告已重启，但运行版本仍为 ${settledVersion || '旧版本'}。请完整退出并重开 DSH。`,
+              ).catch(() => undefined)
+            }
+          }
+        }
+      } else {
+        attemptedVersion = undefined
+        releaseClaims()
+      }
+    } catch {
+      // 更新轮询失败不能影响会话与面板本身。
+    } finally {
+      running = false
+    }
+  }
+
+  // 已安装待重启时必须立刻处理，不能被一次可能很慢的更新源请求延迟。
+  void tick()
+  void checkUpdate().catch(() => undefined).finally(() => void tick())
+  timer = setInterval(() => void tick(), intervalMs)
+  return () => {
+    disposed = true
+    releaseClaims()
+    if (timer) clearInterval(timer)
+    timer = undefined
+  }
+}
+
+const actionBtn: CSSProperties = {
+  padding: '1px 7px',
+  fontSize: 11,
+  lineHeight: '18px',
+  borderRadius: 6,
+  border: '1px solid var(--af-border-soft)',
+  background: 'transparent',
+  color: 'var(--af-accent)',
+  cursor: 'pointer',
+  whiteSpace: 'nowrap',
+}
+
+function actionLabel(action: AutoUpdateAction, detailsOpen: boolean, busy: boolean): string {
+  if (busy) return '处理中…'
+  if (action === 'details') return detailsOpen ? '收起详情' : '了解详情'
+  if (action === 'confirm' || action === 'retry') return action === 'confirm' ? '确认更新' : '重试'
+  if (action === 'restart-now') return '立即重启'
+  if (action === 'retry-restart') return '重试自动重启'
+  return '任务结束后重启'
+}
+
+export function UpdateStatusBar(props: {
+  status?: AutoUpdateStatus
+  onRefresh?: () => void
+}) {
+  const notice = autoUpdateNotice(props.status)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [busyAction, setBusyAction] = useState<AutoUpdateAction | ''>('')
+  useEffect(() => {
+    setDetailsOpen(false)
+  }, [props.status?.version])
+  useEffect(() => {
+    if (!notice?.active || !props.onRefresh) return
+    const timer = setInterval(props.onRefresh, 1_000)
+    return () => clearInterval(timer)
+  }, [notice?.active, props.onRefresh])
+  // 与 1.33.0 已验证路径一致：面板本身看到 restarting 就立即触发一次；
+  // 全局 watcher 仍在面板未挂载时兜底，directRestartKeys 保证两边只调用一次。
+  useEffect(() => {
+    if (requiresNativeRestart(props.status)) launchNativeRestart(props.status)
+  }, [
+    props.status?.phase,
+    props.status?.version,
+    props.status?.currentVersion,
+    props.status?.restartRequestId,
+  ])
+  if (!notice) return null
+
+  const execute = async (action: AutoUpdateAction, op: string, input: Record<string, unknown>) => {
+    if (busyAction) return
+    setBusyAction(action)
+    try {
+      await command({ op, input })
+    } finally {
+      setBusyAction('')
+      props.onRefresh?.()
+    }
+  }
+  const requestNativeRestart = async () => {
+    if (busyAction) return
+    setBusyAction('restart-now')
+    let status: AutoUpdateStatus | undefined
+    try {
+      const response = await command<AutoUpdateStatus>({
+        op: 'workbench.chooseRestart',
+        input: { mode: 'now' },
+      })
+      if (response.ok) status = response.result
+    } finally {
+      setBusyAction('')
+      props.onRefresh?.()
+    }
+    if (status?.phase !== 'restarting') return
+    launchNativeRestart(status)
+  }
+  const onAction = (action: AutoUpdateAction) => {
+    if (action === 'details') {
+      setDetailsOpen((value) => !value)
+      return
+    }
+    if (action === 'confirm' || action === 'retry') {
+      void execute(action, 'workbench.confirmUpdate', {})
+      return
+    }
+    if (action === 'restart-now') {
+      void requestNativeRestart()
+      return
+    }
+    if (action === 'retry-restart') {
+      void execute(action, 'workbench.retryRestart', {})
+      return
+    }
+    void execute(action, 'workbench.chooseRestart', { mode: 'when_idle' })
+  }
+
+  const color = notice.tone === 'warn'
+    ? 'var(--af-warn)'
+    : notice.tone === 'ok'
+      ? 'var(--af-ok)'
+      : 'var(--af-text-2)'
+  const dot = notice.tone === 'warn'
+    ? 'var(--af-warn)'
+    : notice.tone === 'ok'
+      ? 'var(--af-ok)'
+      : 'var(--af-accent)'
+  const summary = props.status?.summary
+  const changes = props.status?.changes ?? []
+  return (
+    <div
+      data-auto-update-root={props.status?.phase}
+      style={{
+        flexShrink: 0,
+        marginTop: -6,
+        borderBottom: '1px solid var(--af-border-soft)',
+      }}
+    >
+      <style>{`@keyframes af-update-pulse{0%,100%{opacity:1}50%{opacity:.35}}.af-update-dot{width:6px;height:6px;border-radius:3px;flex:0 0 auto;animation:af-update-pulse 1.5s ease-in-out infinite}@media(prefers-reduced-motion:reduce){.af-update-dot{animation:none}}`}</style>
+      <div
+        role="status"
+        aria-live="polite"
+        title={notice.title}
+        data-auto-update={props.status?.phase}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 7,
+          minHeight: 24,
+          padding: '2px 2px 4px',
+          color,
+          fontSize: 12,
+          lineHeight: '18px',
+          flexWrap: 'wrap',
+          rowGap: 3,
+        }}
+      >
+        <span
+          aria-hidden="true"
+          className={notice.active ? 'af-update-dot' : undefined}
+          style={{ width: 6, height: 6, borderRadius: 3, background: dot, flexShrink: 0 }}
+        />
+        <span style={{ minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {notice.text}
+        </span>
+        {notice.actions.length > 0 && (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+            {notice.actions.map((action) => (
+              <button
+                key={action}
+                type="button"
+                style={actionBtn}
+                disabled={busyAction !== ''}
+                title={
+                  action === 'restart-now'
+                    ? '立即重启 DSH 并应用更新；运行中的任务会被中断'
+                    : action === 'restart-when-idle'
+                      ? '等当前运行中的任务结束后自动重启'
+                      : undefined
+                }
+                onClick={() => onAction(action)}
+              >
+                {actionLabel(action, detailsOpen, busyAction === action)}
+              </button>
+            ))}
+          </span>
+        )}
+      </div>
+      {detailsOpen && (
+        <div style={{ padding: '0 2px 8px 15px', color: 'var(--af-text-2)', fontSize: 12, lineHeight: 1.6 }}>
+          <div style={{ fontWeight: 650, color: 'var(--af-text)', marginBottom: 3 }}>
+            {props.status?.version ? `更新到 ${props.status.version}` : '更新内容'}
+          </div>
+          {summary && <div style={{ marginBottom: changes.length ? 4 : 0 }}>{summary}</div>}
+          {props.status?.error && (
+            <div style={{ marginBottom: changes.length ? 4 : 0, color: 'var(--af-warn)' }}>
+              {props.status.error}
+            </div>
+          )}
+          {changes.length > 0 ? (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {changes.map((item, index) => <li key={index}>{item}</li>)}
+            </ul>
+          ) : !summary ? (
+            <div>本次更新包含问题修复和体验改进。</div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
+}

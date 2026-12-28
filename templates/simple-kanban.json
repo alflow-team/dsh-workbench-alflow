@@ -1,0 +1,91 @@
+{
+  "templateId": "simple-kanban",
+  "name": "简易看板流程",
+  "description": "三列看板：待开始 → 进行中 → 已完成，适合快速任务管理",
+  "version": "2.0",
+  "steps": [
+    {
+      "step": 1,
+      "id": "todo",
+      "name": "待开始",
+      "title": "待开始",
+      "status": "todo",
+      "color": "#8b949e",
+      "description": "任务已创建，等待开始执行",
+      "assigneeRole": "",
+      "action": "确认任务内容和优先级，开始执行",
+      "agentPrompt": "本节点是准备阶段：确认任务目标和验收标准清楚，列出开始执行还缺什么；能自己补齐的先补齐，只有外部依赖才标记等待。",
+      "constraints": [],
+      "transitionConditions": "准备好开始执行时可以流转到进行中",
+      "timeoutMinutes": 4320
+    },
+    {
+      "step": 2,
+      "id": "executing",
+      "name": "进行中",
+      "title": "进行中",
+      "status": "executing",
+      "color": "#4f6ef7",
+      "description": "任务正在执行中",
+      "assigneeRole": "developer",
+      "action": "执行任务，输出结果",
+      "agentPrompt": "本节点是执行阶段：完成节点目标并自测，结果里写清改了什么、怎么验证。",
+      "constraints": [],
+      "transitionConditions": "任务完成且结果符合要求时可以流转到已完成",
+      "timeoutMinutes": 4320
+    },
+    {
+      "step": 3,
+      "id": "finished",
+      "name": "已完成",
+      "title": "已完成",
+      "status": "finished",
+      "color": "#1a7f37",
+      "description": "任务已完成",
+      "assigneeRole": "",
+      "action": "确认任务完成，归档",
+      "agentPrompt": "本节点是收尾阶段：确认交付物和验证结果齐全，给出完成报告；缺的项明确列出。",
+      "constraints": [],
+      "transitionConditions": "终态，不可再流转",
+      "timeoutMinutes": 0
+    }
+  ],
+  "edges": [
+    {
+      "from": "todo",
+      "to": "executing",
+      "label": "开始执行",
+      "id": "todo-executing",
+      "rules": "判断任务是否具备开始执行的条件：1) 任务需求和目标是否明确 2) 是否有足够的上下文信息 3) 是否有前置依赖已完成。如果条件满足，则流转到进行中。如果信息不足或存在阻塞，保持当前状态。"
+    },
+    {
+      "from": "todo",
+      "to": "cancelled",
+      "label": "取消",
+      "id": "todo-cancelled",
+      "rules": "判断任务是否应被取消：1) 任务需求是否已废弃或变更 2) 是否已被其他任务替代 3) 是否已无推进价值。如果确认任务不再需要，则流转到已取消。"
+    },
+    {
+      "from": "executing",
+      "to": "finished",
+      "label": "完成",
+      "id": "executing-finished",
+      "rules": "判断任务是否已完成并达到交付标准：1) 所有交付物是否已产出 2) 结果是否满足原始需求和验收标准 3) 质量是否达标。如果全部满足，则流转到已完成。如果存在未解决的问题或质量不达标，选择其他流转路径。"
+    },
+    {
+      "from": "executing",
+      "to": "cancelled",
+      "label": "取消",
+      "id": "executing-cancelled",
+      "rules": "判断任务是否应在中途取消：1) 需求是否已变更导致当前任务无效 2) 是否被更高优先级任务阻断且无法继续 3) 是否已无推进价值。如果确认取消，则流转到已取消。"
+    },
+    {
+      "id": "finished-executing",
+      "from": "finished",
+      "to": "executing",
+      "label": "重新打开",
+      "kind": "reject",
+      "rules": "已完成的任务需要补充需求变更、修复生产问题或覆盖新场景时，重新打开回到进行中。"
+    }
+  ]
+}
