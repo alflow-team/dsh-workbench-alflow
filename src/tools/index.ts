@@ -373,6 +373,7 @@ export const ALFLOW_TOOLS = [
   'alflow_list_projects',
   'alflow_create_project',
   'alflow_claim_main',
+  'alflow_release_main',
   'alflow_claim_ticket',
   'alflow_list_tickets',
   'alflow_create_ticket',
@@ -460,11 +461,82 @@ const ALFLOW_TOOL_SET: ReadonlySet<string> = new Set<string>(ALFLOW_TOOLS)
  * 能调用 main 专属工具的会话：各项目的 main 会话 + 绑定了任务的会话（一个会话对应一个任务）。
  * host 启动和整档导入后用它同步内存集合；guard 是同步的，只能查内存。
  */
-export function orchestratorSessionIds(state: Pick<Store, 'projects' | 'tickets'>): Set<string> {
+export function orchestratorSessionIds(state: Pick<Store, 'projects' | 'tickets'>, now = Date.now()): Set<string> {
   const out = new Set<string>()
-  for (const project of state.projects) if (project.mainSessionId) out.add(project.mainSessionId)
+  for (const project of state.projects) {
+    // #70 A：main 身份按有效租约判定（过期即失效）；没有 mainLease 的旧数据回落 mainSessionId。
+    if (project.mainLease) {
+      if (now - project.mainLease.heartbeatAt < project.mainLease.ttlMs) out.add(project.mainLease.sessionId)
+    } else if (project.mainSessionId) {
+      out.add(project.mainSessionId)
+    }
+  }
   for (const ticket of state.tickets) if (!ticket.archived && ticket.sessionId) out.add(ticket.sessionId)
   return out
+}
+
+/**
+ * #70 N1：guard 是同步的，且租约自然过期不会触发 store.onChange。若只靠 store 变化重建 Set，
+ * 过期但未写盘的旧 main 会一直被 guard 放行。注册表让 has() 每次按当前时间核对租约到期时间。
+ */
+export interface MainSessionSet {
+  has(sessionId: string): boolean
+  add(sessionId: string): void
+  delete(sessionId: string): void
+  clear(): void
+}
+
+export interface LiveMainSessionSet extends MainSessionSet {
+  /** 用 store 快照重建：main 租约到期时间 + 绑票会话 / 无租约旧数据。 */
+  sync(state: Pick<Store, 'projects' | 'tickets'>): void
+}
+
+export function createLiveMainSessionSet(now: () => number = () => Date.now()): LiveMainSessionSet {
+  let sessions = new Set<string>()
+  // 绑票会话 / 无 mainLease 的旧数据：不按租约到期失效（与 orchestratorSessionIds 口径一致）。
+  let permanent = new Set<string>()
+  // 每个 main 会话手里的租约最晚到期时间（同一会话可能持多个项目的租约，取最大）。
+  let deadlines = new Map<string, number>()
+  return {
+    sync(state) {
+      const at = now()
+      sessions = orchestratorSessionIds(state, at)
+      permanent = new Set<string>()
+      deadlines = new Map<string, number>()
+      for (const ticket of state.tickets) {
+        if (!ticket.archived && ticket.sessionId) permanent.add(ticket.sessionId)
+      }
+      for (const project of state.projects) {
+        const lease = project.mainLease
+        if (lease) {
+          const deadline = lease.heartbeatAt + lease.ttlMs
+          deadlines.set(lease.sessionId, Math.max(deadlines.get(lease.sessionId) ?? 0, deadline))
+        } else if (project.mainSessionId) {
+          permanent.add(project.mainSessionId)
+        }
+      }
+    },
+    has(sessionId) {
+      if (permanent.has(sessionId)) return true
+      if (!sessions.has(sessionId)) return false
+      const deadline = deadlines.get(sessionId)
+      // 宿主命令临时 add（session.bind / claimMain 之后、下一次 sync 之前）的会话没有 deadline → 放行。
+      return deadline === undefined || now() < deadline
+    },
+    add(sessionId) {
+      sessions.add(sessionId)
+    },
+    delete(sessionId) {
+      sessions.delete(sessionId)
+      permanent.delete(sessionId)
+      deadlines.delete(sessionId)
+    },
+    clear() {
+      sessions.clear()
+      permanent.clear()
+      deadlines.clear()
+    },
+  }
 }
 
 /** 已绑定到合并节点的子会话：guard 放行合并工具（只给 merge 节点，不给所有子代理）。 */
@@ -544,11 +616,16 @@ const serviceUnavailable = (name: string) => json({ ok: false, error: { code: 's
 export function registerAlflowTools(
   tools: ToolRuntimeLike,
   service: WorkbenchService,
-  mainSessions: Set<string>,
+  mainSessions: MainSessionSet,
   host?: HostServices,
   options: WorkbenchToolOptions = {},
 ) {
   const deny = (reason: string) => reason
+
+  /** #70：本机设备 id / 设备名（同步引擎 identity / deviceName）。未接同步时返回 undefined。 */
+  // 开源版没有同步引擎：块外默认恒 undefined（块内由闭源同步引擎赋值）。
+  let localDeviceId: () => Promise<string | undefined> = async () => undefined
+  let deviceNameOf: (deviceId: string | undefined) => Promise<string | undefined> = async () => undefined
 
   /**
    * 审查 F4 / R2-2：工具 execute 里的「调用方是不是编排会话」判定，commit_worktree / query_events / record_* 共用。
@@ -579,6 +656,8 @@ export function registerAlflowTools(
     if (!sessionId || !mainSessions.has(sessionId)) {
       return deny(`${execution.name} 只能由项目的 main 会话或已绑定任务的会话调用；项目 main 只能由宿主（工作台面板）显式登记，alflow_claim_main 只做幂等确认。`)
     }
+    // #70 A：每次 alflow 工具调用时给本会话持有的 main 租约续期（60s 节流在 service 里判定）。
+    if (sessionId) void service.touchMainLease(sessionId).catch(() => undefined)
     if (options.intakeSessions?.has(sessionId) && INTAKE_BLOCKED_TOOLS.has(execution.name)) {
       return deny('这是新会话的需求澄清阶段：先把目标、范围、约束和验收标准问清楚并等用户确认，再创建任务、派发或推进流程。')
     }
@@ -597,6 +676,8 @@ export function registerAlflowTools(
       async execute(_args, exec) {
         const { state } = await service.snapshot()
         const sessionId = sessionIdOf(exec, host)
+        // #70 A：list_projects 也触发本会话 main 租约心跳续期。
+        if (sessionId) await service.touchMainLease(sessionId).catch(() => undefined)
         const currentTicket = sessionId
           ? state.tickets
               .filter((t) => !t.archived && t.sessionId === sessionId)
@@ -609,18 +690,38 @@ export function registerAlflowTools(
             version: WORKBENCH_VERSION,
             upgradeNote: '兼容更新可调用 alflow_install_workbench_update 在当前 DSH 进程内加载；稳定内核协议不兼容时仍需重启 DSH。',
           },
-          projects: state.projects.map((p) => ({
-            id: p.id,
-            name: p.name,
-            mainSessionId: p.mainSessionId ?? null,
-            workspaceId: p.workspaceId ?? null,
-            // 调用方是该项目的 main 会话，或绑定了该项目的一张任务
-            current:
-              !!sessionId &&
-              (p.mainSessionId === sessionId ||
-                state.tickets.some((t) => !t.archived && t.projectId === p.id && t.sessionId === sessionId)),
-            archived: p.archived,
-          })),
+          projects: state.projects.map((p) => {
+            const lease = service.describeMainLease(p)
+            return {
+              id: p.id,
+              name: p.name,
+              mainSessionId: p.mainSessionId ?? null,
+              // #70 E1：main 租约持有者（设备 / 会话 / 剩余 TTL）；老项目没有租约时为 null。
+              mainLease: lease
+                ? {
+                    sessionId: lease.sessionId,
+                    deviceId: lease.deviceId,
+                    deviceName: lease.deviceName ?? null,
+                    acquiredAt: lease.acquiredAt,
+                    heartbeatAt: lease.heartbeatAt,
+                    ttlMs: lease.ttlMs,
+                    expiresAt: lease.expiresAt,
+                    remainingMs: lease.remainingMs,
+                    expired: lease.expired,
+                    heldByMe: !!sessionId && lease.sessionId === sessionId,
+                  }
+                : null,
+              workspaceId: p.workspaceId ?? null,
+              // 调用方是该项目的 main 会话（有效租约持有者），或绑定了该项目的一张任务
+              current:
+                !!sessionId &&
+                ((lease
+                  ? !lease.expired && lease.sessionId === sessionId
+                  : p.mainSessionId === sessionId) ||
+                  state.tickets.some((t) => !t.archived && t.projectId === p.id && t.sessionId === sessionId)),
+              archived: p.archived,
+            }
+          }),
           ...(currentTicket
             ? { currentTicket: { id: currentTicket.id, number: currentTicket.number, title: currentTicket.title, status: currentTicket.status } }
             : {}),
@@ -689,10 +790,14 @@ export function registerAlflowTools(
     defineTool({
       name: 'alflow_claim_main',
       description:
-        '确认当前会话是某个项目的 main 会话（项目协调者，幂等只读确认）。' +
-        '项目 main 只能由宿主（工作台面板）显式登记；非 main 会话调用本工具会被拒绝（main_session_unauthorized），任何子代理会话一律拒绝（subagent_session）。',
+        '确认 / 续租当前会话对某个项目的 main 租约（#70 A：带 TTL，默认 24h；随工具调用心跳续期）。' +
+        '【权限】只有已经是该项目 main 的会话可以调用（幂等确认）；非 main 会话调用返回 main_session_unauthorized，' +
+        '换 main 只能由宿主（工作台面板）显式登记；任何子代理会话一律拒绝（subagent_session）。' +
+        '【租约】有效期内被其它会话持有 → main_lease_held（附 lease：持有设备 / 会话 / 剩余秒数）；' +
+        'force=true 可强制接管仍在有效期内的他人租约（写项目活动 main_lease_takeover，并通知旧持有者）。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
+        force: { type: 'boolean', description: '租约仍被其他会话持有时强制接管（会通知旧持有者）。默认 false。' },
       },
       output: objectOutput,
       async execute(args, exec) {
@@ -706,15 +811,55 @@ export function registerAlflowTools(
           return json({ ok: false, error: { code: 'subagent_session', message: '这是子代理会话，不能登记为项目 main。' } })
         }
         try {
-          const project = await service.setMainSession(args.projectId, sessionId)
+          const deviceId = await localDeviceId()
+          const deviceName = await deviceNameOf(deviceId)
+          const claimed = await service.claimMain(args.projectId, sessionId, {
+            force: args.force === true,
+            ...(deviceId ? { deviceId } : {}),
+            ...(deviceName ? { deviceName } : {}),
+          })
           mainSessions.add(sessionId)
-          return json({ ok: true, project })
+          return json({
+            ok: true,
+            lease: service.describeMainLease(claimed.project) ?? claimed.lease,
+            project: claimed.project,
+            tookOver: claimed.tookOver,
+            renewed: claimed.renewed,
+          })
+        } catch (error) {
+          if (error instanceof ServiceError && error.code === 'main_lease_held') {
+            return json({ ok: false, error: { code: error.code, message: error.message }, lease: error.details?.lease })
+          }
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_release_main',
+      description:
+        '主动让出当前项目的 main 租约（只允许租约持有者调用；否则 main_lease_not_holder）。让出后写项目活动 main_lease_release，' +
+        '其它设备 / 会话即可 claim。',
+      parameters: {
+        projectId: { type: 'string', required: true, description: '项目 id' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+        if (!sessionId) return json({ ok: false, error: { code: 'no_session', message: '当前调用没有会话上下文，无法释放 main 租约。' } })
+        try {
+          const result = await service.releaseMain(args.projectId, sessionId)
+          mainSessions.delete(sessionId)
+          return json({ ok: true, released: result.released, project: result.project })
         } catch (error) {
           return json({ ok: false, error: toError(error) })
         }
       },
     }),
   )
+
 
   tools.register(
     defineTool({
@@ -756,7 +901,15 @@ export function registerAlflowTools(
         const include = new Set((args.include ?? []).map((value) => String(value)))
         const recordsLimit = Math.min(200, Math.max(1, Math.floor(args.recordsLimit ?? 50)))
         const recordsOffset = Math.max(0, Math.floor(args.recordsOffset ?? 0))
-        const items = args.full ? page.map((t) => slimTicketForTool(t, { include, recordsLimit, recordsOffset })) : page.map(summaryTicket)
+        const items = (args.full ? page.map((t) => slimTicketForTool(t, { include, recordsLimit, recordsOffset })) : page.map(summaryTicket))
+          .map((item) => {
+            const ticket = page.find((t) => t.id === (item as { id?: string }).id)
+            return {
+              ...item,
+              // #70 E2：票详情 / 列表带「最后由 <设备> 在 <时间> 推进到 <节点>」。
+              lastTransition: ticket ? service.describeLastTransition(state, ticket) ?? null : null,
+            }
+          })
         return json({ ok: true, count: tickets.length, offset, limit, tickets: items })
       },
     }),
@@ -879,6 +1032,8 @@ export function registerAlflowTools(
         '改 / 解除父子关系（main 专属）。parentId 传空字符串 = 解除，任务变回顶层任务；传新父任务 id = 换父任务。' +
         '用于拆错了、归属调整、子任务后来独立成一个任务；不换 main 会话，只改归属。' +
         '设新父任务时校验同建子任务：父任务存在、未归档、同项目、父链无环（不能形成 A → B → A）、父任务未进入交付阶段（parent_in_delivery）；不满足直接报错。' +
+        '#70 M3-B：发版票（带 release.plan / release-flow / 带发布审批门禁的 release 模板）不能挂成子任务（422 release_ticket_parent_forbidden），' +
+        '挂到普通票下不会解除审批与产物指纹约束；解除父子关系不受限。' +
         '换父 / 解除会立即重新计算新旧父任务的进度摘要与自动推进（例如把旧父任务最后一个未完成子任务换走 → 旧父任务自动进入质量验收）。' +
         '父子关系变更会写一条活动，方便追溯。',
       parameters: {
@@ -907,6 +1062,14 @@ export function registerAlflowTools(
         '【上线纪律】只有确认部署成功并完成健康检查后才调用；rev 必填，必须是实际部署的 commit（不是当前 HEAD），会校验它在发布分支祖先链上且包含任务分支。' +
         'main 如已根据用户要求和真实部署结果作判断，可填写 overrideReason 覆盖关键部署节点或版本祖先策略；不会伪造部署事实。' +
         'summary 必须写清版本 / commit / 环境 / 验证结果。' +
+        '#70 C（v3.2）：发版票（release.plan / 发版身份）必须先有与当前 release.plan 匹配的 approved release.approval，' +
+        '否则 403 release_approval_required（普通 overrideReason 不能绕过此闸门）；失败时不写 deployed* / 不写 deploy 活动 / 不追加发版记录 / 不自动推进。' +
+        '#70 v3.7（M9）：曾处在带 release 审批门禁快照里的票（releaseGateSeen），即使之后迁到无门禁流程 / 模板改版把门禁从快照拆掉，' +
+        '部署事实写入仍要求匹配当前 release.plan 的 approved release.approval，否则同样 403 release_approval_required' +
+        '（当前快照仍含门禁的默认模板发版前节点 hotfix 口径不受影响）。' +
+        '#70 D：发版票的 rev 必须等于发布准备登记的 release.plan.commit，否则 422 deploy_commit_mismatch' +
+        '（可填 overrideReason 显式登记差异）；发版票必须带 artifactSha256（64 hex），落 ticket.deployedArtifactSha256 并写入 deploy 活动，' +
+        'docs/releases/<version>.md 存在时自动追加「实际部署」行（不创建文件）。' +
         '部署失败不要调用，改用 alflow_record_result(status: failed|blocked) 并说明影响范围。' +
         '【#72 自动推进】成功后若票在 release-flow 的 production-deploy 节点，会沿用已通过的发布授权自动 move 到 production-smoke，' +
         '并生成 production-smoke 的 tester 派发工作项（autoDispatch=false 也会）——不需要 main 再手动 alflow_move_ticket。' +
@@ -917,8 +1080,9 @@ export function registerAlflowTools(
         summary: { type: 'string', required: true, description: '上线说明：部署了什么、到哪个环境、怎么验证的' },
         rev: { type: 'string', required: true, description: '实际部署的 git commit SHA（必填，不能默认取当前 HEAD）' },
         artifactMd5: { type: 'string', description: '构建产物 md5（可选，写入上线记录）' },
+        artifactSha256: { type: 'string', description: '实际部署产物 SHA-256（#70 D2，落 ticket.deployedArtifactSha256 并写进 deploy 活动 / 发版记录）' },
         environment: { type: 'string', description: '环境，如 production / staging（可选）' },
-        overrideReason: { type: 'string', description: '仅 main：代表用户覆盖部署节点 / 版本祖先策略时填写，写清用户要求、实际部署证据与影响。' },
+        overrideReason: { type: 'string', description: '仅 main：代表用户覆盖部署节点 / 版本祖先策略 / deploy_commit_mismatch 时填写，写清用户要求、实际部署证据与影响。' },
       },
       output: objectOutput,
       async execute(args, exec) {
@@ -927,6 +1091,7 @@ export function registerAlflowTools(
           const outcome = await service.recordDeployWithOutcome(args.ticketId, args.summary, 'main', {
             rev: args.rev,
             ...(args.artifactMd5 ? { artifactMd5: args.artifactMd5 } : {}),
+            ...(args.artifactSha256 ? { artifactSha256: args.artifactSha256 } : {}),
             ...(args.environment ? { environment: args.environment } : {}),
             ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
             ...(actorSessionId ? { actorSessionId } : {}),
@@ -1120,6 +1285,14 @@ export function registerAlflowTools(
         '【子任务】子任务只到质量验收通过：通过后由宿主自动收口为 done（skippedSteps 记录跳过的交付节点），不要手工把它迁到用户验收 / 合并 / 待发版' +
         '（返回 subtask_delivery_via_parent；main 带 overrideReason 可应急越过并留痕）。' +
         '父任务在子任务全部完成后由宿主自动迁到质量验收（没有则待用户验收），通常不需要手工推进；父任务迁 done 仍受 children_not_finished 约束。' +
+        '#70 C（v3.2）：发版票审批是部署 / 完成的前置事实，不只挂在审批节点出口——' +
+        '离开 release-approval 节点，或跨过审批边界向前迁移（no_edge / overrideReason / skipRemaining 直跳 done / 已在审批后节点 / 进入上线部署与正式验证节点）时，' +
+        '必须已有与当前 release.plan 匹配的 approved release.approval；没有时 main 须带 overrideReason + 逐字 userQuote（≤500 字，C2），' +
+        '由当前 main 租约持有者落票并写 release.approval（缺原话 → user_quote_required，非租约持有者 → main_lease_required，缺 plan → release_plan_missing）；' +
+        '同一 plan 已批准的重放（C3）不再要求租约 / 原话、不写第二条活动；' +
+        '拒绝 / 回退只有目标仍在审批前 / 回滚侧才豁免（M3-A：把边改成 reject 不能从审批前顺向推进到审批后 / 部署 / done，仍按目标语义要审批）；' +
+        '部署语义节点含 evidence:\'deploy\'；发版票挂成子任务不解除审批（parentId 不再豁免，set_ticket_parent 也禁止发版票挂子）；' +
+        'blocked / cancelled、进入审批节点本身、hostAutoFlow 与无 plan 的普通票不受影响。' +
         'status 冲突返回 version_conflict。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
@@ -1145,9 +1318,18 @@ export function registerAlflowTools(
           type: 'string',
           description: '仅 main：代表用户覆盖验收 / 审批 / 流程门禁 / 轮次等策略时必须填写。写清用户诉求、判断依据和影响；后端会拒绝空值、过短理由和非 main 调用，并把理由及绕过的门禁写入审计。',
         },
+        userQuote: {
+          type: 'string',
+          description:
+            '#70 C：离开 approvalBy=user 的 release-approval 节点时，main 带 overrideReason 代用户批准必须同时逐字引用用户原话（≤500 字）。' +
+            '缺了 → user_quote_required；不是 main 租约持有者 → main_lease_required（不再要求执行设备）。' +
+            '非租约持有者需先 alflow_claim_main（已是 main）；换 main 需宿主在工作台面板显式登记。',
+        },
       },
       output: objectOutput,
-      async execute(args) {
+      async execute(args, exec) {
+        const sessionId = sessionIdOf(exec, host)
+        const localDevice = await localDeviceId()
         const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? (args.verdict as Verdict) : undefined
         if (args.verdict !== undefined && verdict === undefined) {
           return { ok: false, error: { code: 'invalid_verdict', message: 'verdict 只能是 pass 或 fail。' } }
@@ -1172,6 +1354,9 @@ export function registerAlflowTools(
             reason: args.reason,
             verdict,
             expectedVersion: args.expectedVersion,
+            ...(sessionId ? { actorSessionId: sessionId } : {}),
+            ...(localDevice ? { localDeviceId: localDevice } : {}),
+            ...(args.userQuote ? { userQuote: args.userQuote } : {}),
             ...(args.skipRemaining ? { skipRemaining: true, skipReason: args.skipReason } : {}),
             ...(args.allowOpenRound ? { allowOpenRound: true } : {}),
             ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
@@ -1635,6 +1820,14 @@ export function registerAlflowTools(
         'QA 节点没有当前 HEAD 的预览时，可传 evidence={kind:"alternative", reason, detail} 以替代证据自结算（仅绑定 QA 会话）。' +
         '【#102】main 对已被取代（superseded）的最新轮次调用：只补记 finishedAt / settledAt（返回 settledAs="superseded"），不写 summary / verdict / resultStatus，也不需要 onBehalfOf + attestation；绑定该轮的会话仍 round_superseded。' +
         'host 已自动结算 goal-complete 的轮次时不要重复调用；只在 gate 缺 verdict、结果有歧义或需要人工修正时用。' +
+        '#70 D3：production-smoke 节点 verdict=pass 必须带 artifactSha256（64 hex）' +
+        '且等于票上 deployedArtifactSha256，否则 422 fingerprint_evidence_required / fingerprint_mismatch（只写 fingerprint:ok 不算）；' +
+        'main 可用 overrideReason 显式覆盖并写 mainOverride.bypassed。' +
+        '#70 M3-C：在部署语义节点（evidence:\'deploy\' / deploymentScope）完成回写时会写 deployed* 部署事实，必须与 alflow_record_deploy 同一把尺子：' +
+        '发版票要求已有与当前 release.plan 匹配的 approved release.approval（否则 403 release_approval_required，普通 override 不可绕过）；' +
+        'v3.7（M9）：曾处在带 release 审批门禁快照里（releaseGateSeen）而当前快照已不含门禁的票同样要求 approval（两步链兜底）；' +
+        'rev 必须等于 release.plan.commit（否则 422 deploy_commit_mismatch）；必须带 artifactSha256（否则 422 artifact_sha256_required，仅 main 可用 overrideReason 显式覆盖并留痕）；' +
+        '缺 rev 为 deploy_rev_required，artifactSha256 非 64 hex 为 artifact_sha256_invalid；失败不写 deployed* / 不追加发版记录。' +
         '返回 suggestedNext：pass 走 forward，fail 走 backward（打回边）；真正迁移仍用 alflow_move_ticket。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
@@ -1648,6 +1841,8 @@ export function registerAlflowTools(
         questions: { type: 'array', items: { type: 'string' }, description: '需要用户回答的问题' },
         rev: { type: 'string', description: 'deploy 节点：部署的 git commit SHA' },
         branch: { type: 'string', description: 'deploy 节点：部署分支' },
+        artifactSha256: { type: 'string', description: 'production-smoke 通过时实际线上产物 SHA-256（64 hex），必须等于 deployedArtifactSha256' },
+        overrideReason: { type: 'string', description: '仅 main：覆盖 production-smoke 指纹证据门禁时填写，写入 result 活动 mainOverride.bypassed' },
         evidence: {
           type: 'object',
           additionalProperties: false,
@@ -1703,7 +1898,12 @@ export function registerAlflowTools(
           }
           if (!asNode && !callerIsMain) {
             return json(await denyRecordCaller({ service, binding, actorSessionId, actorSource: actor.source, target, nodeId: args.nodeId }))
-          }          // #9 R3-1 / S-1 / SEC-1：绑定会话只能回写自己绑定的那一轮。后续轮次的会话带 round 指回已归档轮次，
+          }
+          // #70 D3：production-smoke 指纹证据的 overrideReason 只给 main（节点子会话不可 override）。
+          if (args.overrideReason && !callerIsMain) {
+            return json({ ok: false, error: { code: 'main_override_forbidden', message: '只有 main 可以使用 overrideReason 覆盖指纹证据门禁。' } })
+          }
+          // #9 R3-1 / S-1 / SEC-1：绑定会话只能回写自己绑定的那一轮。后续轮次的会话带 round 指回已归档轮次，
           // 或带 sessionId 指向已归档轮次的会话时，旧实现会改写归档轮次的 verdict / summary / finishedAt
           // （仅审计面被污染，但审计就不可信了）。两条向量都要拦；服务层 recordResult 另有二道防线。
           if (asNode && binding && (
@@ -1736,6 +1936,7 @@ export function registerAlflowTools(
               questions: args.questions,
               rev: args.rev,
               branch: args.branch,
+              ...(args.artifactSha256 ? { artifactSha256: args.artifactSha256 } : {}),
               ...(usage ? { usage } : {}),
               ...(args.evidence?.kind ? { evidence: args.evidence as { kind: 'preview' | 'alternative'; reason?: string; detail?: string } } : {}),
               ...(args.onBehalfOf ? { onBehalfOf: { round: args.onBehalfOf.round } } : {}),
@@ -1744,6 +1945,7 @@ export function registerAlflowTools(
             {
               source: asNode ? 'node' : 'main',
               actorSessionId,
+              ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
             },
           )
           return json(options.hostRunsWorkQueue
@@ -1772,6 +1974,13 @@ export function registerAlflowTools(
         '关键 / 独立节点必须由该节点自己的子会话回写；main 不能冒充子代理签名——子代理确实无法回写时，' +
         'main 可传 onBehalfOf.round + attestation（≥20 字依据）显式代签，结果标记 main-attested 并在活动流前缀 [代签]；不带则 self_review_not_allowed。' +
         '被取代（superseded）轮次的会话回写会被拒绝（round_superseded）。' +
+        '#70：production-smoke 节点 verdict=pass 必须带 artifactSha256（64 hex）' +
+        '且等于票上 deployedArtifactSha256，否则 422 fingerprint_evidence_required / fingerprint_mismatch（只写 fingerprint:ok 不算）；' +
+        'main 可用 overrideReason 显式覆盖并写 mainOverride.bypassed。' +
+        '#70 M3-C：部署语义节点（evidence:\'deploy\' / deploymentScope）完成回写同样写 deployed*，与 alflow_record_deploy 同尺子：' +
+        '发版票要求匹配 release.plan 的 approved approval（403 release_approval_required，override 不可绕过）、rev == release.plan.commit（422 deploy_commit_mismatch）、' +
+        'v3.7（M9）：releaseGateSeen 为 true 且当前快照已不含 release 门禁的票同样要求 approval；' +
+        '必须带 artifactSha256（422 artifact_sha256_required，节点子会话不可 override）；失败不写 deployed*。' +
         '【#102】main 对已被取代的最新轮次调用只补记结算时间（返回 settledAs="superseded"），不写入结果内容。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
@@ -1785,6 +1994,8 @@ export function registerAlflowTools(
         questions: { type: 'array', items: { type: 'string' }, description: '需要用户回答的问题' },
         rev: { type: 'string', description: 'deploy 节点：部署的 git commit SHA' },
         branch: { type: 'string', description: 'deploy 节点：部署分支' },
+        artifactSha256: { type: 'string', description: 'production-smoke 通过时实际线上产物 SHA-256（64 hex），必须等于 deployedArtifactSha256' },
+        overrideReason: { type: 'string', description: '仅 main：覆盖 production-smoke 指纹证据门禁时填写，写入 result 活动 mainOverride.bypassed' },
         evidence: {
           type: 'object',
           additionalProperties: false,
@@ -1836,7 +2047,12 @@ export function registerAlflowTools(
           }
           if (!asNode && !callerIsMain) {
             return json(await denyRecordCaller({ service, binding, actorSessionId, actorSource: actor.source, target, nodeId: args.nodeId }))
-          }          // #9 R3-1 / S-1 / SEC-1：与 alflow_record_result 同一判定——绑定会话不能改写别的（已归档）轮次，
+          }
+          // #70 D3：production-smoke 指纹证据的 overrideReason 只给 main（节点子会话不可 override）。
+          if (args.overrideReason && !callerIsMain) {
+            return json({ ok: false, error: { code: 'main_override_forbidden', message: '只有 main 可以使用 overrideReason 覆盖指纹证据门禁。' } })
+          }
+          // #9 R3-1 / S-1 / SEC-1：与 alflow_record_result 同一判定——绑定会话不能改写别的（已归档）轮次，
           // round 与 sessionId 两条向量都拦。
           if (asNode && binding && (
             (args.round !== undefined && args.round !== binding.round) ||
@@ -1866,12 +2082,13 @@ export function registerAlflowTools(
               questions: args.questions,
               rev: args.rev,
               branch: args.branch,
+              ...(args.artifactSha256 ? { artifactSha256: args.artifactSha256 } : {}),
               ...(usage ? { usage } : {}),
               ...(args.evidence?.kind ? { evidence: args.evidence as { kind: 'preview' | 'alternative'; reason?: string; detail?: string } } : {}),
               ...(args.onBehalfOf ? { onBehalfOf: { round: args.onBehalfOf.round } } : {}),
               ...(args.attestation ? { attestation: args.attestation } : {}),
             },
-            { source: asNode ? 'node' : 'main', actorSessionId },
+            { source: asNode ? 'node' : 'main', actorSessionId, ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}) },
           )
           return json(options.hostRunsWorkQueue
             ? {
@@ -2514,6 +2731,10 @@ export function registerAlflowTools(
         '边界与导入同一口径：写入字段类型不对 / 超长 / 审计字段含控制字符 → invalid_workflow（message 带操作序号与字段）；' +
         '编辑后 steps > 200 / edges > 1000 / 整份 JSON > 1 MiB / 模板库 > 100 个或 2 MiB → workflow_too_large。只校验本次写入的字段，不重校验历史字段。' +
         'remove_step 遇到有任务停在该节点时默认 409（step_in_use）；用户确认后传 force=true，任务转为待映射。' +
+        '【发版审批门禁】模板上还有未获批的在途发版票（带 release.plan / 发版身份）时，不能删除 / 改写 release 审批节点、去掉 kind=release，' +
+        '也不能新增绕过审批的直连边（409 release_approval_pending；force 也不放行）；' +
+        'M3-A / M3-C：reject 边不整体豁免（只有目标在审批前 / 回滚侧才允许改 / 加），把审批前→审批后 / 部署 / 终态的边改成 reject 同样拒绝，' +
+        '新增 evidence:\'deploy\' 等部署语义节点并从前置节点连入同样拒绝；待这些票获批或终态后按既定规则编辑。' +
         '【权限】只有登记了该流程模板的项目的 main 会话，或绑定了该项目某张任务的编排会话可以编辑' +
         '（workflow_caller_project_mismatch / workflow_caller_unidentified）；编辑是全局的，会刷新在途票快照。',
       parameters: {
@@ -2552,6 +2773,8 @@ export function registerAlflowTools(
         '导入前校验：节点非空、id 唯一、边不悬空、入口存在、所有节点从入口可达、完成方式 id 唯一；不合法直接拒绝。' +
         'templateId 已存在时默认拒绝（workflow_exists）；确认整体覆盖传 overwrite: true（revision +1，返回值 message 写明 revision 变化）。' +
         '覆盖会整体替换模板，并刷新未归档在途票的流程快照；当前节点在新模板里已不存在的票会标为待映射，并在返回值 needsMapping 里列出票 id（refreshed 为刷新张数）。' +
+        '模板上有未获批在途发版票（带 release.plan / 发版身份）时，覆盖导入同样不得删除 / 改写 release 审批节点、去掉 kind=release 或新增绕过审批的直连边（409 release_approval_pending）；' +
+        'reject 边按目标语义判断（指向审批后 / 部署 / 终态同样算绕过），新增部署语义节点（evidence:\'deploy\'）并绕过审批同样拒绝。' +
         '内置模板（随包模板 id 集合 ∪ builtin 标记：software-dev-standard / simple-kanban）一律禁止覆盖（workflow_builtin_protected），要改用 alflow_edit_workflow。' +
         '导入边界：字段类型不对 / 审计字段（模板 id、name、version、节点 id / name / title / assigneeRole / status、边 from / to / label、完成方式 id / name）含控制字符 → invalid_workflow（message 列出具体字段）；' +
         'steps ≤ 200、edges ≤ 1000、整份 JSON ≤ 1 MiB，模板库 ≤ 100 个 且 ≤ 2 MiB，超限 → workflow_too_large。' +
@@ -2667,6 +2890,13 @@ export function registerAlflowTools(
         '目标流程就是当前流程（same_workflow；重复迁移到同一流程同一节点不会产生第二条活动，同一流程内换节点用 alflow_move_ticket）/ ' +
         '目标模板不存在（workflow_not_found）/ 目标流程不是该票所在项目登记的流程（workflow_not_registered，先 alflow_set_project_workflows 登记）/ ' +
         '目标节点不在目标模板里（unknown_target）。' +
+        '#70 C（v3.2）：带 release.plan / 发版身份的票迁出、普通票迁入发版身份流程、或任何票落到审批后 / 可部署节点时，' +
+        '必须先有与当前 release.plan 匹配的 approved release.approval，否则 403 release_approval_required；审批门禁节点本身与审批前节点可迁（fail-closed）。' +
+        'M3-B：子任务不因 parentId 获得迁入 / 迁出豁免；部署语义节点含 evidence:\'deploy\'。' +
+        'v3.6（M8）：票的当前流程快照仍带 release 审批门禁（approvalBy=user + approvalKind=release）、但尚未进入发版段 / 尚未受审批约束时，' +
+        '不能迁到不含等效门禁且可走正式发布 / 部署的流程（模板含 production-deploy / production-smoke / evidence:deploy / evidence:release 等部署语义节点，或 kind=release / release-flow）的审批后 / 部署节点' +
+        '（403 release_approval_required，票完全不变）；迁到该流程的审批前节点允许，但会固化 releaseApprovalRequired 意图（之后 move / record_deploy 仍受 C/D 约束）。' +
+        '源快照无门禁、或目标无发布 / 部署语义时照常迁移且不置意图。' +
         '终态票默认拒绝（final_status）；确需把已完成 / 已取消的票也换到新流程时显式传 allowFinal=true：' +
         '只换流程快照（workflowId / 版本 / 节点 / 连线 / 完成方式声明），状态保持 done / cancelled，' +
         '负责角色、等待态、待办一律不动，此时 targetNodeId 可省略（传了就必须在目标模板里）。' +
@@ -2858,6 +3088,7 @@ export function registerAlflowTools(
       name: 'alflow_list_inbox',
       description:
         '查看收件箱（提醒 + agent 留言）。user_action_required = 需用户决策，disk_usage = 磁盘水位，env_ready / env_failed = 测试环境，' +
+        'main_changed = 项目 main 会话被替换（项目级；同项目 30 分钟内合并），' +
         'agent_message = agent 给用户的留言（带 title / kind：' +
         'review 请评价 / feedback 请确认 / info 进展）。默认只返回未读；这是提醒不是状态。' +
         'task_stuck / task_timeout 是历史类型（M31 起不再产生，只会出现在旧数据里）。',

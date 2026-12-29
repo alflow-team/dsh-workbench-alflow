@@ -36,6 +36,8 @@ const TRACE_EVENT_TYPES = new Set<Activity['type']>([
   'release',
   'takeover',
   'stop',
+  // #77：宿主改绑留痕（任务级 main 活动）也要在任务轨迹里可见。
+  'main',
   'error',
   'generation_stale',
   'side_effect_blocked',

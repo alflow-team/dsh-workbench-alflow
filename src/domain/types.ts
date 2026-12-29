@@ -207,6 +207,16 @@ export interface WorkflowDef {
   kind?: WorkflowKind
 }
 
+/** #70：项目级 main 租约（随 Project 对象同步；服务端零改动）。 */
+export interface MainLease {
+  sessionId: string
+  deviceId: string
+  deviceName?: string
+  acquiredAt: number
+  heartbeatAt: number
+  ttlMs: number
+}
+
 /** 流程类别（显式标记）：目前只有 'release' = 发版流程。 */
 export type WorkflowKind = 'release'
 
@@ -237,6 +247,11 @@ export interface Project {
   workflowIds?: string[]
   /** 自动化绑定：宿主定时任务 → 本项目 + 触发后建票用哪套流程。 */
   automations?: ProjectAutomation[]
+  /**
+   * #70：项目 main 租约。同一时刻只有一个会话是项目指挥者；有效 = now - heartbeatAt < ttlMs。
+   * mainSessionId 保留为派生只读（= mainLease.sessionId），旧数据没有 mainLease 时仍兼容读取。
+   */
+  mainLease?: MainLease
   mainSessionId?: string
   setupCommands?: string[]
   /** M13 测试环境模板：端口池 / 服务 / 库 / 设备 / 线上（01 §20）。 */
@@ -255,6 +270,12 @@ export interface ProjectAutomation {
   workflowId?: string
   /** 展示名快照（宿主任务改名后仍可读）。 */
   title?: string
+  /**
+   * #77 / #69 共用字段：这条绑定对应的项目自动化会话 id。
+   * 自动化会话不能经 command 路由登记为 main 或绑定为票的编排会话（422 automation_session）。
+   * 本票基线未合入 #69，这里先保留可选字段 + sanitize 落盘，便于 #69 合入后直接复用同一判据。
+   */
+  sessionId?: string
 }
 
 export interface ProjectRepositoryBinding {
@@ -366,6 +387,14 @@ export interface ReleaseApproval {
   /** main 代表用户审批时记录的业务理由。 */
   overrideReason?: string
   decidedAt: number
+  /** #70 C：审批来源：工作台点击 = workbench，对话批准 = chat。 */
+  via?: 'workbench' | 'chat'
+  /** #70 C：对话批准时逐字引用的用户原话（≤500 字）。via=chat 必填。 */
+  quote?: string
+  /** #70 C：落审批的会话 id。 */
+  sessionId?: string
+  /** #70 C：落审批的设备 id。 */
+  deviceId?: string
 }
 
 export type ReleaseExecutionTargetStatus = 'pending' | 'submitted' | 'waiting_external' | 'live' | 'failed'
@@ -993,6 +1022,8 @@ export interface ResultEnvelope {
   attestation?: string
   /** 回写时顺带落盘的 token 用量（host 从子会话事件汇总）。 */
   usage?: RoundUsage
+  /** #70 N1：production-smoke 通过时实际线上产物 SHA-256（64 hex），须等于 ticket.deployedArtifactSha256。 */
+  artifactSha256?: string
 }
 
 /** 票的完成方式记录（done 细分）。老票没有该字段：显示「完成」，不做迁移。 */
@@ -1167,6 +1198,28 @@ export interface Ticket {
   /** M21：上线记录对应的 git rev / 分支，用于证明生产与代码一致。 */
   deployedRev?: string
   deployedBranch?: string
+  /** #70 D：实际部署产物 SHA-256（recordDeploy 的 artifactSha256 参数落票）。 */
+  deployedArtifactSha256?: string
+  /**
+   * #70 v3.5（M5 / M6 / M7）：票级持久化「需发布审批」稳定意图。
+   * 一旦在某张票进入「快照含 release 审批门禁的流程的发版段（或已有 release.plan / 发版身份）」时由
+   * service 层置位为 true，此后单调保持：模板编辑、换流程迁移 / 重映射、工作流版本升级、进入
+   * blocked / cancelled / done 都不清除。`ticketRequiresReleaseApproval` 以它作为兜底锚，不再依赖
+   * 「当前模板字段 + 当前状态」可变推导。同步层（sync/src）对该字段做单调保护：客户端只能置位、
+   * 不能清除；仅服务层 / 宿主写入。
+   */
+  releaseApprovalRequired?: boolean
+  /**
+   * #70 v3.7（M9）：票「曾处在带 release 审批门禁（approvalBy=user + approvalKind=release）的流程快照里」的
+   * 单调标记。由 service 层在票的流程快照含门禁时置 true（建票 / 快照刷新 / 模板编辑 / 换流程迁移 / 重映射
+   * 在替换快照之前与之后），此后单调保持，换流程迁出无门禁流程也不清除。用途：堵住「发版前票先迁到无门禁且
+   * 无发布 / 部署语义的普通流程，再给该流程新增 deploy 语义」的两步链 —— 部署事实写入
+   * （recordDeploy / recordResult 的部署语义分支）对该标记为 true 且当前快照已不含门禁的票仍要求
+   * release 审批。当前快照仍含门禁的票（默认模板发版前节点 hotfix 口径）不受这条新增判据影响；done / cancelled
+   * 等普通流转不以该字段为前提（不会误伤普通流程的 done）。同步层（sync/src）对该字段做单调保护：
+   * 客户端只能置位、不能清除；仅服务层 / 宿主写入。
+   */
+  releaseGateSeen?: boolean
   /** Agent 显式选择的执行模式（缺省 = 不强制平台模式）。 */
   execMode?: ExecMode
   /** Agent 为 goal 模式明确给出的目标；不会由节点名称或固定角色模板代猜。 */
@@ -1310,11 +1363,19 @@ export type ActivityType =
   | 'workflow'
   /** 跨设备接管与外部副作用对账。 */
   | 'takeover'
+  /** #70 A：项目 main 租约被强制接管。 */
+  | 'main_lease_takeover'
+  /** #70 A：项目 main 租约主动让出。 */
+  | 'main_lease_release'
+  /** #70 B3：执行设备显式转移。 */
+  | 'execution_device_transfer'
   | 'stop'
   | 'generation_stale'
   | 'side_effect_blocked'
   | 'side_effect_reconciled'
   | 'error'
+  /** #77：main 会话归属变更（项目级 main 变更 / 任务级宿主改绑）。 */
+  | 'main'
 
 export interface Activity {
   id: string
@@ -1474,6 +1535,8 @@ export type InboxType =
   | 'env_failed'
   /** agent（main / 节点子代理）写给用户的留言：非阻塞，不改任务状态。 */
   | 'agent_message'
+  /** #77：项目 main 会话被替换（项目级收件箱；同项目 30 分钟窗口合并）。 */
+  | 'main_changed'
 
 /** agent 留言的意图：请评价 / 请确认方向 / 进展通知。 */
 export type AgentMessageKind = 'review' | 'feedback' | 'info'
@@ -1498,6 +1561,12 @@ export const AGENT_MESSAGE_UNREAD_MAX = 5
 export interface InboxEvent {
   id: string
   type: InboxType
+  /**
+   * #103：仅由「未知收件箱类型」退化成 task_stuck 的事件记录原类型（≤40 字符）。
+   * migrateInbox 的 superseded 规则据此豁免，避免把退化事件（如旧插件收到的 main_changed）静默标已读；
+   * 真正的 task_stuck 没有该字段。sanitizeStore 往返保留。
+   */
+  degradedFrom?: string
   ticketId?: string
   ticketNumber?: number
   projectId?: string

@@ -8,6 +8,7 @@ import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 import { releaseMemberTicketIds, runReleaseFactsReconciliation } from '../src/host/release-facts'
 import { createPersistCheckScheduler, PERSIST_CHECK_AFTER_MS } from '../src/domain/persist-check'
+import { expectedReleaseVersion } from '../src/domain/release-verification'
 
 const releaseFlow: WorkflowDef = {
   templateId: 'release-flow',
@@ -335,5 +336,17 @@ describe('#102 · C 审查 B1 回归 · 对账幂等与成员收窄', () => {
     await runReleaseFactsReconciliation({ service, fetchImpl: spyFetch, now: () => clock++, feedUrl: 'https://feed.test/update.json' })
     expect(seen.length).toBeGreaterThan(0)
     expect(seen.every((c) => (c.init as RequestInit | undefined)?.redirect === 'manual')).toBe(true)
+  })
+})
+
+describe('#70 R6-1（顺手修，非阻断）：版本派生去掉前导 v', () => {
+  it('标题「发版 v1.2.3」→ 1.2.3；描述「版本号：v2.0.0」→ 2.0.0；completion 仍优先', () => {
+    expect(expectedReleaseVersion({ title: '发版 v1.2.3：修复', description: '' })).toBe('1.2.3')
+    expect(expectedReleaseVersion({ title: '某标题', description: '版本号：v2.0.0' })).toBe('2.0.0')
+    expect(expectedReleaseVersion({
+      title: '发版 v1.2.3：修复',
+      description: '',
+      completion: { modeId: 'published', modeName: '已发布', version: 'v9.9.9', at: 1 },
+    })).toBe('9.9.9')
   })
 })

@@ -54,10 +54,12 @@ export function versionsMatch(expected: string | undefined, observed: string | u
 
 function versionFromText(value: string | undefined, preferLabelled = false): string | undefined {
   if (!value) return undefined
+  // #70 M1：版本号可带站点等前缀（site-1.0.0），需整段捕获以定位 docs/releases/<version>.md；也允许前导 v。
+  const token = '((?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*[-_])?v?\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?)'
   // 描述：「版本号：1.36.44」或「**1.36.43**」
-  const labelled = value.match(/版本号?\s*[：:]\s*v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  const labelled = value.match(new RegExp('版本号?\\s*[：:]\\s*' + token))
   // 标题：「发版 1.36.44：…」「发版 1.36.43（hotfix #81）…」
-  const titled = value.match(/(?:^|[\s（(：:])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  const titled = value.match(new RegExp('(?:^|[\\s（(：:])' + token))
   // #102 审查 L1：描述里可能先提到别的版本（「基于 1.36.42 修复，版本号：1.36.43」）——描述优先取标注「版本号」的。
   if (preferLabelled) return labelled?.[1] ?? titled?.[1]
   return titled?.[1] ?? labelled?.[1]
@@ -69,8 +71,9 @@ export function expectedReleaseVersion(
 ): string | undefined {
   return cleanVersion(ticket.completion?.version)
     ?? cleanVersion(ticket.releaseRecord?.version)
-    ?? versionFromText(ticket.title)
-    ?? versionFromText(ticket.description, true)
+    // #70 R6-1（非阻断顺手修）：标题 / 描述里允许前导 v（「发版 v1.2.3」），版本号统一去掉前导 v 再定位发版记录。
+    ?? cleanVersion(versionFromText(ticket.title))
+    ?? cleanVersion(versionFromText(ticket.description, true))
 }
 
 /** 文档票（无 update.json / 无公网产物）：只记 docs-only，跳过版本比对。 */

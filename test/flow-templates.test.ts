@@ -14,6 +14,7 @@ import {
   newTemplateImportInput,
   nextRegisterChoice,
   projectWorkflowsInput,
+  templateAutoRegisterInput,
 } from '../client/flow-templates'
 import { checkImportedWorkflow } from '../src/domain/workflow-import'
 import { validateWorkflow } from '../src/domain/workflow'
@@ -221,10 +222,27 @@ describe('登记到项目 / 设为默认（project.workflows 入参）', () => {
     expect(nextRegisterChoice({ register: true, setDefault: false }, 'register', false)).toEqual({ register: false, setDefault: false })
     expect(nextRegisterChoice({ register: true, setDefault: true }, 'register', false)).toEqual({ register: true, setDefault: true })
   })
+
+  it('R3-M1 保存前自动登记：未登记到当前项目的模板补登记（只追加、不改默认）；已登记 / 没有项目返回 null', () => {
+    expect(templateAutoRegisterInput(project, workflows, 'software-dev-standard')).toEqual({
+      projectId: 'p',
+      workflowIds: ['req-flow', 'second-flow', 'software-dev-standard'],
+    })
+    // 已经登记（默认流程也隐含登记）→ 不产生额外写入，workflow.edit 直接走自己的归属校验。
+    expect(templateAutoRegisterInput(project, workflows, 'req-flow')).toBeNull()
+    expect(templateAutoRegisterInput({ id: 'p', defaultWorkflowId: 'req-flow' }, workflows, 'req-flow')).toBeNull()
+    // 老项目只登记默认流程：自动登记时保留默认流程，再追加新模板。
+    expect(templateAutoRegisterInput({ id: 'p', defaultWorkflowId: 'req-flow' }, workflows, 'software-dev-standard')).toEqual({
+      projectId: 'p',
+      workflowIds: ['req-flow', 'software-dev-standard'],
+    })
+    expect(templateAutoRegisterInput(undefined, workflows, 'software-dev-standard')).toBeNull()
+    expect(templateAutoRegisterInput(project, workflows, '')).toBeNull()
+  })
 })
 
 describe('新建模板弹窗 / 导入弹窗勾选（静态渲染）', () => {
-  it('新建弹窗有名称、描述、起点两个选项和两个登记勾选；默认从零开始、都不勾', () => {
+  it('新建弹窗有名称、描述、起点两个选项和两个登记勾选；默认从零开始、默认登记到当前项目', () => {
     const html = renderToStaticMarkup(
       React.createElement(NewTemplateDialog, {
         source: reqFlow,
@@ -246,6 +264,9 @@ describe('新建模板弹窗 / 导入弹窗勾选（静态渲染）', () => {
     expect(html).toContain('<input type="radio" name="af-new-template-start" checked=""/>')
     expect(html).toContain('title="复制「需求交付流程」的节点和连线"')
     expect(html).not.toContain('checked="" disabled=""')
+    // R3-M1：有当前项目时默认勾选「登记到当前项目」（否则新建后切到新模板保存必然 403）。
+    expect(html).toContain('<input type="checkbox" checked=""/>')
+    expect(html.match(/type="checkbox"[^>]*checked=""/g)).toHaveLength(1)
   })
 
   it('没有可复制的模板 / 没有当前项目时：复制不可选，登记勾选不出现', () => {

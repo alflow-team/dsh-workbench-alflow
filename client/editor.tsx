@@ -16,6 +16,7 @@ import {
   flowTemplateGroups,
   newTemplateImportInput,
   projectWorkflowsInput,
+  templateAutoRegisterInput,
   type FlowTemplateScope,
   type NewTemplateDraft,
   type TemplateRegisterChoice,
@@ -501,6 +502,17 @@ export function WorkflowEditor({
       return
     }
     setSaving(true)
+    // R3-M1：未登记到当前项目的模板先登记再保存——workflow.edit 的归属校验要求模板登记在调用方所属项目
+    // （不放宽服务端校验）；登记失败直接报错，不继续保存。
+    const autoRegister = actorSessionId ? templateAutoRegisterInput(project, workflows, draft.templateId) : null
+    if (autoRegister) {
+      const registered = await command({ op: 'project.workflows', input: autoRegister })
+      if (!registered.ok) {
+        setSaving(false)
+        onError(registered.error?.message ?? '登记到当前项目失败，无法保存')
+        return
+      }
+    }
     const r = await command<{ needsMapping: string[] }>({
       op: 'workflow.edit',
       input: { workflowId: draft.templateId, operations: ops, force: false, ...(actorSessionId ? { actorSessionId } : {}) },

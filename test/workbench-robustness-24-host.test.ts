@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../dsh/server'
+import { templateAutoRegisterInput } from '../client/flow-templates'
+import type { WorkflowDef } from '../src/domain/types'
 
 type Route = { path: string; fetch(request: Request): Promise<Response> | Response }
 
@@ -40,6 +42,14 @@ beforeEach(async () => {
           routes.set(route.path, route)
         },
       },
+    },
+    // #103 基线整合：#77 起宿主 command 校验目标会话可解析（不存在 / 已结束 → 404 session_not_found）。
+    // 本文件来自 main 的 #24，早于该校验，需把 claimMain 用到的会话登记进 mock 宿主 agents
+    // （同 security-hardening-23-host.test.ts 的夹具口径）。
+    get(name: string) {
+      if (name !== 'agents') return undefined
+      const ids = ['host-main', 'ui-main']
+      return { get: (id: string) => ids.includes(id) ? { session: { header: { id } } } : undefined }
     },
   }
   apply(ctx as never, { root })
@@ -86,5 +96,45 @@ describe('#24 第 7 轮：面板 workflow.edit 的调用方归属', () => {
     const activity = stateBody.state.activities.find((item) => item.type === 'workflow' && item.text.includes('编辑流程模板'))
     expect(activity).toMatchObject({ actorSessionId: 'host-main' })
     expect(activity?.text).toContain('项目 main 会话 host-mai')
+  })
+
+  it('R3-M1 未登记模板：workflow.edit 照旧拒绝（不放宽校验）；走界面保存前的自动登记后同一调用成功', async () => {
+    const created = await command('project.create', { name: '流程页项目' })
+    const projectId = (created.body.result as { id: string }).id
+    expect((await command('session.claimMain', { projectId, sessionId: 'ui-main' })).body.ok).toBe(true)
+    // 新建模板但不勾「登记到当前项目」（旧弹窗默认值 / 用户主动取消）。
+    expect((await command('workflow.import', { ...flow, templateId: 't-unregistered', name: '未登记模板' })).body.ok).toBe(true)
+    const operations = [{ op: 'rename_workflow', name: '未登记模板 v2' }]
+
+    const before = await command('workflow.edit', { workflowId: 't-unregistered', operations, actorSessionId: 'ui-main' })
+    expect(before.status).toBe(403)
+    expect(before.body.error).toMatchObject({ code: 'workflow_caller_project_mismatch' })
+
+    // 界面保存前的自动登记：与 client/editor.tsx 的 save() 用同一个纯函数算入参。
+    const stateResponse = await routes.get('/api/alflow/state')!.fetch(new Request('http://localhost/api/alflow/state'))
+    const stateBody = (await stateResponse.json()) as {
+      state: {
+        workflows: WorkflowDef[]
+        projects: Array<{ id: string; defaultWorkflowId?: string; workflowIds?: string[] }>
+      }
+    }
+    const project = stateBody.state.projects.find((item) => item.id === projectId)!
+    const auto = templateAutoRegisterInput(
+      project,
+      stateBody.state.workflows,
+      't-unregistered',
+    )
+    expect(auto?.projectId).toBe(projectId)
+    expect(auto?.workflowIds.at(-1)).toBe('t-unregistered')
+    expect(auto?.defaultWorkflowId).toBeUndefined()
+    expect((await command('project.workflows', auto!)).body.ok).toBe(true)
+    // 再算一次：已经登记 → 不再产生写入。
+    expect(templateAutoRegisterInput({ ...project, workflowIds: auto!.workflowIds }, stateBody.state.workflows, 't-unregistered')).toBeNull()
+
+    const after = await command('workflow.edit', { workflowId: 't-unregistered', operations, actorSessionId: 'ui-main' })
+    expect(after.body.ok).toBe(true)
+    const stateAfter = await routes.get('/api/alflow/state')!.fetch(new Request('http://localhost/api/alflow/state'))
+    const bodyAfter = (await stateAfter.json()) as { state: { workflows: Array<{ templateId: string; name: string }> } }
+    expect(bodyAfter.state.workflows.find((item) => item.templateId === 't-unregistered')?.name).toBe('未登记模板 v2')
   })
 })

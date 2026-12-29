@@ -146,6 +146,8 @@ export interface TicketStatus {
   documents: TicketStatusDocument[]
   deliveryTargets: TicketStatusDeliveryTarget[]
   lastActivity: { type: ActivityType; at: number; text: string }
+  /** #70 E2：最近一次 transition 的推进设备 / 时间 / 目标节点。 */
+  lastTransition?: { deviceId?: string; deviceName?: string; at: number; from?: string; to: string; text: string }
   updatedAt: number
   version: number
 }
@@ -1234,6 +1236,24 @@ export class AlflowWorkbenchService {
     const deliveryTargets = this.deliveryTargetsFor(ticket, state)
     const lastActivity = [...activities].sort((left, right) => right.at - left.at)[0]
     const waitReason = waitReasonOfTicket(ticket, rounds)
+    // #70 E2：最后由 <设备> 在 <时间> 推进到 <节点>。
+    const latestTransition = [...activities]
+      .filter((activity) => activity.type === 'transition')
+      .sort((left, right) => right.at - left.at)[0]
+    let lastTransition: TicketStatus['lastTransition']
+    if (latestTransition) {
+      const deviceId = latestTransition.actorDeviceId
+      const deviceName = latestTransition.actorDeviceName
+        ?? (deviceId ? await this.deps.deviceName?.(deviceId) : undefined)
+      lastTransition = {
+        ...(deviceId ? { deviceId } : {}),
+        ...(deviceName ? { deviceName } : {}),
+        at: latestTransition.at,
+        ...(latestTransition.from ? { from: latestTransition.from } : {}),
+        to: latestTransition.to ?? ticket.status,
+        text: `最后由 ${deviceName ?? deviceId ?? latestTransition.actor} 在 ${new Date(latestTransition.at).toISOString()} 推进到 ${latestTransition.to ?? ticket.status}`,
+      }
+    }
 
     const status: TicketStatus = {
       ticket: toTicketRef(ticket, state),
@@ -1254,6 +1274,7 @@ export class AlflowWorkbenchService {
       lastActivity: lastActivity
         ? { type: lastActivity.type, at: lastActivity.at, text: clip(lastActivity.text, MAX_LAST_ACTIVITY_TEXT) }
         : { type: 'created', at: ticket.createdAt, text: '创建任务 #' + ticket.number },
+      ...(lastTransition ? { lastTransition } : {}),
       updatedAt: ticket.updatedAt,
       version: ticket.version,
     }

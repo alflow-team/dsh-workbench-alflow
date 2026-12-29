@@ -17,6 +17,7 @@ export const INBOX_TYPE_LABEL: Record<InboxType, string> = {
   env_ready: '测试环境就绪',
   env_failed: '测试环境失败',
   agent_message: 'Agent 留言',
+  main_changed: 'main 会话变更',
 }
 
 export function inboxTypeLabel(event: Pick<InboxEvent, 'type'>): string {

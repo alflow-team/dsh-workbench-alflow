@@ -38,6 +38,17 @@ async function readState(): Promise<{
 const command = (op: string, input: unknown) => post({ op, input })
 const resultOf = <T,>(body: Record<string, unknown>) => body.result as T
 
+/**
+ * #103 基线整合：#77 起宿主 command 校验目标会话可解析（不存在 / 已结束 → 404 session_not_found）。
+ * 本文件是 #23 的宿主命令层夹具，早于该校验，需把用到的会话登记进 mock 宿主 agents。
+ */
+const makeAgents = (ids: string[], extraHeaders: Record<string, Record<string, unknown>> = {}) => ({
+  get(id: string) {
+    if (!ids.includes(id) && !(id in extraHeaders)) return undefined
+    return { session: { header: { id, ...(extraHeaders[id] ?? {}) } } }
+  },
+})
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'alflow-hardening-23-host-'))
   routes = new Map()
@@ -65,19 +76,15 @@ describe('#23 宿主命令层（低-2）', () => {
     expect(created.body.ok).toBe(true)
     const projectId = resultOf<{ id: string }>(created.body).id
 
+    ctx.get = (name: string) => name === 'agents'
+      ? makeAgents(['host-main'], { 'subagent-x': { origin: 'subagent', parentSession: 'host-main' } })
+      : undefined
     const claimed = await command('session.claimMain', { projectId, sessionId: 'host-main' })
     expect(claimed.status).toBe(200)
     expect(claimed.body.ok).toBe(true)
     expect((await readState()).projects.find((p) => p.id === projectId)?.mainSessionId).toBe('host-main')
 
     // 子代理 origin：按宿主 Agent header 判据（store 里没有任何记录）→ 拒绝，原 main 不变
-    ctx.get = (name: string) => name === 'agents'
-      ? {
-          get: (id: string) => id === 'subagent-x'
-            ? { session: { header: { id, origin: 'subagent', parentSession: 'host-main' } } }
-            : undefined,
-        }
-      : undefined
     const denied = await command('session.claimMain', { projectId, sessionId: 'subagent-x' })
     expect(denied.status).toBe(422)
     expect(denied.body.error).toMatchObject({ code: 'subagent_session' })
@@ -89,6 +96,7 @@ describe('#23 宿主命令层（低-2）', () => {
     const b = await command('project.create', { name: '项目 B' })
     const aId = resultOf<{ id: string }>(a.body).id
     const bId = resultOf<{ id: string }>(b.body).id
+    ctx.get = (name: string) => name === 'agents' ? makeAgents(['host-main-a', 'host-b-1', 'host-b-2']) : undefined
     expect((await command('session.claimMain', { projectId: aId, sessionId: 'host-main-a' })).body.ok).toBe(true)
     const created = await command('ticket.create', { projectId: bId, title: 'B 的未绑定票' })
     const ticketId = resultOf<{ id: string }>(created.body).id
@@ -151,6 +159,7 @@ describe('#23 宿主命令层（低-2）', () => {
     const b = await command('project.create', { name: '项目 B' })
     const aId = resultOf<{ id: string }>(a.body).id
     const bId = resultOf<{ id: string }>(b.body).id
+    ctx.get = (name: string) => name === 'agents' ? makeAgents(['host-main-a', 'host-current']) : undefined
     await command('session.claimMain', { projectId: aId, sessionId: 'host-main-a' })
     const created = await command('ticket.create', { projectId: bId, title: 'B 的未绑定票' })
     const ticketId = resultOf<{ id: string }>(created.body).id

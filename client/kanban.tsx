@@ -4,6 +4,7 @@ import type { InboxEvent, LiveNode, Project, Ticket, TicketExecutionBadge, Ticke
 import { CHILD_BUCKET_LABEL, SYSTEM_LABEL, boardColumns, boardVisibleTickets, childBucket, childDeliveryLabel, childProgress, columnLabel, executionDeviceLabel, filterTickets, isUserGateTicket, labelSteps, legalTargets, listColumns, listLabelSteps, nodeFilterOptions, parentDeliveryBadge, projectWorkflowIds, resolveFlowTemplateId, runningNodes, sortByUpdatedAtDesc, stoppedNodes, ticketStopBadge, ticketsOfWorkflow, toExecutionBadge, type ChildProgress, type TicketListFilters } from './api'
 import { StatusBadge, statusOpenLabel } from './status-badge'
 import { tooltipChildren } from './status-tooltip'
+import { isChildAwaitingUserReply, pendingMessagesFor, pendingReplyFullText, pendingReplySummaryLabel } from './pending-replies'
 
 export function Kanban(props: {
   tickets: Ticket[]
@@ -244,44 +245,66 @@ export function Kanban(props: {
           paddingRight: 2,
         }}
       >
-        {children.map((c) => (
-          <div key={c.id} data-alflow-subtask-hover-row={c.id} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
-            <span style={{ opacity: 0.5, whiteSpace: 'nowrap' }}>↳ #{c.number}</span>
-            <span style={{ flex: 1, minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{c.title}</span>
-            <span
-              style={{
-                fontSize: 10,
-                opacity: 0.75,
-                whiteSpace: 'nowrap',
-                color:
-                  childBucket(c) === 'done'
-                    ? 'var(--af-ok)'
-                    : childBucket(c) === 'waiting'
-                      ? 'var(--af-warn)'
-                      : childBucket(c) === 'blocked'
-                        ? 'var(--af-danger)'
-                        : childBucket(c) === 'cancelled'
-                          ? 'var(--af-text-2)'
-                          : undefined,
-              }}
-            >
-              {childBucket(c) === 'done'
-                ? childDeliveryLabel(c, byId.get(t.id))
-                : c.waitReason === 'waiting_env' || c.env?.status === 'waiting' || c.env?.status === 'provisioning'
-                  ? '等待环境'
-                  : CHILD_BUCKET_LABEL[childBucket(c)]}
-            </span>
-            <span
-              style={{ color: 'var(--af-accent)', cursor: 'pointer' }}
-              onClick={(event) => {
-                event.stopPropagation()
-                onSelect(c.id)
-              }}
-            >
-              打开
-            </span>
-          </div>
-        ))}
+        {children.map((c) => {
+          // #106：待回复判据按并集（childBucket=waiting / 未读 feedback·review / blocked 轮次 questions），
+          // 仅未读 agent 留言的子任务也显示「等待回复」并带消息摘要；完整文本放原生 title。
+          const awaitingReply = isChildAwaitingUserReply(c, unreadInbox)
+          const pendingMessages = awaitingReply ? pendingMessagesFor(c, unreadInbox) : []
+          const pendingSummary = awaitingReply ? pendingReplySummaryLabel(pendingMessages) : ''
+          const bucket = childBucket(c)
+          return (
+            <div key={c.id} data-alflow-subtask-hover-row={c.id} style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}>
+              <span style={{ opacity: 0.5, whiteSpace: 'nowrap' }}>↳ #{c.number}</span>
+              <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{c.title}</span>
+                {pendingSummary && (
+                  <span
+                    data-alflow-subtask-hover-pending={c.id}
+                    title={pendingReplyFullText(pendingMessages)}
+                    style={{ fontSize: 11, lineHeight: 1.45, color: 'var(--af-warn)', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+                  >
+                    {pendingSummary}
+                  </span>
+                )}
+              </span>
+              <span
+                style={{
+                  fontSize: 10,
+                  opacity: 0.75,
+                  whiteSpace: 'nowrap',
+                  color: awaitingReply
+                    ? 'var(--af-warn)'
+                    : bucket === 'done'
+                      ? 'var(--af-ok)'
+                      : bucket === 'waiting'
+                        ? 'var(--af-warn)'
+                        : bucket === 'blocked'
+                          ? 'var(--af-danger)'
+                          : bucket === 'cancelled'
+                            ? 'var(--af-text-2)'
+                            : undefined,
+                }}
+              >
+                {awaitingReply
+                  ? '等待回复'
+                  : bucket === 'done'
+                    ? childDeliveryLabel(c, byId.get(t.id))
+                    : c.waitReason === 'waiting_env' || c.env?.status === 'waiting' || c.env?.status === 'provisioning'
+                      ? '等待环境'
+                      : CHILD_BUCKET_LABEL[bucket]}
+              </span>
+              <span
+                style={{ color: 'var(--af-accent)', cursor: 'pointer' }}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onSelect(c.id)
+                }}
+              >
+                打开
+              </span>
+            </div>
+          )
+        })}
       </div>
     )
   }

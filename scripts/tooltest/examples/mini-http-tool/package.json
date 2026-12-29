@@ -1,0 +1,7 @@
+{
+  "name": "mini-http-tool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "工具测试环境的第二工具示例：最小可启动 / 可健康检查的 HTTP 工具（只通过配置接入同一运行器）"
+}

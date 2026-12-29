@@ -1,6 +1,6 @@
 {
   "name": "dsh-workbench-alflow",
-  "version": "1.36.44",
+  "version": "1.36.46",
   "private": true,
   "description": "AlFlow 开源版：本地工单 + workflow 节点驱动状态 + main 会话协调的 DSH 工作台插件（不含登录与跨设备能力）。",
   "type": "module",
@@ -34,11 +34,12 @@
     "@deepseek-ai/dsh-system-prompt": "0.2.0-rc.2",
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.12",
-    "esbuild": "^0.24.0",
+    "esbuild": "^0.25.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "typescript": "^5.7.0",
-    "vitest": "^2.1.0"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   },
   "dsh": {
     "bundle": {
@@ -57,7 +58,8 @@
     "test": "vitest run",
     "check": "node scripts/check-package.mjs",
     "verify": "npm run build && tsc --noEmit && npm test && npm run check",
-    "pack:local": "npm pack"
+    "pack:local": "npm pack",
+    "tooltest": "node scripts/tooltest/cli.mjs"
   },
   "engines": {
     "node": ">=20"

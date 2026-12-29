@@ -33,12 +33,14 @@ import {
   type AgentMessageKind,
   type EnvExclusiveResource,
   type InboxEvent,
+  type MainLease,
   type Project,
   type Store,
   type Ticket,
   type TaskEnvelope,
   type WorkbenchSettings,
   type WorkflowDef,
+  type WorkflowEdge,
   type WorkflowStepDef,
   type NodeChildAdoptionOutcome,
   type NodeSessionRef,
@@ -71,7 +73,7 @@ import {
 } from './types'
 import { isFinalStatus, isSystemState, KEEP_CURRENT } from './system-states'
 import { markRoundSuperseded, settleSupersededRound } from './rounds'
-import { normalizeReleaseVerification } from './release-verification'
+import { expectedReleaseVersion, normalizeReleaseVerification } from './release-verification'
 import { PERSIST_CHECK_AFTER_MS, type PersistCheckTask } from './persist-check'
 import { findStartStep, findStep, incomingEdges, outgoingEdges, snapshotWorkflow, stepIdOf, validateWorkflow, type ValidationResult } from './workflow'
 import { checkImportedWorkflow } from './workflow-import'
@@ -586,6 +588,379 @@ function isDeployStep(step?: WorkflowStepDef | null): boolean {
     || step.deploymentScope === 'production'
 }
 
+// ── #70 C（v3.2）：发版审批统一判据（security r3 / code-review r7 的 M2 修复） ──
+// 审批是部署 / 完成的前置事实，不只挂在审批节点的出口：
+// - 锚在票上的稳定发布事实 release.plan（+ release-flow / 模板 kind=release / releaseTicket 快照兜底），
+//   不锚在「当前快照里有没有 release-approval 节点」（模板被改删掉审批节点也照样生效，M2-C），
+//   也不只看 workflowId（换流程迁出后仍生效，M2-B）。
+// - 所有入口（moveTicket / recordDeploy / migrateTicketWorkflow / remapTicket / editWorkflow / importWorkflow）共用这一组 helper。
+
+/** 发版审批门禁节点（approvalBy=user 且 approvalKind=release）的 id。 */
+function releaseApprovalGateIds(steps: readonly WorkflowStepDef[] | undefined): string[] {
+  return (steps ?? [])
+    .filter((step) => step.approvalBy === 'user' && step.approvalKind === 'release')
+    .map((step) => stepIdOf(step))
+    .filter((id): id is string => !!id)
+}
+
+/**
+ * 审批节点之后（沿非 reject 边可达）的节点 id。
+ * 只用于判断「这次迁移是否跨过审批边界」；快照里没有审批节点时返回空集合，由调用方 fail-closed。
+ */
+function releasePostApprovalNodeIds(
+  steps: readonly WorkflowStepDef[] | undefined,
+  edges: readonly WorkflowEdge[] | undefined,
+): Set<string> {
+  const gates = releaseApprovalGateIds(steps)
+  const post = new Set<string>()
+  if (!gates.length) return post
+  const queue = [...gates]
+  while (queue.length) {
+    const id = queue.shift()!
+    for (const edge of edges ?? []) {
+      if (edge.from !== id || edge.kind === 'reject') continue
+      const to = edge.to
+      if (!to || gates.includes(to) || post.has(to) || isSystemState(to)) continue
+      post.add(to)
+      queue.push(to)
+    }
+  }
+  return post
+}
+
+/**
+ * 正式发布阶段节点（部署 / 正式环境验证）：目标流程没有审批门禁时按节点语义兜底识别「可部署节点」。
+ * M3-C：任何 `evidence:'deploy'` 语义节点（含模板新增的）都算部署节点，避免靠改模板造一个 deploy 节点绕过审批。
+ */
+function isReleaseShipmentNode(step?: WorkflowStepDef | null): boolean {
+  if (!step) return false
+  if (step.approvalBy === 'user' && step.approvalKind === 'release') return false
+  const shipment = step.id === 'production-deploy'
+    || step.id === 'production-smoke'
+    || step.evidence === 'deploy'
+    || step.deploymentScope === 'production'
+    || step.requiresReleaseLive === true
+    || step.requiresReleaseApproval === true
+  if (shipment) return true
+  // 恢复节点（release-rollback / merge-revert）在标准模板里也带 evidence:'release'，但它是回滚侧，不是发布交付节点；
+  // 否则 production-smoke → release-rollback 的 reject 回滚会被误要求审批（r8 收口后回归发现）。
+  if (step.recoveryKind) return false
+  return step.evidence === 'release'
+}
+
+/**
+ * v3.4（M4）：正式发布段节点 —— 发布准备（requiresReleasePlan）/ 审批门禁 / 正式部署 / 正式环境验证 / 回滚侧。
+ * 不包含 staging 部署（deploymentScope:'staging' 即使 evidence:'deploy'）与合并回滚（recoveryKind:'merge-revert'），
+ * 它们仍在发版段之前；否则默认模板的普通「测试部署 → 回归」路径会被误判成发版票。
+ */
+function isReleaseSegmentStep(step?: WorkflowStepDef | null): boolean {
+  if (!step) return false
+  if (step.requiresReleasePlan === true) return true
+  if (step.approvalBy === 'user' && step.approvalKind === 'release') return true
+  if (step.requiresReleaseApproval === true || step.requiresReleaseLive === true) return true
+  if (step.deploymentScope === 'production') return true
+  if (step.recoveryKind === 'release-rollback') return true
+  if (step.evidence === 'release' && !step.recoveryKind) return true
+  if (step.evidence === 'deploy' && step.deploymentScope !== 'staging') return true
+  return step.id === 'production-deploy' || step.id === 'production-smoke'
+}
+
+/**
+ * v3.4（M4）：迁移 / 重映射的「交付落点」—— 审批后的正式部署 / 正式验证 / 回滚侧。
+ * 比 isReleaseShipmentNode 更精确：不含发布准备（requiresReleasePlan）与 staging 部署（deploymentScope:'staging'），
+ * 用于「目标模板含审批门禁」这一新增分支，避免把普通票迁到默认模板的 staging-deploy 也要求发布审批。
+ */
+function isReleaseDeliveryStep(step?: WorkflowStepDef | null): boolean {
+  if (!step) return false
+  if (step.approvalBy === 'user' && step.approvalKind === 'release') return false
+  if (step.requiresReleasePlan === true) return false
+  if (step.recoveryKind === 'merge-revert') return false
+  if (step.requiresReleaseApproval === true || step.requiresReleaseLive === true) return true
+  if (step.deploymentScope === 'production') return true
+  if (step.recoveryKind === 'release-rollback') return true
+  if (step.evidence === 'release') return true
+  if (step.recoveryKind) return false
+  if (step.deploymentScope === 'staging') return false
+  if (step.evidence === 'deploy') return true
+  return step.id === 'production-deploy' || step.id === 'production-smoke'
+}
+
+/**
+ * v3.4（M4）：票当前是否位于发版段 —— 当前节点是发版段节点，或位于审批门禁之后的非 reject 可达集合。
+ * 只看票自己的冻结快照（workflowSteps / workflowEdges）与当前状态，不依赖模板 kind，也不依赖 release.plan 是否存在。
+ */
+function ticketInReleaseSegment(
+  ticket: Pick<Ticket, 'status' | 'blockedFrom' | 'workflowSteps' | 'workflowEdges'>,
+): boolean {
+  // v3.5（M5）：blocked 取 blockedFrom（最后非系统节点），不因为移入 blocked 就把锚丢掉。
+  const effectiveStatus = ticket.status === 'blocked' && ticket.blockedFrom ? ticket.blockedFrom : ticket.status
+  const currentStep = findStep(ticket.workflowSteps, effectiveStatus)
+  if (isReleaseSegmentStep(currentStep)) return true
+  return releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(effectiveStatus)
+}
+
+/**
+ * v3.6（M8）：换流程迁移 / 重映射是否会「拆掉票上仍在的发版审批闸门」。
+ * 源票冻结快照含 release 审批门禁、目标模板没有等效门禁，且目标仍能走正式发布 / 部署路径
+ * （模板带正式发布 / 部署语义节点，或本身是发版身份流程）时，迁移会替换快照并一次性丢掉审批判据。
+ * 只用于「当前尚未受约束（currentGoverned=false）的发版前票」；目标含门禁时按现行规则自然携带意图。
+ */
+function targetDropsReleaseGateTowardShipment(
+  target: Pick<WorkflowDef, 'templateId' | 'kind' | 'steps'>,
+): boolean {
+  if (releaseApprovalGateIds(target.steps).length > 0) return false
+  if (target.kind === 'release' || target.templateId === 'release-flow') return true
+  return (target.steps ?? []).some((step) => isReleaseDeliveryStep(step) || isReleaseShipmentNode(step))
+}
+
+/**
+ * 发版票的稳定锚（v3.4）：
+ * - 票上有 release.plan（主锚）；
+ * - 或票所在流程是 release-flow / 模板 kind=release 且模板里确实有 release 审批门禁（approvalBy=user + approvalKind=release）；
+ * - M4：或票的冻结快照含 release 审批门禁 **且** 票当前位于发版段（ticketInReleaseSegment）——
+ *   不依赖 kind、也不依赖 release.plan 是否存在。默认模板 software-dev-standard（kind 未定义）的
+ *   release-plan / release-approval / production-deploy / production-smoke / release-rollback 因此同样受约束；
+ *   回滚清空 release 后仍因「快照含门禁 + 当前在发版段」受约束。
+ * 注意：`kind:'release'` 也用于「成员发版流程」（如待发版节点，没有审批门禁）；那种流程不是发版审批票，
+ * 不能仅凭 kind / releaseTicket 缓存就要求审批，否则会误伤成员票的正常流转（completion-mode / subtask-delivery 等）。
+ * M3-B：`release.plan` 主锚先于一切豁免 —— 发版票被挂成子任务（parentId）不能解除审批判据；
+ * 子任务是发版流程快照（release-flow / 带审批门禁的 release 模板）同样视为发版票，不因 parentId 获得豁免。
+ * hostAutoFlow 由调用方单独豁免；未进入发版段且无 plan / 非发版身份的票（普通流程、hotfix）不受约束。
+ */
+function ticketRequiresReleaseApproval(
+  ticket: Pick<Ticket, 'status' | 'blockedFrom' | 'workflowId' | 'workflowSteps' | 'workflowEdges' | 'release' | 'releaseApprovalRequired'>,
+  workflows: readonly Pick<WorkflowDef, 'templateId' | 'kind' | 'steps'>[],
+): boolean {
+  // v3.5（M5 / M6 / M7）：票级持久化「需发布审批」意图（单调置位；服务层管理）——
+  // 不再依赖「当前模板字段 + 当前状态」的可变推导：模板编辑、迁移 / 重映射、blocked / cancelled 都不丢锚。
+  if (ticket.releaseApprovalRequired === true) return true
+  if (ticket.release?.plan) return true
+  if (ticket.workflowId === 'release-flow') return true
+  const templateGoverned = workflows.some((workflow) => (
+    workflow.templateId === ticket.workflowId
+    && workflow.kind === 'release'
+    && releaseApprovalGateIds(workflow.steps).length > 0
+  ))
+  if (templateGoverned) return true
+  // M4：模板没有 kind / 还没有 plan 都不能解除保护 —— 冻结快照里的审批门禁 + 当前在发版段即受约束。
+  return releaseApprovalGateIds(ticket.workflowSteps).length > 0 && ticketInReleaseSegment(ticket)
+}
+
+/**
+ * v3.7（M9）：记下「票曾处在带 release 审批门禁的流程快照里」——单调置位、不清除。
+ * 只在当前快照确实含门禁时置位；用于后续换流程 / 模板改版把门禁从快照拆掉后仍能识别这张票。
+ * 返回是否本次新置位。
+ */
+function ensureReleaseGateSeen(ticket: Pick<Ticket, 'workflowSteps' | 'releaseGateSeen'>): boolean {
+  if (ticket.releaseGateSeen === true) return false
+  if (releaseApprovalGateIds(ticket.workflowSteps).length === 0) return false
+  ticket.releaseGateSeen = true
+  return true
+}
+
+/**
+ * v3.5：把「需发布审批」意图固化到票上（首次置位，之后单调保持；不清除）。
+ * 置位时机：票进入「快照含 release 审批门禁的流程的发版段」，或已有 release.plan / 发版身份。
+ * 返回是否本次新置位。调用点覆盖：createTicket / moveTicket / migrateTicketWorkflow / remapTicket /
+ * editWorkflow / importWorkflow 快照刷新 / undoTransition。
+ * v3.7（M9）：每次调用同时按当前快照补记 `releaseGateSeen`（含快照替换前的旧快照；调用点即快照变更点）。
+ */
+function ensureReleaseApprovalIntent(
+  ticket: Pick<Ticket, 'status' | 'blockedFrom' | 'workflowId' | 'workflowSteps' | 'workflowEdges' | 'release' | 'releaseApprovalRequired' | 'releaseGateSeen'>,
+  workflows: readonly Pick<WorkflowDef, 'templateId' | 'kind' | 'steps'>[],
+): boolean {
+  ensureReleaseGateSeen(ticket)
+  if (ticket.releaseApprovalRequired === true) return false
+  if (!ticketRequiresReleaseApproval(ticket, workflows)) return false
+  ticket.releaseApprovalRequired = true
+  return true
+}
+
+/**
+ * v3.7（M9）：部署事实写入闸门（recordDeploy / recordResult 的部署语义分支共用）。
+ * 在现行 `ticketRequiresReleaseApproval` 之外追加一条：票曾处在带 release 审批门禁的快照里
+ * （`releaseGateSeen`）而当前快照已不含门禁（换流程 / 模板改版把闸门拆掉）→ 仍需匹配当前 plan 的
+ * approved release.approval 才能写部署事实。
+ * - 不改变 `ticketRequiresReleaseApproval`：普通 done / cancelled 等流转不要求审批（不误伤普通流程）。
+ * - 当前快照仍含门禁的票（默认模板发版前节点 hotfix 口径）不触发这条新增判据；
+ * - 无门禁流程新建的票 / 成员发版流程（kind=release 无门禁）从未置位该标记，照旧。
+ */
+function ticketRequiresReleaseApprovalForDeploy(
+  ticket: Pick<Ticket, 'status' | 'blockedFrom' | 'workflowId' | 'workflowSteps' | 'workflowEdges' | 'release' | 'releaseApprovalRequired' | 'releaseGateSeen'>,
+  workflows: readonly Pick<WorkflowDef, 'templateId' | 'kind' | 'steps'>[],
+): boolean {
+  if (ticketRequiresReleaseApproval(ticket, workflows)) return true
+  return ticket.releaseGateSeen === true && releaseApprovalGateIds(ticket.workflowSteps).length === 0
+}
+
+/** 当前 plan 是否已有匹配的 approved release.approval（与 executeProductionRelease 同一条判据）。 */
+function hasMatchingApprovedReleaseApproval(ticket: Pick<Ticket, 'release'>): boolean {
+  const plan = ticket.release?.plan
+  const approval = ticket.release?.approval
+  return !!plan && approval?.decision === 'approved' && approval.planId === plan.id && approval.planHash === plan.hash
+}
+
+/**
+ * 这次迁移是否「跨过 / 位于审批之后」（需要匹配当前 plan 的 approved approval）：
+ * - blocked / cancelled、进入审批节点本身 → 不需要；
+ * - 目标在审批后集合 / 是正式发布阶段节点（含 evidence:'deploy'）/ 是 done → 需要（**即使边是 reject**，M3-A：
+ *   不能靠把边改成 reject 来顺向推进；只有目标确实在审批前 / 回滚侧才免）；
+ * - 离开审批节点、skipRemaining 直跳 done → 需要；
+ * - 快照里找不到审批节点（模板被改）→ fail-closed：发版票的任何前向迁移都需要。
+ */
+function moveCrossesReleaseApprovalBoundary(
+  ticket: Pick<Ticket, 'status' | 'workflowSteps' | 'workflowEdges'>,
+  target: string,
+  edgeKind: string | undefined,
+): boolean {
+  if (target === 'blocked' || target === 'cancelled') return false
+  const targetStep = findStep(ticket.workflowSteps, target)
+  // 进入审批节点本身（去审批）不需要已批准。
+  if (targetStep?.approvalBy === 'user' && targetStep.approvalKind === 'release') return false
+  const sourceStep = findStep(ticket.workflowSteps, ticket.status)
+  const gates = releaseApprovalGateIds(ticket.workflowSteps)
+  const targetOnApprovedSide = releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(target)
+    || isReleaseShipmentNode(targetStep)
+    || isFinalStatus(target)
+  // M3-A：reject 边不再整体豁免 —— 按目标语义判断；只有目标在审批前 / 回滚侧（不在审批后集合、不是部署 / 终态）才免。
+  if (edgeKind === 'reject') return targetOnApprovedSide
+  // 离开审批节点需要已批准（原有 C2）。
+  if (sourceStep?.approvalBy === 'user' && sourceStep.approvalKind === 'release') return true
+  if (isFinalStatus(target)) return true
+  if (!gates.length) return true
+  return targetOnApprovedSide
+}
+
+/** 模板上「未归档、未终态、尚未获批」的受保护在途票（按模板 id + 票上的发布事实判定）。 */
+function unapprovedReleaseTicketsInFlight(
+  tickets: readonly Ticket[],
+  templateId: string,
+  workflow: Pick<WorkflowDef, 'templateId' | 'kind' | 'steps'>,
+): Ticket[] {
+  const templateHasReleaseGate = releaseApprovalGateIds(workflow.steps).length > 0
+  return tickets.filter((ticket) => (
+    !ticket.archived
+    && ticket.workflowId === templateId
+    && !isFinalStatus(ticket.status)
+    && !hasMatchingApprovedReleaseApproval(ticket)
+    && (
+      ticket.releaseApprovalRequired === true
+      || ticketRequiresReleaseApproval(ticket, [workflow])
+      // v3.5（M7）：发版前（尚未进入发版段）的在途票也受保护 —— 只要模板 / 票快照里还有 release 审批门禁，
+      // 删改门禁 / 发版段语义 / 加绕过边就会在票进入发版段之前把闸门拆掉（r10 E3 的收紧方案）。
+      || (templateHasReleaseGate && releaseApprovalGateIds(ticket.workflowSteps).length > 0)
+    )
+  ))
+}
+
+/**
+ * v3.5（M5 / M7）：比较发版段节点语义是否被削弱（只判「减弱 / 去掉」，加固放行）。
+ * 字段清单：requiresReleasePlan / requiresReleaseApproval / requiresReleaseLive / deploymentScope /
+ * evidence / recoveryKind。节点 id 不能改（rename_step 只改 name/title），因此不存在靠改名让票掉出锚。
+ */
+function releaseStepSemanticWeakening(
+  before: WorkflowStepDef,
+  after: WorkflowStepDef,
+): string | undefined {
+  if (before.requiresReleasePlan === true && after.requiresReleasePlan !== true) return 'requiresReleasePlan'
+  if (before.requiresReleaseApproval === true && after.requiresReleaseApproval !== true) return 'requiresReleaseApproval'
+  if (before.requiresReleaseLive === true && after.requiresReleaseLive !== true) return 'requiresReleaseLive'
+  if (before.deploymentScope === 'production' && after.deploymentScope !== 'production') return 'deploymentScope'
+  if (before.evidence && after.evidence !== before.evidence) return 'evidence'
+  if (before.recoveryKind && after.recoveryKind !== before.recoveryKind) return 'recoveryKind'
+  return undefined
+}
+
+/**
+ * 模板编辑门禁（M2-C / v3.5 M5 / M7）：有未批准在途受保护票时不允许：
+ * - 删除 / 改写 release 审批节点（approvalBy=user + approvalKind=release），或去掉模板的 kind='release' 身份；
+ * - 删除发版段节点，或削弱其语义字段（requiresReleasePlan / requiresReleaseApproval / requiresReleaseLive /
+ *   deploymentScope / evidence / recoveryKind）—— 否则票会掉出「快照门禁 + 发版段」判据（r10 E1）；
+ * - 新增 / 改出一条从「审批前 / 非审批节点」指向「审批后节点 / 部署语义节点 / 终态」的边（含 reject 边，M3-A：
+ *   不再按 kind:'reject' 整体豁免，只有目标明确在审批前 / 回滚侧才豁免）；
+ * - 新增 / 改出一条从审批门禁指向审批后 / 部署 / 终态的 reject 边（把拒绝边挪到发布侧）；
+ * - 按 next 模拟每张未批准在途票：快照刷新后判据不得由 true 变 false（覆盖删边 / 改写导致的「审批后集合」缩小）。
+ * 返回违规说明；调用方在存在未批准在途受保护票时抛 409（force 也不放行）。
+ */
+function releaseGateEditViolation(
+  current: Pick<WorkflowDef, 'kind' | 'steps' | 'edges'>,
+  next: Pick<WorkflowDef, 'kind' | 'steps' | 'edges'>,
+  pending: readonly Ticket[] = [],
+): string | undefined {
+  if (current.kind === 'release' && next.kind !== 'release') return '去掉模板的 kind=release 发版身份'
+  const nextStepById = new Map<string, WorkflowStepDef>()
+  for (const step of next.steps ?? []) {
+    const id = stepIdOf(step)
+    if (id) nextStepById.set(id, step)
+  }
+  // v3.5（M5）：发版段节点语义保护。只保护 current 里属于发版段（或审批门禁）的节点；加固 / 普通编辑放行。
+  for (const step of current.steps ?? []) {
+    const id = stepIdOf(step)
+    if (!id) continue
+    const isGate = step.approvalBy === 'user' && step.approvalKind === 'release'
+    if (!isGate && !isReleaseSegmentStep(step)) continue
+    const nextStep = nextStepById.get(id)
+    if (!nextStep) return `删除发版段节点「${id}」`
+    if (isGate) continue
+    const weakened = releaseStepSemanticWeakening(step, nextStep)
+    if (weakened) return `削弱发版段节点「${id}」的语义字段 ${weakened}`
+  }
+  const gateIds = releaseApprovalGateIds(current.steps)
+  for (const id of gateIds) {
+    const nextStep = nextStepById.get(id)
+    if (!nextStep) return `删除发版审批节点「${id}」`
+    if (nextStep.approvalBy !== 'user' || nextStep.approvalKind !== 'release') {
+      return `改写发版审批节点「${id}」的审批语义（approvalBy / approvalKind）`
+    }
+  }
+  const post = releasePostApprovalNodeIds(current.steps, current.edges)
+  const gateSet = new Set(gateIds)
+  // 当前模板里同 from→to 已有的边 kind（可能有 forward + reject 两条）。
+  const currentKinds = new Map<string, Set<string>>()
+  for (const edge of current.edges ?? []) {
+    const key = `${edge.from}\u0000${edge.to}`
+    const kinds = currentKinds.get(key) ?? new Set<string>()
+    kinds.add(edge.kind ?? 'forward')
+    currentKinds.set(key, kinds)
+  }
+  for (const edge of next.edges ?? []) {
+    const targetOnApprovedSide = post.has(edge.to)
+      || isReleaseShipmentNode(nextStepById.get(edge.to))
+      || isFinalStatus(edge.to)
+    if (!targetOnApprovedSide) continue
+    const kind = edge.kind ?? 'forward'
+    const kinds = currentKinds.get(`${edge.from}\u0000${edge.to}`)
+    // 完全没变的边（同 from→to、同 kind）不构成新绕过。
+    if (kinds?.has(kind)) continue
+    if (kind === 'reject') {
+      // 源已在审批后（已经过审批）才允许把边改成 reject；从审批前 / 审批门禁指向审批后侧的 reject 边算绕过。
+      if (post.has(edge.from)) continue
+      return `${kinds ? '把发版审批' : '新增'}指向审批后 / 部署节点的 reject 边 ${edge.from} → ${edge.to}`
+    }
+    if (gateSet.has(edge.from) || post.has(edge.from)) continue
+    return `新增绕过发版审批的直连边 ${edge.from} → ${edge.to}`
+  }
+  // v3.5（M5）：按 next 模拟每张未批准在途票 —— 模板刷新票快照后，审批判据不得由 true 变 false。
+  // 已持久化意图的票由 `releaseApprovalRequired` 兜底（永远为 true），这里覆盖尚未置位的存量票 /
+  // 发版前节点进入审批后集合的票；系统态（blocked 取 blockedFrom）同样参与。
+  for (const ticket of pending) {
+    if (ticket.releaseApprovalRequired === true) continue
+    const before = ticketRequiresReleaseApproval(ticket, [
+      { templateId: ticket.workflowId, kind: current.kind, steps: current.steps },
+    ])
+    if (!before) continue
+    if (!nextStepById.has(ticket.status) && !isSystemState(ticket.status)) {
+      return `让未批准发版票 #${ticket.number} 的当前节点「${ticket.status}」掉出流程`
+    }
+    const after = ticketRequiresReleaseApproval(
+      { ...ticket, workflowSteps: [...(next.steps ?? [])], workflowEdges: [...(next.edges ?? [])] },
+      [{ templateId: ticket.workflowId, kind: next.kind, steps: next.steps }],
+    )
+    if (!after) return `让未批准发版票 #${ticket.number} 掉出发版审批判据`
+  }
+  return undefined
+}
+
 /**
  * 判断未结算轮次是否为「历史遗留孤儿」：
  * - 票已终态（done / cancelled）→ 是孤儿；
@@ -649,6 +1024,7 @@ export class ServiceError extends Error {
     message: string,
     readonly status = 400,
     readonly code = 'bad_request',
+    /** #70：可选结构化详情（例如 main_lease_held 的 lease）。工具层会原样回给调用方。 */
     readonly details?: Record<string, unknown>,
   ) {
     super(message)
@@ -679,6 +1055,24 @@ const CALLER_MISMATCH_MESSAGE = '只有该项目的 main 会话，或绑定了�
 
 /** 活动文本里只放会话 id 前 8 位：够定位，也不把整串 id 写满活动流。 */
 const shortSessionId = (sessionId: string): string => sessionId.slice(0, 8)
+
+/** #77 R2-2：同项目 main_changed 收件箱提醒的合并窗口（30 分钟，不论已读）。 */
+const MAIN_CHANGED_DEDUPE_WINDOW_MS = 30 * 60_000
+
+/**
+ * #77 R1-4：项目自动化会话的唯一判定函数（事实来源 = project.automations[].sessionId）。
+ * 返回绑定的项目 id；查不到返回 undefined。与 #69 服务层实现同名同语义，合入后只保留一份。
+ */
+export function automationSessionFor(
+  state: Pick<Store, 'projects'>,
+  sessionId: string | undefined,
+): string | undefined {
+  if (!sessionId) return undefined
+  for (const project of state.projects) {
+    if ((project.automations ?? []).some((automation) => automation.sessionId === sessionId)) return project.id
+  }
+  return undefined
+}
 
 /** 活动文本里的来源后缀：「（由项目 main 会话 3f9a1c2e 发起）」；label 总是以会话短 id 结尾。 */
 function originSuffix(label: string | undefined): string {
@@ -1172,6 +1566,8 @@ export interface DeployAutoAdvanceInfo {
 export interface RecordDeployOptions {
   rev?: string
   artifactMd5?: string
+  /** #70 D2：实际部署产物 SHA-256（64 位 hex）；落 Ticket.deployedArtifactSha256 并写进 deploy 活动 / 发版记录。 */
+  artifactSha256?: string
   environment?: string
   mainOverrideReason?: string
   /** #72：调用方（main）会话 id；票没有编排会话时用它补上，派发工作项才知道派给谁。 */
@@ -1322,8 +1718,10 @@ export class WorkbenchService {
   private interruptNodeSession?: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown
   /** 同一张票的合并撤销 / 正式发布回滚都是不可并发的宿主副作用。 */
   private recoveryInFlight = new Set<string>()
-  /** #43 R6-1：本机设备 id 解析器（host 用 sync identity 注入）；不落盘。未注入 / 返回 undefined → 不过滤（单机语义）。 */
+  /** #70：本机设备身份（同步引擎注入）——main 租约设备信息 / 审批落票 deviceId / transition 的 actorDeviceId。未注入时（单测 / 纯本地）返回 undefined。 */
   private localDeviceIdResolver?: () => string | undefined | Promise<string | undefined>
+  /** #70：设备名解析（同步引擎 deviceName），用于租约 / transition / lastTransition 的展示。 */
+  private deviceNameResolver?: (deviceId: string) => Promise<string | undefined> | string | undefined
   /** #24 FR-3.1：内置保护的依据 = 随包模板 id 集合 ∪ store 的 builtin 标记；同步里内置标记只增不减。 */
   private builtinTemplateIds = new Set<string>(BUNDLED_WORKFLOW_IDS)
   /** #24 FR-3.3：set_builtin(false) 一次性放行（本次运行内有效，重启后 seed 会按随包 id 重新保护）。 */
@@ -1366,6 +1764,38 @@ export class WorkbenchService {
   /** 注入「中断被取代轮次」的平台能力；不注入时只标记、不中断。 */
   setInterruptNodeSession(fn: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown): void {
     this.interruptNodeSession = fn
+  }
+
+  /** #70：宿主注入本机设备 id（同步引擎 identity.deviceId）——main 租约设备信息 / 审批落票 deviceId / transition 的 actorDeviceId。 */
+  setLocalDeviceIdResolver(fn: () => string | undefined | Promise<string | undefined>): void {
+    this.localDeviceIdResolver = fn
+  }
+
+  /** #43 R6-1：兼容旧注入名（父任务自动推进入口按执行设备过滤）；与 setLocalDeviceIdResolver 等价。 */
+  setLocalDeviceId(resolver: () => string | undefined | Promise<string | undefined>): void {
+    this.localDeviceIdResolver = resolver
+  }
+
+  /** #70：宿主注入设备名解析（同步引擎 deviceName）。 */
+  setDeviceNameResolver(fn: (deviceId: string) => Promise<string | undefined> | string | undefined): void {
+    this.deviceNameResolver = fn
+  }
+
+  async resolveLocalDeviceId(): Promise<string | undefined> {
+    try {
+      return (await this.localDeviceIdResolver?.()) || undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  async resolveDeviceName(deviceId?: string): Promise<string | undefined> {
+    if (!deviceId) return undefined
+    try {
+      return await this.deviceNameResolver?.(deviceId)
+    } catch {
+      return undefined
+    }
   }
 
   /** #102 · C：持久化回读调度器（宿主注入；未注入则只返回 persistCheck 提示，不排定时器）。 */
@@ -1488,24 +1918,6 @@ export class WorkbenchService {
       ticket = current
     })
     return ticket
-  }
-
-  /**
-   * #43 R6-1：注入本机设备 id 解析器。父任务自动推进（advanceParentIfReady）入口按 parent.executionDeviceId 过滤：
-   * 执行设备不是本机时不集成、不推进——recordResult / commitWorktree / setTicketParent 触发的 child-close 与 worker / migration 显式过滤走同一道门。
-   */
-  setLocalDeviceId(resolver: () => string | undefined | Promise<string | undefined>): void {
-    this.localDeviceIdResolver = resolver
-  }
-
-  private async resolveLocalDeviceId(): Promise<string | undefined> {
-    if (!this.localDeviceIdResolver) return undefined
-    try {
-      return (await this.localDeviceIdResolver()) || undefined
-    } catch (error) {
-      console.warn(`[alflow-workbench] 读取本机设备身份失败，父任务自动推进不按执行设备过滤：${error instanceof Error ? error.message : String(error)}`)
-      return undefined
-    }
   }
 
 
@@ -2786,6 +3198,18 @@ export class WorkbenchService {
       const from = existing.revision ?? 1
       const to = from + 1
       const nextWorkflow: WorkflowDef = { ...normalized, templateId, revision: to }
+      // #70 C（v3.2，M2-C）：覆盖导入同样不能绕过审批门禁（与 editWorkflow 同一判据；无 force 例外）。
+      const pendingReleaseTickets = unapprovedReleaseTicketsInFlight(state.tickets, templateId, existing)
+      if (pendingReleaseTickets.length) {
+        const violation = releaseGateEditViolation(existing, nextWorkflow, pendingReleaseTickets)
+        if (violation) {
+          throw new ServiceError(
+            `流程模板「${existing.name}」上还有未获批准的在途发版票，不能通过覆盖导入${violation}：审批门禁必须保留到这些发版票全部获批或终态。`,
+            409,
+            'release_approval_pending',
+          )
+        }
+      }
       this.assertWorkflowLibraryWithinLimit(state, nextWorkflow, templateId)
       state.workflows[index] = nextWorkflow
       overwritten = true
@@ -2957,6 +3381,8 @@ export class WorkbenchService {
     for (const t of state.tickets) {
       if (t.archived || t.workflowId !== workflow.templateId || isFinalStatus(t.status)) continue
       if (options.preserveMerged && t.mergedAt) continue
+      // v3.5（M5）：先按旧快照固化「需发布审批」意图，再刷新快照；模板之后删门禁也不能把锚冲掉。
+      const intentSet = ensureReleaseApprovalIntent(t, state.workflows)
       const oldLabels: Record<string, string> = {}
       for (const s of t.workflowSteps) {
         const id = stepIdOf(s)
@@ -2971,17 +3397,21 @@ export class WorkbenchService {
         || JSON.stringify(t.workflowEdges) !== JSON.stringify(nextEdges)
       // R2-M2：只改 kind（同 version / steps / edges）的覆盖导入也要刷新票上的发版标记缓存。
       // 授权判定本身走 isReleaseTicket(票, 当前模板)，这里只是把快照缓存对齐。
-      const releaseFlagChanged = (workflow.kind === 'release') !== (t.releaseTicket === true)
+      // R3-L3：子任务永不单独发版（isReleaseTicket 读时按 parentId 返回 false），缓存标记也不置位 / 要清掉。
+      const cacheReleaseFlag = isReleaseTicket(t, [workflow])
+      const releaseFlagChanged = cacheReleaseFlag !== (t.releaseTicket === true)
       const becameUnmapped = missingStatus && !t.needsMapping
-      if (!changedSnapshot && !becameUnmapped && !releaseFlagChanged) continue
+      if (!changedSnapshot && !becameUnmapped && !releaseFlagChanged && !intentSet) continue
       if (Object.keys(oldLabels).length) t.legacyStepLabels = { ...t.legacyStepLabels, ...oldLabels }
       if (changedSnapshot || releaseFlagChanged) {
         t.workflowSteps = nextSteps
         t.workflowEdges = nextEdges
         t.workflowVersion = workflow.version
         // L-S6：发版票身份与流程快照一起刷新（流程显式 kind='release' 才置位）。
-        if (workflow.kind === 'release') t.releaseTicket = true
+        if (cacheReleaseFlag) t.releaseTicket = true
         else delete t.releaseTicket
+        // 新快照下若票进入发版段（如新模板加了审批门禁），同样置位。
+        ensureReleaseApprovalIntent(t, state.workflows)
       }
       if (becameUnmapped) {
         t.needsMapping = true
@@ -3378,10 +3808,13 @@ export class WorkbenchService {
           || JSON.stringify(t.workflowSteps) !== JSON.stringify(nextSteps)
           || JSON.stringify(t.workflowEdges) !== JSON.stringify(nextEdges)
         if (mapped !== beforeStatus || snapshotChanged) {
+          // v3.5（M5）：先按旧快照固化发版审批意图。
+          ensureReleaseApprovalIntent(t, state.workflows)
           t.status = mapped
           t.workflowSteps = nextSteps
           t.workflowEdges = nextEdges
           t.workflowVersion = workflow.version
+          ensureReleaseApprovalIntent(t, state.workflows)
           changed = true
         }
         if (mapped !== beforeStatus) {
@@ -3519,6 +3952,7 @@ export class WorkbenchService {
         }
       }
       if (changed) {
+        ensureReleaseApprovalIntent(ticket, state.workflows)
         ticket.workflowSteps = steps
         ticket.workflowEdges = edges
         ticket.updatedAt = this.now()
@@ -3653,6 +4087,7 @@ export class WorkbenchService {
         }
       }
       if (!changed) continue
+      ensureReleaseApprovalIntent(ticket, state.workflows)
       ticket.workflowSteps = steps
       ticket.workflowEdges = edges
       ticket.updatedAt = this.now()
@@ -3779,6 +4214,20 @@ export class WorkbenchService {
         if (error instanceof WorkflowEditError) throw new ServiceError(error.message, error.status, error.code)
         throw error
       }
+      // #70 C（v3.2，M2-C）：模板上还有未批准的在途发版票时，拒改审批门禁（删除 / 改写审批节点、
+      // 去掉 kind=release、新增绕过审批的直连边）；force 也不放行。审批完成后按既定规则编辑。
+      const pendingReleaseTickets = unapprovedReleaseTicketsInFlight(state.tickets, templateId, current)
+      if (pendingReleaseTickets.length) {
+        const violation = releaseGateEditViolation(current, next, pendingReleaseTickets)
+        if (violation) {
+          throw new ServiceError(
+            `流程模板「${next.name}」上还有未获批准的在途发版票，不能${violation}：审批门禁必须保留到这些发版票全部获批或终态；` +
+              '请先完成发布审批（工作台用户批准，或 main 租约持有者用 alflow_move_ticket + overrideReason + userQuote 代批）。',
+            409,
+            'release_approval_pending',
+          )
+        }
+      }
       // #24 FR-4.2：编辑后的模板库总量 / 数量也要在上限内（按净增量判定，见 helper）。
       this.assertWorkflowLibraryWithinLimit(state, next, templateId)
       state.workflows[index] = next
@@ -3809,6 +4258,8 @@ export class WorkbenchService {
       const nextStepIds = new Set(stepIds(next))
       for (const t of state.tickets) {
         if (t.archived || t.workflowId !== templateId || isFinalStatus(t.status)) continue
+        // v3.5（M5）：先按旧快照固化「需发布审批」意图，再刷新快照（模板削语义 / 删节点都不能把锚冲掉）。
+        ensureReleaseApprovalIntent(t, state.workflows)
         if (removed.has(t.status)) {
           if (!t.needsMapping) {
             t.needsMapping = true
@@ -3827,8 +4278,11 @@ export class WorkbenchService {
           const newRole = findStep(next.steps, t.status)?.assigneeRole
           t.workflowSteps = structuredClone(next.steps)
           t.workflowEdges = structuredClone(next.edges)
-          if (next.kind === 'release') t.releaseTicket = true
+          // R3-L3：子任务不写发版票缓存（isReleaseTicket 按 parentId 读时派生）。
+          if (isReleaseTicket(t, [next])) t.releaseTicket = true
           else delete t.releaseTicket
+          // 新快照下若票进入发版段 / 带门禁流程，同样置位。
+          ensureReleaseApprovalIntent(t, state.workflows)
           if (newRole && newRole !== oldRole && (!t.assigneeRole || t.assigneeRole === oldRole)) {
             const prevRole = t.assigneeRole
             t.assigneeRole = newRole
@@ -3893,12 +4347,40 @@ export class WorkbenchService {
       const wf = state.workflows.find((w) => w.templateId === current.workflowId)
       if (!wf) throw new ServiceError('找不到任务对应的流程模板。', 404, 'workflow_not_found')
       if (!stepIds(wf).includes(to)) throw new ServiceError(`目标节点不存在：${to}`, 422, 'unknown_target')
+      // #70 C（v3.2）防御：待映射重映射也不能把未批准的发版票落到审批后 / 可部署节点（M2-B 同源入口）。
+      // #70 M4（v3.4）：目标模板含 release 审批门禁（默认模板 kind 未定义）时，落点按交付语义判断；
+      // 即使当前不在发版段（模板改版后的待映射票），也不能直接映射进正式发布侧。
+      const remapGateAware = releaseApprovalGateIds(wf.steps).length > 0
+      // v3.6（M8）：同一判据覆盖 remap —— 源快照含门禁、当前模板已无等效门禁且可走正式发布 / 部署路径时，
+      // 先固化意图再替换快照（随后的落点检查会拒绝未批准的交付落点，审批前节点允许但不再丢锚）。
+      if (
+        releaseApprovalGateIds(current.workflowSteps).length > 0
+        && targetDropsReleaseGateTowardShipment(wf)
+      ) {
+        current.releaseApprovalRequired = true
+      }
+      const remapTargetOnDeliverySide = releasePostApprovalNodeIds(wf.steps, wf.edges).has(to)
+        || (remapGateAware ? isReleaseDeliveryStep(findStep(wf.steps, to)) : isReleaseShipmentNode(findStep(wf.steps, to)))
+      if (
+        (ticketRequiresReleaseApproval(current, [wf]) || remapGateAware)
+        && !hasMatchingApprovedReleaseApproval(current)
+        && remapTargetOnDeliverySide
+      ) {
+        throw new ServiceError(
+          '发版票还没有得到与当前发布计划匹配的用户批准，不能映射到审批后 / 可部署节点；请先完成发布审批。',
+          403,
+          'release_approval_required',
+        )
+      }
+      // v3.5（M5 / M6）：重映射前先固化意图（改版 / 重映射都不能丢锚）。
+      ensureReleaseApprovalIntent(current, [wf])
       const from = current.status
       current.workflowSteps = structuredClone(wf.steps)
       current.workflowEdges = structuredClone(wf.edges)
-      if (wf.kind === 'release') current.releaseTicket = true
+      if (isReleaseTicket(current, [wf])) current.releaseTicket = true
       else delete current.releaseTicket
       current.status = to
+      ensureReleaseApprovalIntent(current, [wf])
       current.needsMapping = false
       current.version += 1
       current.updatedAt = this.now()
@@ -3999,7 +4481,55 @@ export class WorkbenchService {
           'unknown_target',
         )
       }
+      // #70 C（v3.2，M2-B）：换流程迁移也受发版审批判据约束。
+      // 带 release.plan / 发版身份的票迁出、普通票迁入发版身份流程、任何票落到审批后 / 可部署节点：
+      // 没有与当前 plan 匹配的 approved approval 时拒绝（审批必须在原流程完成，不能靠换流程绕过）。
+      // v3.5（M5 / M6）：迁移前先固化意向 —— 受约束的票即使迁到无门禁模板的审批前节点，也仍须计划 + 审批
+      // （r10 E2：迁移会替换快照，若只靠快照门禁推导，一次允许的迁移就能让锚消失）。
+      const currentGoverned = ticketRequiresReleaseApproval(current, state.workflows)
+      // v3.6（M8）：源票快照仍有 release 审批门禁的「发版前」在途票（尚未置位、未进入发版段）换到
+      // 无等效门禁且可走正式发布 / 部署路径的流程，会整体拆掉闸门（r11 P6-A / P6-B）：
+      // - 落点本身是审批后 / 部署 / 交付节点 → 直接 403，票与版本完全不变；
+      // - 落点是审批前节点 → 允许迁移，但迁移前固化意图（之后 move / record_deploy 仍受 C/D 约束）。
+      // 目标含门禁时按现行规则；目标无发布 / 部署语义时照常迁移且不置意图（不误伤普通流程 done）。
+      const sourceHasReleaseGate = releaseApprovalGateIds(current.workflowSteps).length > 0
+      const targetDropsGate = !keepFinalStatus && !currentGoverned && sourceHasReleaseGate
+        && targetDropsReleaseGateTowardShipment(target)
+      if (currentGoverned) current.releaseApprovalRequired = true
+      if (!keepFinalStatus) {
+        // M3-B：子任务不因 parentId 获得「迁入发版流程」的豁免；发版流程快照对子任务同样是发版身份。
+        const targetIsReleaseIdentity = target.templateId === 'release-flow' || target.kind === 'release'
+          || isReleaseTicket({ workflowId: target.templateId }, [target])
+        // M4（v3.4）：目标模板自身含 release 审批门禁（如默认 software-dev-standard，kind 未定义）也是发版身份；
+        // 但落点仍按交付语义判断，迁入公开审批前节点（release-plan / staging-deploy）不受影响。
+        const targetHasReleaseGate = releaseApprovalGateIds(target.steps).length > 0
+        const targetPost = releasePostApprovalNodeIds(target.steps, target.edges)
+        const targetOnDeliverySide = targetPost.has(targetNodeId)
+          || (targetHasReleaseGate ? isReleaseDeliveryStep(targetStep) : isReleaseShipmentNode(targetStep))
+        if (targetDropsGate && targetOnDeliverySide && !hasMatchingApprovedReleaseApproval(current)) {
+          throw new ServiceError(
+            '这张票的当前流程快照还带着发版审批门禁（尚未进入发版段），不能迁到不含等效审批门禁且可走正式发布 / 部署的流程的审批后 / 部署节点' +
+              '（会把审批与产物指纹判据随快照一起丢掉）。请保留在当前流程走完发布审批，或迁入同样带 release 审批门禁的流程，' +
+              '或先选择审批前节点的迁移（意图会固化保留）。',
+            403,
+            'release_approval_required',
+          )
+        }
+        if (targetDropsGate) current.releaseApprovalRequired = true
+        if (currentGoverned || targetIsReleaseIdentity || targetHasReleaseGate) {
+          if (targetOnDeliverySide && !hasMatchingApprovedReleaseApproval(current)) {
+            throw new ServiceError(
+              '发版票还没有得到与当前发布计划匹配的用户批准，不能迁移到审批后 / 可部署节点；请先在原流程完成发布审批（工作台用户批准，或 main 租约持有者用 alflow_move_ticket + overrideReason + userQuote 代批），或选择审批前 / 审批门禁节点。',
+              403,
+              'release_approval_required',
+            )
+          }
+        }
+      }
 
+      // v3.7（M9）：替换快照前先记下「曾在带 release 审批门禁的流程里」（源快照含门禁即置位，单调不清）——
+      // 换流程迁出到无门禁普通流程后仍可识别，之后模板再新增 deploy 语义也逃不过部署事实的审批闸门。
+      ensureReleaseGateSeen(current)
       const fromWorkflowId = current.workflowId
       const fromWorkflow = state.workflows.find((w) => w.templateId === fromWorkflowId)
       const fromNodeId = current.status
@@ -4020,12 +4550,14 @@ export class WorkbenchService {
       // state 里读出来的可能是 store 的 Proxy，structuredClone 会抛 DataCloneError；快照是纯 JSON，走 JSON 克隆。
       current.workflowSteps = JSON.parse(JSON.stringify(target.steps)) as Ticket['workflowSteps']
       current.workflowEdges = JSON.parse(JSON.stringify(target.edges)) as Ticket['workflowEdges']
+      // v3.7（M9）：目标快照含门禁时同样记下（含 keepFinalStatus：终态票只换快照的那条路径）。
+      ensureReleaseGateSeen(current)
       // 完成方式声明随快照走：目标流程声明什么，迁移后的票就按什么校验。
       const modes = normalizeCompletionModes(target.completionModes)
       if (modes.length) current.workflowCompletionModes = modes
       else delete current.workflowCompletionModes
       // L-S6：发版票身份跟着流程快照走（迁入 kind='release' 的流程 → 发版票；迁出则去掉标记）。
-      if (target.kind === 'release') current.releaseTicket = true
+      if (isReleaseTicket(current, [target])) current.releaseTicket = true
       else delete current.releaseTicket
       current.needsMapping = false
       current.version += 1
@@ -4033,6 +4565,8 @@ export class WorkbenchService {
       let roleText = ''
       if (!keepFinalStatus) {
         current.status = targetNodeId
+        // 迁入目标流程后若进入发版段（快照含门禁）也置位。
+        ensureReleaseApprovalIntent(current, state.workflows)
         // 负责角色跟着目标节点走（与 remapTicket / editWorkflow 同口径）；目标节点没配角色就保留当前角色。
         const previousRole = current.assigneeRole
         const nextRole = targetStep?.assigneeRole ?? previousRole
@@ -4219,8 +4753,10 @@ export class WorkbenchService {
             const id = stepIdOf(s)
             if (id && !fallbackIds.has(id)) oldLabels[id] = s.title || s.name || id
           }
-          if (Object.keys(oldLabels).length) t.legacyStepLabels = { ...t.legacyStepLabels, ...oldLabels }
-          t.workflowId = fallback.templateId
+      if (Object.keys(oldLabels).length) t.legacyStepLabels = { ...t.legacyStepLabels, ...oldLabels }
+      // v3.5（M5）：补写 / 重写快照前先固化意图。
+      ensureReleaseApprovalIntent(t, state.workflows)
+      t.workflowId = fallback.templateId
           // state 里读出来的是 store 的 Proxy，structuredClone 会抛 DataCloneError；快照是纯 JSON，走 JSON 克隆。
           t.workflowSteps = JSON.parse(JSON.stringify(fallback.steps)) as Ticket['workflowSteps']
           t.workflowEdges = JSON.parse(JSON.stringify(fallback.edges)) as Ticket['workflowEdges']
@@ -4228,9 +4764,10 @@ export class WorkbenchService {
           const modes = normalizeCompletionModes(fallback.completionModes)
           if (modes.length) t.workflowCompletionModes = modes
           else delete t.workflowCompletionModes
-          if (fallback.kind === 'release') t.releaseTicket = true
-          else delete t.releaseTicket
-          let mapping = false
+      if (isReleaseTicket(t, [fallback])) t.releaseTicket = true
+      else delete t.releaseTicket
+      ensureReleaseApprovalIntent(t, state.workflows)
+      let mapping = false
           if (!fallbackIds.has(t.status) && !isSystemState(t.status)) {
             t.needsMapping = true
             needsMapping.push(t.id)
@@ -4475,8 +5012,6 @@ export class WorkbenchService {
       ticket.workflowEdges = snapshot.edges
       // 完成方式声明随快照冻结：模板之后改声明不影响已建好的票。
       if (snapshot.completionModes.length) ticket.workflowCompletionModes = snapshot.completionModes
-      // L-S6：发版票身份随流程快照冻结——只认流程的显式 kind='release'（不按发版节点推断）。
-      if (workflow.kind === 'release') ticket.releaseTicket = true
       // 子任务继承父任务的流程快照（父任务用哪套流程、后来项目换了默认流程，子任务都跟父任务）。
       if (parent?.workflowSteps?.length) {
         ticket.workflowId = parent.workflowId
@@ -4490,13 +5025,17 @@ export class WorkbenchService {
           // 老父票没有声明快照：回落校验时按当前模板的声明算，不写空快照。
           delete ticket.workflowCompletionModes
         }
-        // 发版票身份也随父任务的快照走（子任务不单独发版，但这里保持标记与快照一致）。
-        if (parent.releaseTicket === true) ticket.releaseTicket = true
-        else delete ticket.releaseTicket
       }
+      // L-S6 / R3-L3：发版票身份缓存随最终流程快照冻结——只认流程的显式 kind='release'（不按发版节点推断）；
+      // 子任务永不单独发版，isReleaseTicket 读时按 parentId 返回 false，所以这里也不写缓存。
+      const effectiveWorkflow = state.workflows.find((w) => w.templateId === ticket.workflowId)
+      if (effectiveWorkflow && isReleaseTicket(ticket, [effectiveWorkflow])) ticket.releaseTicket = true
+      else delete ticket.releaseTicket
       // 入口节点按最终快照算：子任务继承父任务流程时，入口也跟着父任务的流程走。
       const entry = findStartStep(ticket.workflowSteps, ticket.workflowEdges)
       ticket.status = entry ? stepIdOf(entry) : KEEP_CURRENT
+      // v3.5（M5）：建票入口本身就在发版段（或带 plan / 发版身份）时同样固化意图。
+      ensureReleaseApprovalIntent(ticket, state.workflows)
       // 自动分配（产品文档「自动分配流程」）：没显式指定角色时取入口节点的 assigneeRole；显式传入优先。
       if (!ticket.assigneeRole && entry?.assigneeRole) ticket.assigneeRole = entry.assigneeRole
       ticket.number = Math.max(0, ...state.tickets.filter((t) => t.projectId === input.projectId).map((t) => t.number)) + 1
@@ -4562,6 +5101,69 @@ export class WorkbenchService {
     const ticket = state.tickets.find((t) => t.id === ticketId)
     if (!ticket) throw new ServiceError('任务不存在。', 404, 'ticket_not_found')
     return ticket
+  }
+
+  /** #70 E2：该票最近一次 transition 活动。 */
+  lastTransition(state: Store, ticketId: string): Activity | undefined {
+    let latest: Activity | undefined
+    for (const activity of state.activities) {
+      if (activity.ticketId !== ticketId || activity.type !== 'transition') continue
+      if (!latest || activity.at >= latest.at) latest = activity
+    }
+    return latest
+  }
+
+  /** #70 E2：ticket 详情「最后由 <设备> 在 <时间> 推进到 <节点>」的结构化数据。 */
+  describeLastTransition(state: Store, ticket: Ticket, deviceName?: string): { deviceId?: string; deviceName?: string; at: number; from?: string; to: string; text: string } | undefined {
+    const latest = this.lastTransition(state, ticket.id)
+    if (!latest) return undefined
+    const deviceId = latest.actorDeviceId
+    const name = latest.actorDeviceName ?? deviceName
+    return {
+      ...(deviceId ? { deviceId } : {}),
+      ...(name ? { deviceName: name } : {}),
+      at: latest.at,
+      ...(latest.from ? { from: latest.from } : {}),
+      to: latest.to ?? ticket.status,
+      text: `最后由 ${name ?? deviceId ?? latest.actor} 在 ${new Date(latest.at).toISOString()} 推进到 ${latest.to ?? ticket.status}`,
+    }
+  }
+
+  /**
+   * 写票活动 execution_device_transfer，并给原执行设备的会话投一条 agent_message 收件箱。
+   */
+  async recordExecutionDeviceTransfer(
+    ticketId: string,
+    input: { fromDeviceId?: string; toDeviceId: string; reason: string; sessionId?: string },
+  ): Promise<Activity> {
+    const now = this.now()
+    let created!: Activity
+    await this.store.update((state) => {
+      const current = this.getTicket(state, ticketId)
+      const from = input.fromDeviceId ?? current.executionDeviceId
+      current.executionDeviceId = input.toDeviceId
+      current.updatedAt = now
+      created = this.pushActivity(state, {
+        ticketId,
+        type: 'execution_device_transfer',
+        actor: 'main',
+        actorDeviceId: input.toDeviceId,
+        ...(input.sessionId ? { actorSessionId: input.sessionId } : {}),
+        text: `执行设备显式转移：${from ?? '无'} → ${input.toDeviceId}；原因：${input.reason}`,
+      })
+      if (from && from !== input.toDeviceId) {
+        this.pushInbox(state, {
+          type: 'agent_message',
+          ticketId,
+          ticketNumber: current.number,
+          actor: 'host',
+          kind: 'info',
+          title: `#${current.number} 执行设备已转移到 ${input.toDeviceId.slice(0, 8)}`.slice(0, 40),
+          detail: `任务 #${current.number} 的执行设备已从 ${from} 转移到 ${input.toDeviceId}；原因：${input.reason}`,
+        })
+      }
+    })
+    return created
   }
 
   /**
@@ -4663,6 +5265,10 @@ export class WorkbenchService {
     }
     let acceptanceToWrite: Ticket['acceptance']
     let releaseApprovalToWrite: import('./types').ReleaseApproval | undefined
+    // #70 C（v3.2）：预检时是否走的是「已有匹配当前 plan 的 approved approval」幂等重放；事务内复查要用。
+    let approvalReplayAtPreflight = false
+    // #70 C/E：调用方设备（工具层透传；否则用宿主注入的本机设备）——落审批 deviceId 与 transition 的 actorDeviceId。
+    const localDeviceId = request.localDeviceId ?? (await this.resolveLocalDeviceId())
     // 离开 merge 节点正向流转前：必须验证票分支提交已进入主干（有 origin 时校验 origin/<main>）。
     {
       const { state } = await this.store.snapshot()
@@ -4710,10 +5316,67 @@ export class WorkbenchService {
       // 用户审批默认由界面专用入口写入；main 带 overrideReason 时可以代表用户执行，
       // 但记录里的 decidedBy 仍是 main，不会伪装成用户点击。
       // #30 宿主自动流转（子任务收口 / 存量转换）离开用户验收等交付节点不是用户决定，不写验收记录、不走审批门禁。
-      if (sourceStep?.approvalBy === 'user' && !hostAutoFlow) {
+      // 用户验收节点（非 release）：保持原有 user_approval_required 语义。
+      if (sourceStep?.approvalBy === 'user' && sourceStep.approvalKind !== 'release' && !hostAutoFlow) {
         const decision = request.verdict ?? (edge?.kind === 'reject' ? 'fail' : 'pass')
-        if (sourceStep.approvalKind === 'release') {
-          if (!request.releaseDecision || request.actor !== 'user') {
+        if (!request.userDecision || request.actor !== 'user') {
+          if (!allowOverride('user_approval_required')) {
+            throw new ServiceError(
+              '用户验收默认由用户确认；main 如已根据用户诉求和证据作出通过 / 不通过决定，请填写 overrideReason。',
+              403,
+              'user_approval_required',
+            )
+          }
+        }
+        if (decision !== 'pass' && decision !== 'fail') {
+          throw new ServiceError('用户验收必须给出通过或不通过。', 422, 'acceptance_decision_required')
+        }
+        if (!previewMeta || !previewIsCurrent) {
+          if (!allowOverride('preview_not_current')) {
+            throw new ServiceError('当前分支没有与 HEAD 一致的可用验收预览，不能确认。', 409, 'preview_not_current')
+          }
+        }
+        if (!testIsCurrent) {
+          if (!allowOverride('functional_test_not_passed')) {
+            throw new ServiceError('这个预览 commit 还没有通过功能测试，不能提交用户验收。', 409, 'functional_test_not_passed')
+          }
+        }
+        acceptanceToWrite = {
+          decision: decision === 'pass' ? 'accepted' : 'rejected',
+          commit: previewMeta?.commit ?? branchHead ?? current.mergedRev ?? 'unknown',
+          ...(previewMeta?.runId ? { runId: previewMeta.runId } : {}),
+          ...(previewMeta?.artifactHash ? { artifactHash: previewMeta.artifactHash } : {}),
+          ...((request.userDecision?.note ?? mainOverrideReason)?.trim()
+            ? { note: (request.userDecision?.note ?? mainOverrideReason)!.trim().slice(0, 2000) }
+            : {}),
+          decidedBy: request.actor === 'user' ? 'user' : 'main',
+          ...(mainOverrideReason ? { overrideReason: mainOverrideReason } : {}),
+          decidedAt: this.now(),
+        }
+      }
+
+      // #70 C（v3.2）：发版审批统一判据（security r3 / code-review r7 的 M2 修复）。
+      // 审批是部署 / 完成的前置事实，不只挂在审批节点出口：
+      //   ① 离开 release-approval 节点（原有 C2 / C3）；
+      //   ② 跨过审批边界的任何前向迁移：no_edge / overrideReason / skipRemaining 直跳 done / 已在审批后节点。
+      // 稳定锚 = release.plan（+ 发版身份兜底）；有匹配当前 plan 的 approved approval 才放行，否则必须 C2
+      // （main 租约持有者 + overrideReason + 逐字 userQuote，同事务写 release.approval）；C3 重放不再要求租约 / 原话。
+      const releaseGoverned = !hostAutoFlow && ticketRequiresReleaseApproval(current, state.workflows)
+      const sourceReleaseGate = sourceStep?.approvalBy === 'user' && sourceStep.approvalKind === 'release'
+      const crossesReleaseApproval = releaseGoverned && !sourceReleaseGate
+        && moveCrossesReleaseApprovalBoundary(current, request.to, edge?.kind)
+      if (!hostAutoFlow && (sourceReleaseGate || crossesReleaseApproval)) {
+        const decision = request.verdict ?? (edge?.kind === 'reject' ? 'fail' : 'pass')
+        const userWorkbenchApproval = sourceReleaseGate && request.actor === 'user' && !!request.releaseDecision
+        const planBefore = current.release?.plan
+        const existingApprovalBefore = current.release?.approval
+        const approvalReplay = decision === 'pass' && !!planBefore
+          && existingApprovalBefore?.decision === 'approved'
+          && existingApprovalBefore.planId === planBefore.id
+          && existingApprovalBefore.planHash === planBefore.hash
+        approvalReplayAtPreflight = approvalReplay
+        if (sourceReleaseGate) {
+          if (!userWorkbenchApproval) {
             if (!allowOverride('release_approval_required')) {
               throw new ServiceError(
                 '正式发布审批默认由用户确认；main 如已根据用户诉求和证据作出决定，请填写 overrideReason。',
@@ -4721,72 +5384,155 @@ export class WorkbenchService {
                 'release_approval_required',
               )
             }
+            // #70 C2（v3）：对话批准只在 main 租约持有者 + 用户原话引用齐全时有效（与 #71 对齐后不再要求执行设备）。
+            // L5：同一 plan 已有 approved 的 release.approval 时是幂等重放 —— 直接沿用已有批准，不再要求原话 / 租约。
+            if (request.actor === 'main' && !approvalReplay) {
+              const lease = project?.mainLease
+              const leaseActive = !!lease && this.now() - lease.heartbeatAt < lease.ttlMs
+              if (!leaseActive || !request.actorSessionId || lease!.sessionId !== request.actorSessionId) {
+                throw new ServiceError(
+                  '对话批准只能由项目 main 租约持有者落票；当前会话不是租约持有者（先 alflow_claim_main，或由宿主在工作台面板显式接管 main 后再落票）。',
+                  403,
+                  'main_lease_required',
+                )
+              }
+              if (!request.userQuote?.trim()) {
+                throw new ServiceError(
+                  '对话批准必须在 userQuote 里逐字引用用户原话（≤500 字），不能只写 overrideReason。',
+                  403,
+                  'user_quote_required',
+                )
+              }
+            }
           }
           if (decision !== 'pass' && decision !== 'fail') {
             throw new ServiceError('发布审批必须给出批准或拒绝。', 422, 'release_decision_required')
           }
-          const plan = current.release?.plan
-          const planMatches = Boolean(plan && plan.commit === current.mergedRev)
+          const planMatches = Boolean(planBefore && planBefore.commit === current.mergedRev)
           if (!planMatches) {
-            if (!allowOverride('release_plan_missing')) {
+            // #70 M4（v3.4）：发版票离开审批门禁必须有绑定当前 main commit 的计划；普通 main override 不能把「没 prepare」当成放行。
+            if (releaseGoverned || !allowOverride('release_plan_missing')) {
               throw new ServiceError('还没有当前 main commit 的正式发布计划，不能审批。', 409, 'release_plan_missing')
             }
           }
           if (
-            planMatches && plan
-            && (!current.stagingRegression || current.stagingRegression.verdict !== 'pass' || current.stagingRegression.commit !== plan.commit)
+            planMatches && planBefore
+            && (!current.stagingRegression || current.stagingRegression.verdict !== 'pass' || current.stagingRegression.commit !== planBefore.commit)
           ) {
             if (!allowOverride('staging_regression_required')) {
               throw new ServiceError('正式发布计划对应的测试服务器回归尚未通过。', 409, 'staging_regression_required')
             }
           }
-          if (planMatches && plan) {
-            releaseApprovalToWrite = {
-              planId: plan.id,
-              planHash: plan.hash,
-              decision: decision === 'pass' ? 'approved' : 'rejected',
-              decidedBy: request.actor === 'user' ? 'user' : 'main',
-              ...(mainOverrideReason ? { overrideReason: mainOverrideReason } : {}),
-              decidedAt: this.now(),
-              ...((request.releaseDecision?.note ?? mainOverrideReason)?.trim()
-                ? { note: (request.releaseDecision?.note ?? mainOverrideReason)!.trim().slice(0, 2000) }
-                : {}),
+          if (planMatches && planBefore) {
+            const alreadyApproved = decision === 'pass'
+              && existingApprovalBefore?.decision === 'approved'
+              && existingApprovalBefore.planId === planBefore.id
+              && existingApprovalBefore.planHash === planBefore.hash
+            // #70 C3：同一 plan 已批准 → 幂等，不再写 release.approval / 第二条 approval 活动，照常迁移。
+            if (!alreadyApproved) {
+              const quote = request.userQuote?.trim().slice(0, 500)
+              releaseApprovalToWrite = {
+                planId: planBefore.id,
+                planHash: planBefore.hash,
+                decision: decision === 'pass' ? 'approved' : 'rejected',
+                decidedBy: request.actor === 'user' ? 'user' : 'main',
+                ...(mainOverrideReason ? { overrideReason: mainOverrideReason } : {}),
+                decidedAt: this.now(),
+                ...((request.releaseDecision?.note ?? mainOverrideReason)?.trim()
+                  ? { note: (request.releaseDecision?.note ?? mainOverrideReason)!.trim().slice(0, 2000) }
+                  : {}),
+                // #70 C1/C2：工作台点击 = via:'workbench'；对话批准 = via:'chat' + 用户原话 + 会话 / 设备。
+                ...(request.actor === 'user'
+                  ? { via: 'workbench' as const }
+                  : {
+                      via: 'chat' as const,
+                      ...(quote ? { quote } : {}),
+                      ...(request.actorSessionId ? { sessionId: request.actorSessionId } : {}),
+                      ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+                    }),
+              }
             }
           }
         } else {
-          if (!request.userDecision || request.actor !== 'user') {
-            if (!allowOverride('user_approval_required')) {
+          // 跨审批边界（源节点不是审批节点）：已有匹配当前 plan 的 approved approval → C3 幂等放行，不写第二条；
+          // 否则必须走 C2（当前 main 租约持有者 + overrideReason + 逐字 userQuote）并在同一事务内写 release.approval。
+          // 普通 main override 不能绕过：缺批准 / 不是租约持有者 / 缺原话分别返回 release_approval_required / main_lease_required / user_quote_required。
+          if (!approvalReplay) {
+            // 票上已有 approval 但与当前 plan 不匹配（planId / planHash 不同，或为 rejected）→ 不能当作已批准，
+            // 也不能靠跨边界 C2 覆盖重批：必须回到发布审批节点重新取得用户批准（同 plan 的 approved 才是重放）。
+            if (existingApprovalBefore) {
               throw new ServiceError(
-                '用户验收默认由用户确认；main 如已根据用户诉求和证据作出通过 / 不通过决定，请填写 overrideReason。',
+                '票上现有的 release.approval 与当前发布计划不匹配（或为拒绝），不能跨过发布审批继续；请回到发布审批节点重新取得用户批准。',
                 403,
-                'user_approval_required',
+                'release_approval_required',
               )
             }
-          }
-          if (decision !== 'pass' && decision !== 'fail') {
-            throw new ServiceError('用户验收必须给出通过或不通过。', 422, 'acceptance_decision_required')
-          }
-          if (!previewMeta || !previewIsCurrent) {
-            if (!allowOverride('preview_not_current')) {
-              throw new ServiceError('当前分支没有与 HEAD 一致的可用验收预览，不能确认。', 409, 'preview_not_current')
+            if (decision !== 'pass') {
+              throw new ServiceError('正式发布计划还没有得到用户批准，不能向前迁移。', 403, 'release_approval_required')
             }
-          }
-          if (!testIsCurrent) {
-            if (!allowOverride('functional_test_not_passed')) {
-              throw new ServiceError('这个预览 commit 还没有通过功能测试，不能提交用户验收。', 409, 'functional_test_not_passed')
+            if (!planBefore) {
+              throw new ServiceError(
+                '还没有生成正式发布计划，不能跨过发布审批；请先走发布准备（alflow_prepare_release）生成绑定当前 main commit 的计划。',
+                409,
+                'release_plan_missing',
+              )
             }
-          }
-          acceptanceToWrite = {
-            decision: decision === 'pass' ? 'accepted' : 'rejected',
-            commit: previewMeta?.commit ?? branchHead ?? current.mergedRev ?? 'unknown',
-            ...(previewMeta?.runId ? { runId: previewMeta.runId } : {}),
-            ...(previewMeta?.artifactHash ? { artifactHash: previewMeta.artifactHash } : {}),
-            ...((request.userDecision?.note ?? mainOverrideReason)?.trim()
-              ? { note: (request.userDecision?.note ?? mainOverrideReason)!.trim().slice(0, 2000) }
-              : {}),
-            decidedBy: request.actor === 'user' ? 'user' : 'main',
-            ...(mainOverrideReason ? { overrideReason: mainOverrideReason } : {}),
-            decidedAt: this.now(),
+            if (planBefore.commit !== current.mergedRev) {
+              throw new ServiceError(
+                '发布计划不是针对当前 main commit 生成的（release.plan.commit ≠ mergedRev），不能据此跨过发布审批；请重新走发布准备。',
+                409,
+                'release_plan_missing',
+              )
+            }
+            if (!allowOverride('release_approval_required')) {
+              throw new ServiceError(
+                '正式发布计划还没有得到用户批准（或审批已失效），不能跨过发布审批向前迁移；main 如已根据用户诉求和证据作出决定，请填写 overrideReason 并用 userQuote 逐字引用用户原话。',
+                403,
+                'release_approval_required',
+              )
+            }
+            if (request.actor === 'main') {
+              const lease = project?.mainLease
+              const leaseActive = !!lease && this.now() - lease.heartbeatAt < lease.ttlMs
+              if (!leaseActive || !request.actorSessionId || lease!.sessionId !== request.actorSessionId) {
+                throw new ServiceError(
+                  '跨审批边界的对话批准只能由项目 main 租约持有者落票；当前会话不是租约持有者（先 alflow_claim_main，或由宿主在工作台面板显式接管 main 后再落票）。',
+                  403,
+                  'main_lease_required',
+                )
+              }
+              if (!request.userQuote?.trim()) {
+                throw new ServiceError(
+                  '跨审批边界的对话批准必须在 userQuote 里逐字引用用户原话（≤500 字），不能只写 overrideReason。',
+                  403,
+                  'user_quote_required',
+                )
+              }
+            }
+            if (
+              !current.stagingRegression
+              || current.stagingRegression.verdict !== 'pass'
+              || current.stagingRegression.commit !== planBefore.commit
+            ) {
+              if (!allowOverride('staging_regression_required')) {
+                throw new ServiceError('正式发布计划对应的测试服务器回归尚未通过。', 409, 'staging_regression_required')
+              }
+            }
+            const quote = request.userQuote?.trim().slice(0, 500)
+            releaseApprovalToWrite = {
+              planId: planBefore.id,
+              planHash: planBefore.hash,
+              decision: 'approved',
+              decidedBy: request.actor === 'user' ? 'user' : 'main',
+              ...(mainOverrideReason ? { overrideReason: mainOverrideReason } : {}),
+              decidedAt: this.now(),
+              ...(mainOverrideReason?.trim() ? { note: mainOverrideReason.trim().slice(0, 2000) } : {}),
+              // 跨审批边界的批准要么来自 main 对话代批（C2），要么是 main 代表用户在对话里确认；记录 via='chat'。
+              via: 'chat' as const,
+              ...(quote ? { quote } : {}),
+              ...(request.actorSessionId ? { sessionId: request.actorSessionId } : {}),
+              ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+            }
           }
         }
       }
@@ -4819,7 +5565,8 @@ export class WorkbenchService {
         }
       }
       if (edge && !isReject && targetStep?.approvalBy === 'user' && targetStep.approvalKind === 'release' && !current.release?.plan) {
-        if (!allowOverride('release_plan_missing')) {
+        // #70 M4（v3.4）：进入审批门禁也必须先 prepare（发版票不再仅凭普通 main override 跳过）。
+        if (releaseGoverned || !allowOverride('release_plan_missing')) {
           throw new ServiceError('还没有生成正式发布计划，不能进入发布审批。', 409, 'release_plan_missing')
         }
       }
@@ -4840,13 +5587,15 @@ export class WorkbenchService {
         const approval = releaseApprovalToWrite ?? current.release?.approval
         const plan = current.release?.plan
         if (!plan || !approval || approval.decision !== 'approved' || approval.planId !== plan.id || approval.planHash !== plan.hash) {
-          if (!allowOverride('release_approval_required')) {
+          // #70 M4（v3.4）：发版票不能靠普通 main override 越过「目标节点需要发布审批」。
+          if (releaseGoverned || !allowOverride('release_approval_required')) {
             throw new ServiceError('正式发布计划还没有得到用户批准。', 409, 'release_approval_required')
           }
         }
       }
       if (!isReject && sourceStep?.requiresReleasePlan && !current.release?.plan) {
-        if (!allowOverride('release_plan_missing')) {
+        // #70 M4（v3.4）：发版票离开发布准备必须有 ReleasePlan；普通 main override 不再放行。
+        if (releaseGoverned || !allowOverride('release_plan_missing')) {
           throw new ServiceError('发布准备节点还没有生成 ReleasePlan。', 409, 'release_plan_missing')
         }
       }
@@ -4899,6 +5648,8 @@ export class WorkbenchService {
     let ticket!: Ticket
     let activity!: Activity
     let check!: TransitionCheck
+    // #70 E：transition 活动记录推进设备 / 设备名；租约 / 审批不再要求执行设备（v3 与 #71 对齐）。
+    const actorDeviceName = localDeviceId ? await this.resolveDeviceName(localDeviceId) : undefined
     // #102 审查 M1：persistCheck 需要知道迁移前的状态，才能区分「写入丢失」与「已被合法流转推进」。
     let fromStatus: string | undefined
 
@@ -4922,6 +5673,59 @@ export class WorkbenchService {
       check = checkTransition(current, effective)
       if (!check.ok) throw new ServiceError(check.message, check.code === 'version_conflict' ? 409 : 422, check.code)
       if (check.bypassed) overrideBypassed.push(...check.bypassed)
+      // #70 C（v3.2）：审批前置在最终事务内复查（N2 + 跨审批边界）——
+      // 预检快照到落盘之间若发生 force 接管 / 租约自然过期 / 计划被重新准备 / approval 被并发改写，
+      // 旧租约持有者不能再写入 release.approval，旧的批准也不能被沿用（TOCTOU）。
+      if (!hostAutoFlow) {
+        const txSourceStep = findStep(current.workflowSteps, current.status)
+        const txSourceGate = txSourceStep?.approvalBy === 'user' && txSourceStep.approvalKind === 'release'
+        const txEdge = outgoingEdges(current.status, current.workflowEdges).find((e) => e.to === request.to)
+        const txGoverned = ticketRequiresReleaseApproval(current, state.workflows)
+        const txCrosses = txGoverned && !txSourceGate
+          && moveCrossesReleaseApprovalBoundary(current, request.to, txEdge?.kind)
+        if (txSourceGate || txCrosses) {
+          const txDecision = request.verdict ?? (txEdge?.kind === 'reject' ? 'fail' : 'pass')
+          const txPlan = current.release?.plan
+          const txApproval = current.release?.approval
+          const txReplay = txDecision === 'pass'
+            && !!txPlan
+            && txApproval?.decision === 'approved'
+            && txApproval.planId === txPlan.id
+            && txApproval.planHash === txPlan.hash
+          // 并发重放：预检后另一个入口已写入同一 plan 的 approved approval → 沿用已有对象，不写第二条 / 不覆盖。
+          if (txReplay && releaseApprovalToWrite) releaseApprovalToWrite = undefined
+          if (releaseApprovalToWrite) {
+            if (!txPlan || txPlan.id !== releaseApprovalToWrite.planId || txPlan.hash !== releaseApprovalToWrite.planHash) {
+              throw new ServiceError(
+                '发布计划在审批落票前已变化（被重新准备 / 被并发修改），请按最新计划重新确认批准。',
+                409,
+                'release_approval_required',
+              )
+            }
+          }
+          // 预检是幂等重放 / 跨审批边界，但事务内 approval 已不再匹配当前 plan，且没有新的批准可落 → 拒绝。
+          if ((txCrosses || (txSourceGate && approvalReplayAtPreflight)) && !txReplay && !releaseApprovalToWrite) {
+            throw new ServiceError(
+              '正式发布计划还没有得到用户批准（或审批已失效），不能跨过发布审批向前迁移。',
+              403,
+              'release_approval_required',
+            )
+          }
+          // 需要落新批准的对话批准（main 代批）：落盘前复查租约仍由本会话持有。
+          const writingChatApproval = !!releaseApprovalToWrite && releaseApprovalToWrite.decidedBy === 'main'
+          if (request.actor === 'main' && !txReplay && (txSourceGate || writingChatApproval)) {
+            const txLease = state.projects.find((p) => p.id === current.projectId)?.mainLease
+            const txLeaseActive = !!txLease && this.now() - txLease.heartbeatAt < txLease.ttlMs
+            if (!txLeaseActive || !request.actorSessionId || txLease!.sessionId !== request.actorSessionId) {
+              throw new ServiceError(
+                '对话批准只能由项目 main 租约持有者落票；落盘前复查发现租约已失效或被接管，请由当前租约持有者重新确认。',
+                403,
+                'main_lease_required',
+              )
+            }
+          }
+        }
+      }
       // #30：宿主自动流转放行的门禁写进活动（host:<code> 来自 checkTransition，其余在下面按 hostPolicy 判定）；main 的 override 另由 overrideAudit 记录。
       const hostBypassed = (check.bypassed ?? []).filter((code) => code.startsWith('host:')).map((code) => code.slice(5))
       const hostBypass = (code: string): boolean => {
@@ -5066,7 +5870,13 @@ export class WorkbenchService {
       delete current.autoAdvance
       // 打回 = 上一轮的验收 / 反馈请求已被这次返工取代，旧的 agent 留言不能再把票顶成「待用户回复」。
       const rejectMove = outgoingEdges(current.status, current.workflowEdges).find((e) => e.to === request.to)?.kind === 'reject'
+      // v3.5（M5）：离开前若已被发版审批判据覆盖（含 blocked 经 blockedFrom 的存量票），先记住意图 ——
+      // blocked → cancelled 等会清 blockedFrom，但锚不能因此丢；后续 record_deploy / record_result 仍受 C/D 约束。
+      const hadReleaseAnchor = current.releaseApprovalRequired === true || ticketRequiresReleaseApproval(current, state.workflows)
       const moved = applyTransition(current, effective, this.now())
+      // v3.5（M5 / M7）：一旦进入发版段（或带 plan / 发版身份），把「需发布审批」意图固化到票上，之后单调保持。
+      if (hadReleaseAnchor) moved.releaseApprovalRequired = true
+      ensureReleaseApprovalIntent(moved, state.workflows)
       const movedTargetStep = findStep(moved.workflowSteps, request.to)
       if (releaseRecordToWrite) {
         moved.releaseRecord = releaseRecordToWrite
@@ -5133,6 +5943,8 @@ export class WorkbenchService {
         from: current.status,
         to: moved.status,
         actor: request.actor || 'user',
+        ...(localDeviceId ? { actorDeviceId: localDeviceId } : {}),
+        ...(actorDeviceName ? { actorDeviceName } : {}),
         text: `${baseTransitionText}${skipText}${overrideText}${hostText}${originSuffix(request.originLabel)}`,
         ...(override ? { mainOverride: override } : {}),
         ...(request.actorSessionId ? { actorSessionId: request.actorSessionId } : {}),
@@ -5727,7 +6539,14 @@ export class WorkbenchService {
         if (wroteRecord.activity || wroteCompletion?.activity) {
           await this.comment(child.id, reason, input.actor, input.attribution.actorSessionId, input.attribution)
         }
-        input.cascaded.push({ ticketId: child.id, number: child.number, parentId: input.parentId, completionWritten: !!completion })
+        // R3-L4：以本轮是否真的写入完成方式为准（幂等跳过时 setTicketCompletion 不返回 activity），
+        // 与 updated[].completionWritten 口径一致。
+        input.cascaded.push({
+          ticketId: child.id,
+          number: child.number,
+          parentId: input.parentId,
+          completionWritten: !!wroteCompletion?.activity,
+        })
       } catch (error) {
         const code = error instanceof ServiceError ? error.code : 'release_cascade_failed'
         const message = error instanceof Error ? error.message : String(error)
@@ -6782,6 +7601,7 @@ export class WorkbenchService {
       const isNode = findStep(current.workflowSteps, target) !== null
       if (!isNode && !isSystemState(target)) throw new ServiceError(`撤销目标不存在：${target}`, 422, 'unknown_target')
       current.status = target
+      ensureReleaseApprovalIntent(current, state.workflows)
       current.version += 1
       current.updatedAt = this.now()
       if (target === 'blocked' && !current.blockedFrom) current.blockedFrom = last.to
@@ -7139,6 +7959,7 @@ export class WorkbenchService {
     let ticket!: Ticket
     await this.store.update((state) => {
       const current = this.getTicket(state, ticketId)
+      // 用户回复天然跨设备（用户在哪台设备说话都算）；只清等待态 / 已读 / 已回复标记，不推进节点。
       const nodeId = input.nodeId ?? current.status
       const ref = current.nodeSessions?.[nodeId]
       const waiting =
@@ -7281,17 +8102,155 @@ export class WorkbenchService {
     if (!sessionId) throw new ServiceError('sessionId 不能为空。')
     let ticket!: Ticket
     await this.store.update((state) => {
+      // #77 R1-4：项目自动化会话不能绑定为票的编排会话（与 #69 同码同文案；合入后只保留一份）。
+      if (automationSessionFor(state, sessionId)) {
+        throw new ServiceError('这是项目自动化会话，不能登记为项目 main / 绑定到任务。', 422, 'automation_session')
+      }
       const current = this.getTicket(state, ticketId)
       if (current.sessionId === sessionId) {
         ticket = current
         return
       }
       this.assertSessionBindable(state, current, sessionId, options)
+      const previous = current.sessionId
       current.sessionId = sessionId
       current.updatedAt = this.now()
+      // #77 R2-3：只有宿主授权（工作台面板）替换已有绑定时留痕；自助 claim_ticket 的正常绑定不写。
+      if (options.hostAuthorized && previous) {
+        this.pushActivity(state, {
+          ticketId: current.id,
+          type: 'main',
+          actor: 'user',
+          text: `宿主改绑：票 #${current.number} 的编排会话由 ${shortSessionId(previous)} 变更为 ${shortSessionId(sessionId)}（来源：工作台面板）`,
+        })
+      }
       ticket = current
     })
     return ticket
+  }
+
+  /** #70：main 租约默认 TTL（24h）。 */
+  static readonly MAIN_LEASE_TTL_MS = 24 * 60 * 60 * 1000
+  /** 心跳写盘节流：同一个租约 60 秒内最多续期一次，避免每次工具调用都改项目文档。 */
+  static readonly MAIN_LEASE_HEARTBEAT_THROTTLE_MS = 60 * 1000
+
+  /** #70：把租约展开成对外视图（含剩余 TTL / 是否过期）。 */
+  describeMainLease(project: Project, now = this.now()): (MainLease & { expiresAt: number; remainingMs: number; expired: boolean }) | undefined {
+    const lease = project.mainLease
+    if (!lease) return undefined
+    const expiresAt = lease.heartbeatAt + lease.ttlMs
+    return { ...lease, expiresAt, remainingMs: Math.max(0, expiresAt - now), expired: now >= expiresAt }
+  }
+
+  private leaseIsActive(lease: MainLease | undefined, now: number): boolean {
+    return !!lease && now - lease.heartbeatAt < lease.ttlMs
+  }
+
+  private assertNotSubagentSession(state: Store, sessionId: string): void {
+    // 子代理会话（「打开会话」后主视图切到它）不能登记成项目 main：它是某个节点的一轮，不是编排会话。
+    const isChild = state.tickets.some((t) =>
+      [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
+    )
+    if (isChild) throw new ServiceError('这是节点子代理的会话，不能登记为项目 main。', 422, 'subagent_session')
+  }
+
+  /**
+   * #70 A：带 TTL 的 main 租约（与 #23 的宿主授权并存：本方法先校验 #23 的资格，再仲裁租约）。
+   * - 资格：已是该项目 main（mainSessionId 指向本会话，或本会话持有租约），或宿主显式授权（hostAuthorized）→ 可以 claim；
+   *   否则 403 main_session_unauthorized（#23 M-S1）。
+   * - 租约：无租约 / 已过期 / 持有者就是本会话 → 发放或续期；有效期内其他会话 → 409 main_lease_held（附 lease）；
+   *   force=true → 接管并写项目活动 main_lease_takeover + 通知旧持有会话（force 只对已过资格校验的调用方生效）。
+   */
+  async claimMain(
+    projectId: string,
+    sessionId: string,
+    options: { force?: boolean; hostAuthorized?: boolean; deviceId?: string; deviceName?: string; ttlMs?: number } = {},
+  ): Promise<{ project: Project; lease: MainLease; tookOver: boolean; renewed: boolean }> {
+    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
+    const now = this.now()
+    const deviceId = options.deviceId ?? (await this.resolveLocalDeviceId()) ?? 'local'
+    const deviceName = options.deviceName ?? (await this.resolveDeviceName(deviceId))
+    let out!: { project: Project; lease: MainLease; tookOver: boolean; renewed: boolean }
+    await this.store.update((state) => {
+      const current = state.projects.find((p) => p.id === projectId)
+      if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+      this.assertNotSubagentSession(state, sessionId)
+      // #77 R1-4（合入 main 后保留）：项目自动化会话不能登记为 main（与 #69 同码同文案）。
+      if (automationSessionFor(state, sessionId)) {
+        throw new ServiceError('这是项目自动化会话，不能登记为项目 main / 绑定到任务。', 422, 'automation_session')
+      }
+      const lease = current.mainLease
+      const active = this.leaseIsActive(lease, now)
+      // #23 M-S1（已合入 main，本票不改）：谁能当 main 仍由宿主显式登记 —— 只有已是该项目 main 的会话
+      // （mainSessionId 指向它，或它正持有租约）能确认/续租；宿主通道（hostAuthorized）可登记新 main。
+      // 非 main 会话一律 main_session_unauthorized，避免 alflow_claim_main 自封 main 的提权路径回归。
+      const registeredMain = current.mainSessionId === sessionId || lease?.sessionId === sessionId
+      if (!options.hostAuthorized && !registeredMain) {
+        throw new ServiceError(
+          '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记（换 main 同理），本工具只有已是 main 的会话可以确认/续租租约。',
+          403,
+          'main_session_unauthorized',
+        )
+      }
+      if (active && lease!.sessionId !== sessionId && !options.force) {
+        const view = this.describeMainLease(current, now)!
+        throw new ServiceError(
+          `项目 main 租约由 ${lease!.deviceName ?? lease!.deviceId}（会话 ${lease!.sessionId.slice(0, 8)}）持有，` +
+            `剩余 ${Math.ceil(view.remainingMs / 1000)} 秒；租约过期或 force=true 才能接管。`,
+          409,
+          'main_lease_held',
+          { lease: view },
+        )
+      }
+      const tookOver = active && lease!.sessionId !== sessionId && options.force === true
+      const expiredTakeover = !active && !!lease && lease.sessionId !== sessionId
+      const renewed = active && lease!.sessionId === sessionId
+      const next: MainLease = {
+        sessionId,
+        deviceId,
+        ...(deviceName ? { deviceName } : {}),
+        // #70 N6：force 接管 = 新的持有者，acquiredAt 刷新为接管时刻；只有同一会话续期才保留原值。
+        acquiredAt: renewed ? lease!.acquiredAt : now,
+        heartbeatAt: now,
+        ttlMs: options.ttlMs ?? lease?.ttlMs ?? WorkbenchService.MAIN_LEASE_TTL_MS,
+      }
+      if (tookOver || expiredTakeover) {
+        const prev = lease!
+        this.pushActivity(state, {
+          projectId,
+          type: 'main_lease_takeover',
+          actor: 'main',
+          actorDeviceId: deviceId,
+          ...(deviceName ? { actorDeviceName: deviceName } : {}),
+          actorSessionId: sessionId,
+          text: tookOver
+            ? `main 租约强制接管：${prev.deviceName ?? prev.deviceId}（会话 ${prev.sessionId.slice(0, 8)}）→ ${deviceName ?? deviceId}（会话 ${sessionId.slice(0, 8)}）；reason=force`
+            : `main 租约过期接管：${prev.deviceName ?? prev.deviceId}（会话 ${prev.sessionId.slice(0, 8)}）→ ${deviceName ?? deviceId}（会话 ${sessionId.slice(0, 8)}）；reason=expired`,
+        })
+        if (tookOver) {
+          this.pushInbox(state, {
+            type: 'agent_message',
+            projectId,
+            actor: 'host',
+            kind: 'info',
+            title: `main 租约已被 ${deviceName ?? deviceId.slice(0, 8)} 接管`.slice(0, 40),
+            detail:
+              `项目 main 租约已被 ${deviceName ?? deviceId}（会话 ${sessionId.slice(0, 8)}）force 接管；` +
+              `原持有设备 ${prev.deviceName ?? prev.deviceId}（会话 ${prev.sessionId.slice(0, 8)}）。如需继续指挥请重新 claim。`,
+          })
+        }
+      }
+      current.mainLease = next
+      // #77 R2-1 / R2-2（合入 main 后保留）：main 实际变更写项目级 main 活动；替换已有 main 发 main_changed 收件箱。
+      const previousMain = current.mainSessionId
+      if (previousMain !== sessionId) {
+        this.recordMainSessionChange(state, current, previousMain, sessionId)
+      }
+      // mainSessionId 保留为派生只读镜像（旧代码 / 旧数据仍读它）。
+      current.mainSessionId = sessionId
+      out = { project: current, lease: next, tookOver, renewed }
+    })
+    return out
   }
 
   /**
@@ -7354,41 +8313,91 @@ export class WorkbenchService {
   /**
    * 把某个会话登记为项目的 main 会话（项目协调者）。
    *
-   * M-S1：默认只接受「当前已经是这个项目的 main 会话」（幂等）；把新会话登记为 main
-   * 必须由宿主显式授权（面板的 session.claimMain 命令传 hostAuthorized: true）。
+   * M-S1（#23，已合入 main）：默认只接受「当前已经是这个项目的 main 会话」（幂等）；把新会话登记为 main
+   * 必须由宿主显式授权（options.hostAuthorized = true，仅面板 session.claimMain / 宿主命令）。
    * 这样 store 里没有记录的派发中子代理 / 嵌套子代理无法用 alflow_claim_main 自封 main。
+   *
+   * #70 A：登记成功同时写 main 租约（mainSessionId 仍是旧代码 / 旧数据的读取入口）。宿主显式换 main
+   * （hostAuthorized 且不是当前 main）语义 = 显式接管：走 force，写 main_lease_takeover 活动并通知旧持有者。
    */
   async setMainSession(
     projectId: string,
     sessionId: string,
-    options: { hostAuthorized?: boolean } = {},
+    options: { hostAuthorized?: boolean; deviceId?: string; deviceName?: string } = {},
   ): Promise<Project> {
     if (!sessionId) throw new ServiceError('sessionId 不能为空。')
-    let project!: Project
+    const { state } = await this.store.snapshot()
+    const current = state.projects.find((p) => p.id === projectId)
+    if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
+    this.assertNotSubagentSession(state, sessionId)
+    const alreadyMain = current.mainSessionId === sessionId
+    if (!alreadyMain && !options.hostAuthorized) {
+      throw new ServiceError(
+        '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记。',
+        403,
+        'main_session_unauthorized',
+      )
+    }
+    const claimed = await this.claimMain(projectId, sessionId, {
+      hostAuthorized: true,
+      // 宿主显式换 main = 显式接管；已经是 main 的幂等确认默认不 force（租约若被他人持有 → main_lease_held）。
+      ...(!alreadyMain && options.hostAuthorized ? { force: true } : {}),
+      ...(options.deviceId ? { deviceId: options.deviceId } : {}),
+      ...(options.deviceName ? { deviceName: options.deviceName } : {}),
+    })
+    return claimed.project
+  }
+
+  /** #70 A：租约持有者主动让出。非持有者 → main_lease_not_holder。 */
+  async releaseMain(projectId: string, sessionId: string): Promise<{ project: Project; released: boolean }> {
+    let out!: { project: Project; released: boolean }
     await this.store.update((state) => {
       const current = state.projects.find((p) => p.id === projectId)
       if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      // 子代理会话（「打开会话」后主视图切到它）不能登记成项目 main：它是某个节点的一轮，不是编排会话。
-      const isChild = state.tickets.some((t) =>
-        [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
-      )
-      if (isChild) throw new ServiceError('这是节点子代理的会话，不能登记为项目 main。', 422, 'subagent_session')
-      // 已经是这个项目的 main → 幂等成功（不需要宿主再授权）。
-      if (current.mainSessionId === sessionId) {
-        project = current
-        return
+      const lease = current.mainLease
+      if (!lease || lease.sessionId !== sessionId) {
+        throw new ServiceError('当前会话不是该项目 main 租约持有者，不能释放。', 409, 'main_lease_not_holder')
       }
-      if (!options.hostAuthorized) {
-        throw new ServiceError(
-          '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记。',
-          403,
-          'main_session_unauthorized',
-        )
-      }
-      current.mainSessionId = sessionId
-      project = current
+      this.pushActivity(state, {
+        projectId,
+        type: 'main_lease_release',
+        actor: 'main',
+        actorDeviceId: lease.deviceId,
+        ...(lease.deviceName ? { actorDeviceName: lease.deviceName } : {}),
+        actorSessionId: sessionId,
+        text: `main 租约主动让出：${lease.deviceName ?? lease.deviceId}（会话 ${sessionId.slice(0, 8)}）`,
+      })
+      delete current.mainLease
+      if (current.mainSessionId === sessionId) delete current.mainSessionId
+      out = { project: current, released: true }
     })
-    return project
+    return out
+  }
+
+  /**
+   * #70 A：心跳续租。仅当本会话仍是有效租约持有者、且距上次心跳超过节流窗口时写盘。
+   * 宿主在 alflow 工具调用 / list_projects 时调用（无需定时器）。
+   */
+  async touchMainLease(sessionId: string): Promise<boolean> {
+    if (!sessionId) return false
+    const now = this.now()
+    const { state } = await this.store.snapshot()
+    const due = state.projects.some((project) => {
+      const lease = project.mainLease
+      if (!lease || lease.sessionId !== sessionId) return false
+      if (now - lease.heartbeatAt >= lease.ttlMs) return false
+      return now - lease.heartbeatAt >= WorkbenchService.MAIN_LEASE_HEARTBEAT_THROTTLE_MS
+    })
+    if (!due) return false
+    await this.store.update((next) => {
+      for (const project of next.projects) {
+        const lease = project.mainLease
+        if (!lease || lease.sessionId !== sessionId) continue
+        if (now - lease.heartbeatAt >= lease.ttlMs) continue
+        lease.heartbeatAt = now
+      }
+    })
+    return true
   }
 
   /** 编辑任务基本信息（不走状态机）。 */
@@ -7550,6 +8559,16 @@ export class WorkbenchService {
       if (!parent) throw new ServiceError('父任务不存在。', 404, 'parent_not_found')
       if (parent.archived) throw new ServiceError('父任务已归档，不能把任务挂到它下面。', 422, 'parent_archived')
       if (isFinalStatus(parent.status)) throw new ServiceError('父任务已经结束，不能再把任务挂到它下面。', 422, 'parent_finished')
+      // #70 M3-B：发版票（release.plan 主锚 / release-flow / 带审批门禁的 release 模板）不能挂成子任务——
+      // 子任务语义会解除「发版票单独走完审批 / 指纹闭环」的约束，等于用 set_ticket_parent 关掉审批锚。
+      // 解除父子关系不受限（不会削弱已存在的发版票保障）。
+      if (ticketRequiresReleaseApproval(current, state.workflows)) {
+        throw new ServiceError(
+          '发版票不能挂成子任务（会解除发布审批 / 发布产物指纹约束）；请保持顶层任务，或对普通任务改父子关系。',
+          422,
+          'release_ticket_parent_forbidden',
+        )
+      }
       if (isDeliveryNode(parent, parent.status)) {
         throw new ServiceError('父任务已进入交付阶段（待用户验收 / 合并 / 发版），不能再挂子任务；如需补充请先打回。', 422, 'parent_in_delivery')
       }
@@ -7758,9 +8777,28 @@ export class WorkbenchService {
       overrideBypassed.push(code)
       return true
     }
+    // #70 N1：artifactSha256 必须是 64 位十六进制（大小写不敏感，落盘统一小写）；格式不对直接 422。
+    const rawArtifactSha256 = String(options.artifactSha256 ?? '').trim()
+    const artifactSha256 = rawArtifactSha256.toLowerCase()
+    if (rawArtifactSha256 && !/^[0-9a-f]{64}$/.test(artifactSha256)) {
+      throw new ServiceError('artifactSha256 必须是 64 位十六进制 SHA-256（纯 64 位 hex，不含 0x 前缀）。', 422, 'artifact_sha256_invalid')
+    }
     // 正常交付的部署必须走关键 deploy 节点；recordDeploy 只留给 hotfix/收编。
     const { state } = await this.store.snapshot()
     const deployTicket = this.getTicket(state, ticketId)
+    // #70 C（v3.2）：审批是部署的前置事实（security r3 / code-review r7 的 M2 修复）——
+    // 发版票（锚：release.plan / 发版身份）必须已有与当前 release.plan 匹配的 approved release.approval；
+    // 普通 main override 不得绕过此闸门，失败时不写 deployed*/活动/不追发版记录/不自动推进。
+    // v3.7（M9）：部署事实闸门 = 现行发版审批判据 +「曾在带门禁快照、现已无门禁」的单调标记；
+    // 后者不进入 moveTicket / done 的判据（普通流程 done 不误伤）。
+    const releaseGovernedForDeploy = ticketRequiresReleaseApprovalForDeploy(deployTicket, state.workflows)
+    if (releaseGovernedForDeploy && !hasMatchingApprovedReleaseApproval(deployTicket)) {
+      throw new ServiceError(
+        '正式发布计划还没有得到用户批准（或 release.approval 与当前 release.plan 不匹配），不能记录上线；请先在审批节点完成发布审批（工作台用户批准，或 main 租约持有者用 alflow_move_ticket + overrideReason + userQuote 代批），再 alflow_record_deploy。',
+        403,
+        'release_approval_required',
+      )
+    }
     const deployStep = deployTicket.workflowSteps.find((s) => s.critical && s.evidence === 'deploy')
     if (deployStep) {
       const ref = deployTicket.nodeSessions?.[stepIdOf(deployStep)]
@@ -7790,6 +8828,30 @@ export class WorkbenchService {
       }
     }
     const resolved = onMain.resolvedCommit ?? rev
+    // #70 D1（v3.2）：发版票（锚：release.plan / 发版身份，不再只看 workflowId）的 rev 必须等于
+    // 发布准备登记的 release.plan.commit（可 override 留痕）。迁出到别的流程后仍生效（M2-B）。
+    const planCommit = deployTicket.release?.plan?.commit
+    if (releaseGovernedForDeploy && planCommit && resolved !== planCommit) {
+      if (!allowOverride('deploy_commit_mismatch')) {
+        throw new ServiceError(
+          `实际部署 commit 与发布准备登记不一致（登记 ${planCommit.slice(0, 12)}，实际 ${resolved.slice(0, 12)}）；` +
+            '请重新走发布准备，或填写 overrideReason 显式登记差异。',
+          422,
+          'deploy_commit_mismatch',
+        )
+      }
+    }
+    // #70 N1（v3.2）：发版票必须登记实际部署产物指纹（缺失也须显式 override 留痕）；锚同上。
+    if (releaseGovernedForDeploy && !artifactSha256) {
+      if (!allowOverride('artifact_sha256_required')) {
+        throw new ServiceError(
+          '发版票的 recordDeploy 必须提供实际部署产物 SHA-256（artifactSha256，64 位 hex），用于 production-smoke 的指纹闭环校验；' +
+            '确实无法取得时请填写 overrideReason 显式登记差异。',
+          422,
+          'artifact_sha256_required',
+        )
+      }
+    }
     if (deployTicket.worktree?.branch) {
       const branchHead = await runGit(project.repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${deployTicket.worktree.branch}`]).catch(() => undefined)
       if (branchHead) {
@@ -7810,10 +8872,20 @@ export class WorkbenchService {
     let ticket!: Ticket
     await this.store.update((state) => {
       const current = this.getTicket(state, ticketId)
+      // #70 C（v3.2）：最终落盘前再复查一次审批仍与当前 plan 匹配（防 TOCTOU / 并发重写 approval）。
+      // v3.7（M9）：同一事务内复查也走部署事实闸门（含 releaseGateSeen 兜底）。
+      if (ticketRequiresReleaseApprovalForDeploy(current, state.workflows) && !hasMatchingApprovedReleaseApproval(current)) {
+        throw new ServiceError(
+          '正式发布计划还没有得到用户批准（或 release.approval 在落盘前已失效），不能记录上线。',
+          403,
+          'release_approval_required',
+        )
+      }
       const override = overrideAudit(mainOverrideReason, overrideBypassed)
       current.deployedAt = this.now()
       current.deployedRev = resolved
       current.deployedBranch = trunk
+      if (artifactSha256) current.deployedArtifactSha256 = artifactSha256
       current.updatedAt = this.now()
       this.pushActivity(state, {
         ticketId,
@@ -7823,6 +8895,7 @@ export class WorkbenchService {
           `上线记录（${actor === 'main' ? 'main 直接执行' : actor}）：` +
           `rev=${resolved} branch=${trunk} ancestorOf=${onMain.mainRef ?? trunk}` +
           (options.artifactMd5 ? ` md5=${options.artifactMd5}` : '') +
+          (artifactSha256 ? ` sha256=${artifactSha256}` : '') +
           (options.environment ? ` env=${options.environment}` : '') +
           `；${text}` +
           (override ? `（main 授权覆盖：${override.reason}；绕过：${override.bypassed.join('、') || '无'}）` : ''),
@@ -7830,6 +8903,8 @@ export class WorkbenchService {
       })
       ticket = current
     })
+    // #70 D2：发版记录文档存在时追加「实际部署」行；不存在不创建（文档在主仓 / 票可能在子仓，避免写错地方）。
+    if (artifactSha256) await this.appendReleaseDeployRecord(ticket, project, resolved, artifactSha256)
     // #72：release-flow 的 production-deploy 记完部署就自动推进到 production-smoke 并派发 tester。
     // 其它流程 / 节点（以及非 production-deploy 的 record_deploy）行为不变：不产生 autoAdvance 回执。
     if (ticket.workflowId === 'release-flow' && ticket.status === 'production-deploy') {
@@ -7956,6 +9031,51 @@ export class WorkbenchService {
       entry.ticketId === ticketId && entry.nodeId === nodeId
       && (entry.kind === 'dispatch' || entry.kind === 'recover')
       && isActiveObligation(entry))
+  }
+
+  /** #70 D2：把实际部署 commit + 产物 SHA-256 追加进 docs/releases/<version>.md 的「上线执行记录」段落。 */
+  private async appendReleaseDeployRecord(
+    ticket: Ticket,
+    project: Project,
+    rev: string,
+    sha256: string,
+  ): Promise<void> {
+    // #70 M1（代码审查 r5）：record_deploy 发生在 production-deploy 节点，此时 releaseRecord / completion 都还不存在
+    //（两者只能迁 done 时写入）。版本号改用 expectedReleaseVersion：completion → releaseRecord → 标题 / 描述里的版本号（含 site- 前缀）。
+    const version = expectedReleaseVersion(ticket)
+    if (!version || !project.repoPath) return
+    const safe = String(version).replace(/[^\w.+-]/g, '_').slice(0, 120)
+    if (!safe) return
+    const file = join(project.repoPath, 'docs', 'releases', `${safe}.md`)
+    const marker = `- 实际部署：${rev} · 产物 SHA-256：${sha256}`
+    let content: string
+    try {
+      content = await readFile(file, 'utf8')
+    } catch {
+      return
+    }
+    if (content.includes(marker)) return
+    const line = `${marker} · ${new Date(this.now()).toISOString()}`
+    const heading = '## 上线执行记录'
+    const at = content.indexOf(heading)
+    let next: string
+    if (at >= 0) {
+      const lineEnd = content.indexOf('\n', at)
+      if (lineEnd < 0) next = `${content}\n${line}\n`
+      else {
+        // 跳过标题后的一个空行，把新行放到段落开头。
+        let insertAt = lineEnd + 1
+        if (content.slice(insertAt, insertAt + 1) === '\n') insertAt += 1
+        next = `${content.slice(0, insertAt)}${line}\n${content.slice(insertAt)}`
+      }
+    } else {
+      next = content.endsWith('\n') ? `${content}${line}\n` : `${content}\n${line}\n`
+    }
+    try {
+      await writeFile(file, next, 'utf8')
+    } catch {
+      // 文档追加是 best-effort：写不进去不影响已经落盘的上线记录。
+    }
   }
 
   /** 记录某个节点的子代理引用（M4 用）。 */
@@ -8185,6 +9305,7 @@ export class WorkbenchService {
     let backfilled = 0
     let read = 0
     const changes: Array<{ id: string; projectId?: string; read: boolean }> = []
+    const localOnlyReads = new Set<string>()
     for (const e of state.inbox ?? []) {
       const t = e.ticketId ? byTicket.get(e.ticketId) : undefined
       let projectId = e.projectId
@@ -8196,9 +9317,15 @@ export class WorkbenchService {
       const orphan = !!e.ticketId && !t
       const expired = now - e.createdAt > 7 * 86_400_000 && e.type !== 'user_action_required'
       // M31：停滞通道已删除，历史未读的 task_stuck / task_timeout 不再有行动价值，迁移时清掉。
-      const superseded = e.type === 'task_stuck' || e.type === 'task_timeout'
+      // #103：带 degradedFrom 的 task_stuck 是「未知类型退化」而来（如旧插件收到的 main_changed），不再因 superseded
+      // 自动标已读——否则会把安全提醒静默吞掉；归档项目 / 孤儿 / 过期仍照常标已读，避免未读永久堆积。
+      const superseded = (e.type === 'task_stuck' || e.type === 'task_timeout') && !e.degradedFrom
       const markRead = !e.read && (projectArchived || orphan || expired || superseded)
       if (markRead) read++
+      // #103 升级过渡：旧插件（pre-#77）落库的 task_stuck / task_timeout 没有 degradedFrom，无法与真正的历史停滞提醒区分。
+      // 只按 superseded 规则标已读的这类提醒在本机清掉未读，但不上云（不改归档 / 孤儿 / 过期三条规则的传播），
+      // 否则旧插件升级到新版本后启动迁移会把云端 main_changed 标成已读、再次导致全设备已读。
+      if (markRead && superseded && !projectArchived && !orphan && !expired) localOnlyReads.add(e.id)
       if (projectId !== e.projectId || markRead) changes.push({ id: e.id, ...(projectId ? { projectId } : {}), read: markRead || e.read })
     }
     if (!changes.length) return { backfilled, read }
@@ -8209,7 +9336,7 @@ export class WorkbenchService {
         if (c.projectId) e.projectId = c.projectId
         e.read = c.read
       }
-    })
+    }, localOnlyReads.size ? { localOnlyInboxReadIds: localOnlyReads } : undefined)
     return { backfilled, read }
   }
 
@@ -10168,6 +11295,43 @@ export class WorkbenchService {
     state.inbox.push(full)
     if (state.inbox.length > INBOX_MAX) state.inbox = state.inbox.slice(-INBOX_MAX)
     return full
+  }
+
+  /**
+   * #77 R2-1 / R2-2：main 实际变更 → 1 条项目级活动（type main）；仅替换已有 main 时发项目级收件箱
+   * main_changed。同项目 30 分钟窗口内已有 main_changed（不论已读）→ 不新增，只把 detail 改为最新一次
+   * 变更并置回未读，createdAt 保持首次时间。按 type + projectId + 时间窗口找，不用 dedupeKey
+   * （非 user_action_required 的 dedupeKey 不在 sanitizeStore 白名单，重启即丢）。
+   */
+  private recordMainSessionChange(
+    state: Store,
+    project: Project,
+    previous: string | undefined,
+    next: string,
+  ): void {
+    const from = previous ? shortSessionId(previous) : '无'
+    const to = shortSessionId(next)
+    this.pushActivity(state, {
+      projectId: project.id,
+      type: 'main',
+      actor: 'user',
+      text: `项目「${project.name}」的 main 会话由 ${from} 变更为 ${to}（来源：工作台面板）`,
+    })
+    if (!previous) return
+    const now = this.now()
+    const detail = `项目「${project.name}」的 main 会话由 ${from} 变更为 ${to}。如果不是你的操作，请在面板里改回。`
+    state.inbox ??= []
+    const existing = [...state.inbox].reverse().find((event) =>
+      event.type === 'main_changed'
+      && event.projectId === project.id
+      && now - event.createdAt <= MAIN_CHANGED_DEDUPE_WINDOW_MS,
+    )
+    if (existing) {
+      existing.detail = detail
+      existing.read = false
+      return
+    }
+    this.pushInbox(state, { type: 'main_changed', projectId: project.id, actor: 'host', detail, createdAt: now })
   }
 
   /**
@@ -12646,6 +13810,8 @@ export class WorkbenchService {
       /** P1-4 main 代签：与 envelope.onBehalfOf / attestation 等价，工具层二选一传入。 */
       onBehalfOf?: { round: number }
       attestation?: string
+      /** #70 N1：main 显式 overrideReason（仅覆盖 production-smoke 指纹证据），落 result 活动 mainOverride.bypassed。 */
+      mainOverrideReason?: string
     } = {},
   ): Promise<{
     ticket: Ticket
@@ -12657,6 +13823,14 @@ export class WorkbenchService {
     settledAs?: 'superseded'
   }> {
     if (!envelope.summary?.trim()) throw new ServiceError('结果摘要不能为空。')
+    // #70 N1：指纹证据 override 只给 main（node 回写带 overrideReason → main_override_forbidden）。
+    const mainOverrideReason = normalizeMainOverrideReason(options.source === 'node' ? 'node' : 'main', options.mainOverrideReason)
+    const smokeOverrideBypassed: string[] = []
+    const allowSmokeOverride = (code: string): boolean => {
+      if (!mainOverrideReason) return false
+      smokeOverrideBypassed.push(code)
+      return true
+    }
     // 审查 F2：归档 / 已取代轮次的会话一律 round_superseded（不区分 source）；fallback 兜底不带 actor，不受影响。
     await this.assertActorRoundActive(options.actorSessionId)
     // #102 · A（PRD D1/D2c）：main 对「最新一轮已 superseded」的回写只补结算时间（finishedAt / settledAt），
@@ -12710,6 +13884,7 @@ export class WorkbenchService {
     // 部署节点回写通过前：有 git 仓库时必须验证实际部署的 rev 已在主干（origin/<main>）上。
     let verifiedDeployRev: string | undefined
     let verifiedDeployBranch: string | undefined
+    let verifiedDeploySha: string | undefined
     let functionalTestToWrite: Ticket['functionalTest']
     let stagingRegressionToWrite: Ticket['stagingRegression']
     if (envelope.status === 'completed' && (envelope.verdict === 'pass' || envelope.verdict === 'fail')) {
@@ -12753,6 +13928,40 @@ export class WorkbenchService {
       const current = this.getTicket(state, envelope.ticketId)
       const step = current.workflowSteps.find((s) => stepIdOf(s) === envelope.nodeId)
       const project = state.projects.find((p) => p.id === current.projectId)
+      // #70 N1（升级 D3）：production-smoke 通过必须带**实际**线上产物 SHA-256，且等于票上 deployedArtifactSha256。
+      // 只写 summary 里的 fingerprint:ok 不算数（声明式正则可被无脑满足）；不等 → fingerprint_mismatch。
+      // main 可用 overrideReason 显式覆盖（记 mainOverride.bypassed）。
+      if ((envelope.nodeId === 'production-smoke' || (step && stepIdOf(step) === 'production-smoke')) && envelope.verdict === 'pass') {
+        const rawSha = String(envelope.artifactSha256 ?? '').trim().toLowerCase()
+        const shaValid = /^[0-9a-f]{64}$/.test(rawSha)
+        const expected = String(current.deployedArtifactSha256 ?? '').trim().toLowerCase()
+        if (!shaValid) {
+          if (!allowSmokeOverride('fingerprint_evidence_required')) {
+            throw new ServiceError(
+              'production-smoke 通过必须带实际线上产物 SHA-256（artifactSha256，64 位十六进制）；只写 fingerprint:ok 不算。',
+              422,
+              'fingerprint_evidence_required',
+            )
+          }
+        } else if (!expected) {
+          if (!allowSmokeOverride('fingerprint_evidence_required')) {
+            throw new ServiceError(
+              '票上没有已登记的 deployedArtifactSha256（未用 alflow_record_deploy 登记实际部署产物指纹），不能声明 production-smoke 通过。',
+              422,
+              'fingerprint_evidence_required',
+            )
+          }
+        } else if (rawSha !== expected) {
+          if (!allowSmokeOverride('fingerprint_mismatch')) {
+            throw new ServiceError(
+              `线上产物指纹与发版记录登记不一致（登记 ${expected.slice(0, 12)}…，实测 ${rawSha.slice(0, 12)}…），不能判通过；` +
+                '请重新部署登记版本，或由 main 用 overrideReason 显式登记差异。',
+              422,
+              'fingerprint_mismatch',
+            )
+          }
+        }
+      }
       if (step?.requiresPreview && project?.repoPath) {
         const preview = current.env?.status === 'active' ? current.env.preview : undefined
         const head = current.worktree
@@ -12793,6 +14002,39 @@ export class WorkbenchService {
           }
         }
       }
+      // #70 M3-C（v3.2）：record_result 在 deploy 语义节点（evidence:'deploy' / deploymentScope）完成时也会写
+      // deployed* 部署事实，必须与 alflow_record_deploy 同一把尺子：审批锚 + D1（rev == plan.commit）+ D2（产物指纹）。
+      // 失败时不写 deployed* / 不追加发版记录；审批不可被普通 override 绕过，D1/D2 可被 main 的 overrideReason 显式覆盖留痕。
+      if (isDeployStep(step)) {
+        // v3.7（M9）：与 recordDeploy 同一把尺子 —— 含「曾在带门禁快照、现已无门禁」的单调标记。
+        const governedForDeploy = ticketRequiresReleaseApprovalForDeploy(current, state.workflows)
+        const rawArtifactSha256 = String(envelope.artifactSha256 ?? '').trim().toLowerCase()
+        if (rawArtifactSha256 && !/^[0-9a-f]{64}$/.test(rawArtifactSha256)) {
+          throw new ServiceError('artifactSha256 必须是 64 位十六进制 SHA-256（纯 64 位 hex，不含 0x 前缀）。', 422, 'artifact_sha256_invalid')
+        }
+        if (governedForDeploy) {
+          if (!hasMatchingApprovedReleaseApproval(current)) {
+            throw new ServiceError(
+              '正式发布计划还没有得到用户批准（或 release.approval 与当前 release.plan 不匹配），部署语义节点不能回写完成；' +
+                '请先完成发布审批，或改用 alflow_record_deploy 记录实际部署。',
+              403,
+              'release_approval_required',
+            )
+          }
+          if (!project?.repoPath) throw new ServiceError('项目还没有绑定仓库路径（repoPath）。', 422, 'repo_not_set')
+          if (!rawArtifactSha256) {
+            if (!allowSmokeOverride('artifact_sha256_required')) {
+              throw new ServiceError(
+                '发版票的部署语义节点回写必须提供实际部署产物 SHA-256（artifactSha256，64 位 hex），用于 production-smoke 的指纹闭环校验；' +
+                  '确实无法取得时请由 main 填写 overrideReason 显式登记差异。',
+                422,
+                'artifact_sha256_required',
+              )
+            }
+          }
+        }
+        verifiedDeploySha = rawArtifactSha256 || undefined
+      }
       if (isDeployStep(step) && project?.repoPath) {
         const deployRev = envelope.rev?.trim()
         if (!deployRev) {
@@ -12821,6 +14063,18 @@ export class WorkbenchService {
         }
         verifiedDeployRev = onMain.resolvedCommit ?? deployRev
         verifiedDeployBranch = trunk
+        // #70 D1：发版票部署语义节点回写的 rev 必须等于发布准备登记的 release.plan.commit（可 override 留痕）。
+        const planCommit = current.release?.plan?.commit
+        if (ticketRequiresReleaseApprovalForDeploy(current, state.workflows) && planCommit && verifiedDeployRev !== planCommit) {
+          if (!allowSmokeOverride('deploy_commit_mismatch')) {
+            throw new ServiceError(
+              `实际部署 commit 与发布准备登记不一致（登记 ${planCommit.slice(0, 12)}，实际 ${verifiedDeployRev.slice(0, 12)}）；` +
+                '请重新走发布准备，或填写 overrideReason 显式登记差异。',
+              422,
+              'deploy_commit_mismatch',
+            )
+          }
+        }
       }
     }
     let ticket!: Ticket
@@ -12929,9 +14183,38 @@ export class WorkbenchService {
       if (declaredOutputs) ref.outputs = declaredOutputs
       else delete ref.outputs
       if (isDeployStep(step) && envelope.status === 'completed' && envelope.verdict !== 'fail') {
+        // #70 M3-C（v3.2）：事务内复查 —— 预检后若 approval 失效 / plan 被重新准备（或被并发改写），不能写部署事实。
+        // v3.7（M9）：事务内同样走部署事实闸门（含 releaseGateSeen 兜底）。
+        if (ticketRequiresReleaseApprovalForDeploy(current, state.workflows)) {
+          if (!hasMatchingApprovedReleaseApproval(current)) {
+            throw new ServiceError(
+              '正式发布计划还没有得到用户批准（或 release.approval 在落盘前已失效），部署语义节点不能回写完成。',
+              403,
+              'release_approval_required',
+            )
+          }
+          const txPlanCommit = current.release?.plan?.commit
+          const txDeployRev = verifiedDeployRev ?? envelope.rev?.trim()
+          if (txPlanCommit && txDeployRev && txDeployRev !== txPlanCommit && !mainOverrideReason) {
+            throw new ServiceError(
+              `实际部署 commit 与发布准备登记不一致（登记 ${txPlanCommit.slice(0, 12)}，实际 ${txDeployRev.slice(0, 12)}）；` +
+                '请重新走发布准备，或由 main 填写 overrideReason 显式登记差异。',
+              422,
+              'deploy_commit_mismatch',
+            )
+          }
+          if (!verifiedDeploySha && !mainOverrideReason) {
+            throw new ServiceError(
+              '发版票的部署语义节点回写必须提供实际部署产物 SHA-256（artifactSha256，64 位 hex）；确实无法取得时请由 main 填写 overrideReason 显式登记差异。',
+              422,
+              'artifact_sha256_required',
+            )
+          }
+        }
         current.deployedAt = this.now()
         if (verifiedDeployRev ?? envelope.rev) current.deployedRev = verifiedDeployRev ?? envelope.rev
         if (verifiedDeployBranch ?? envelope.branch) current.deployedBranch = verifiedDeployBranch ?? envelope.branch
+        if (verifiedDeploySha) current.deployedArtifactSha256 = verifiedDeploySha
       }
       // M31：结果到达 = 中断链结束，清掉自动续跑标记（不再触发 / 不再占计数）。
       delete ref.interruptedAt
@@ -12970,9 +14253,22 @@ export class WorkbenchService {
         text: `${options.source === 'fallback' ? '[兜底] ' : attested ? '[代签] ' : ''}[${envelope.status}${envelope.verdict ? `/${envelope.verdict}` : ''}] ${envelope.summary.slice(0, 300)}${functionalTestToWrite?.evidenceKind === 'alternative' ? '（替代证据）' : ''}`,
         ...(options.source === 'fallback' ? { source: 'fallback' as const } : {}),
         ...(declaredOutputs ? { outputs: declaredOutputs } : {}),
+        ...(mainOverrideReason && smokeOverrideBypassed.length
+          ? { mainOverride: overrideAudit(mainOverrideReason, smokeOverrideBypassed) }
+          : {}),
       })
       ticket = current
     })
+    // #70 D2（M3-C）：record_result 在部署语义节点写入部署事实时，与 record_deploy 同一把尺子 ——
+    // 带产物指纹时同样把实际部署 commit + SHA-256 追加进 docs/releases/<version>.md 的「上线执行记录」。
+    if (verifiedDeploySha && verifiedDeployRev && !skipped && !historical) {
+      const { state: afterResult } = await this.store.snapshot()
+      const fresh = this.getTicket(afterResult, envelope.ticketId)
+      const deployProject = afterResult.projects.find((p) => p.id === fresh.projectId)
+      if (deployProject?.repoPath && isDeployStep(findStep(fresh.workflowSteps, envelope.nodeId))) {
+        await this.appendReleaseDeployRecord(fresh, deployProject, verifiedDeployRev, verifiedDeploySha)
+      }
+    }
     // #30 R1 子任务终点：质量门禁通过且后面只剩交付节点 → 宿主直接收口为 done（不调任何工具），
     // 再对其父任务做一次 R3 自动推进评估（集成 + 质量验收）。
     if (!skipped && !historical && ticket.parentId && ticket.status === envelope.nodeId) {

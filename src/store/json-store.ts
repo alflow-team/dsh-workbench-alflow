@@ -74,7 +74,7 @@ export function emptyStore(): Store {
  * 允许出现在任务活动流里的类型。同步引擎按它判断远端事件的 kind 是否该转成活动：
  * inbox / inbox.read / execution.* 等非活动 kind 各自有处理器，未知 kind 忽略。
  */
-export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error'] as const
+export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'main_lease_takeover', 'main_lease_release', 'execution_device_transfer', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error', 'main'] as const
 type ActivityType = (typeof ACTIVITY_TYPES)[number]
 
 export function isActivityType(value: unknown): value is ActivityType {
@@ -330,6 +330,25 @@ export function normalizeTicketIntegration(raw: unknown): Ticket['integration'] 
   }
 }
 
+function normalizeMainLease(raw: unknown): Project['mainLease'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const o = raw as Record<string, unknown>
+  const sessionId = text(o.sessionId, 120)
+  const deviceId = text(o.deviceId, 120)
+  const acquiredAt = num(o.acquiredAt)
+  const heartbeatAt = num(o.heartbeatAt) || acquiredAt
+  const ttlMs = num(o.ttlMs) || 24 * 60 * 60 * 1000
+  if (!sessionId || !deviceId || !acquiredAt) return undefined
+  return {
+    sessionId,
+    deviceId,
+    ...(text(o.deviceName, 200) ? { deviceName: text(o.deviceName, 200) } : {}),
+    acquiredAt,
+    heartbeatAt,
+    ttlMs,
+  }
+}
+
 function normalizeAcceptance(raw: unknown): Ticket['acceptance'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
@@ -406,6 +425,11 @@ function normalizeRelease(raw: unknown): Ticket['release'] {
         ...(overrideReason ? { overrideReason } : {}),
         decidedAt: num(a.decidedAt) || Date.now(),
         ...(text(a.note, 2000) ? { note: text(a.note, 2000) } : {}),
+        // #70 C：审批来源 / 用户原话 / 落审批的会话与设备（全部可选，老票反序列化不受影响）。
+        ...(a.via === 'workbench' || a.via === 'chat' ? { via: a.via as 'workbench' | 'chat' } : {}),
+        ...(text(a.quote, 500) ? { quote: text(a.quote, 500) } : {}),
+        ...(text(a.sessionId, 120) ? { sessionId: text(a.sessionId, 120) } : {}),
+        ...(text(a.deviceId, 120) ? { deviceId: text(a.deviceId, 120) } : {}),
       }
     }
   }
@@ -567,7 +591,14 @@ function normalizeProjectAutomations(raw: unknown): NonNullable<Project['automat
       if (!scheduleId) return null
       const workflowId = text(o.workflowId, 120)
       const title = text(o.title, 200)
-      return { scheduleId, ...(workflowId ? { workflowId } : {}), ...(title ? { title } : {}) }
+      // #77 / #69：自动化会话 id 必须落盘保留（sanitize 往返不丢），否则重载即丢身份判据。
+      const sessionId = text(o.sessionId, 128).trim()
+      return {
+        scheduleId,
+        ...(workflowId ? { workflowId } : {}),
+        ...(title ? { title } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }
     })
     .filter((item): item is NonNullable<typeof item> => item !== null)
 }
@@ -648,6 +679,7 @@ export function sanitizeStore(raw: unknown): Store {
         ...(normalizeProjectAutomations(o?.automations).length
           ? { automations: normalizeProjectAutomations(o?.automations) }
           : {}),
+        ...(normalizeMainLease(o?.mainLease) ? { mainLease: normalizeMainLease(o?.mainLease)! } : {}),
         mainSessionId: text(o?.mainSessionId, 120) || undefined,
         setupCommands: list(o?.setupCommands).map((c) => text(c, 500)).filter(Boolean),
         ...(o?.envTemplate !== undefined ? { envTemplate: parseEnvTemplate(o.envTemplate).template } : {}),
@@ -688,6 +720,10 @@ export function sanitizeStore(raw: unknown): Store {
           : {}),
         // L-S6：显式发版票标记（只由流程 kind='release' 快照写入）；白名单漏掉会落盘即丢。
         ...(o?.releaseTicket === true ? { releaseTicket: true } : {}),
+        // #70 v3.5：票级持久化发版审批意图（单调置位，白名单漏掉会落盘 / 重启即丢锚）。
+        ...(o?.releaseApprovalRequired === true ? { releaseApprovalRequired: true } : {}),
+        // #70 v3.7（M9）：曾在带 release 审批门禁快照里的单调标记（白名单漏掉会落盘 / 重启即丢锚）。
+        ...(o?.releaseGateSeen === true ? { releaseGateSeen: true } : {}),
         ...(normalizeTicketCompletion(o?.completion) ? { completion: normalizeTicketCompletion(o?.completion)! } : {}),
         ...(normalizeTicketReleaseRecord(o?.releaseRecord) ? { releaseRecord: normalizeTicketReleaseRecord(o?.releaseRecord)! } : {}),
         ...(normalizeTicketReleaseRecords(o?.releaseRecords) ? { releaseRecords: normalizeTicketReleaseRecords(o?.releaseRecords)! } : {}),
@@ -711,6 +747,7 @@ export function sanitizeStore(raw: unknown): Store {
         deployedAt: num(o?.deployedAt) || undefined,
         deployedRev: text(o?.deployedRev, 120) || undefined,
         deployedBranch: text(o?.deployedBranch, 200) || undefined,
+        deployedArtifactSha256: text(o?.deployedArtifactSha256, 128) || undefined,
         nodeSessions: (o?.nodeSessions && typeof o.nodeSessions === 'object' ? o.nodeSessions : {}) as Ticket['nodeSessions'],
         nodeHistory: (Array.isArray(o?.nodeHistory) ? o.nodeHistory : undefined) as Ticket['nodeHistory'],
         legacyStepLabels:
@@ -864,11 +901,18 @@ export function sanitizeStore(raw: unknown): Store {
       const projectId = text(o?.projectId, 120)
       if (!ticketId && !projectId) return null
       const type = text(o?.type, 40)
-      const inboxType: InboxType = (
-        ['task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message'] as const
-      ).includes(type as InboxType)
-        ? (type as InboxType)
-        : 'task_stuck'
+      const knownInboxTypes = [
+        'task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message', 'main_changed',
+      ] as const
+      const isKnownType = knownInboxTypes.includes(type as InboxType)
+      const inboxType: InboxType = isKnownType ? (type as InboxType) : 'task_stuck'
+      // #103：未知类型退化成 task_stuck 时保留来源类型（≤40），供 migrateInbox 识别「退化事件」；
+      // 退化事件再次 sanitize（已是 task_stuck）必须保留来源标记；其它已知类型不带该字段。
+      const degradedFrom = !isKnownType
+        ? type || undefined
+        : inboxType === 'task_stuck'
+          ? text(o?.degradedFrom, 40) || undefined
+          : undefined
       // M30：title / kind / nodeId 只属于 agent_message；其它类型即使档里有也剔除（旧档没有这些字段时保持 undefined，不补默认标题）。
       const isMessage = inboxType === 'agent_message'
       const isAttention = inboxType === 'user_action_required'
@@ -882,6 +926,7 @@ export function sanitizeStore(raw: unknown): Store {
       return {
         id: text(o?.id, 120) || randomUUID(),
         type: inboxType,
+        ...(degradedFrom ? { degradedFrom } : {}),
         ...(ticketId ? { ticketId, ticketNumber: num(o?.ticketNumber) } : {}),
         ...(projectId ? { projectId } : {}),
         actor: text(o?.actor, 200) || 'host',
@@ -1009,6 +1054,12 @@ export interface StoreChange {
   action: 'upsert' | 'delete'
   before?: unknown
   after?: unknown
+  /**
+   * #103：本次收件箱「未读 → 已读」只落本机，不进入同步引擎的已读待发队列（不上云）。
+   * 仅 migrateInbox 清理无法区分来源的历史停滞提醒（superseded）时标记；用户显式标已读与
+   * 归档 / 孤儿 / 过期迁移不标记，仍按原语义传播。
+   */
+  localOnlyInboxRead?: boolean
 }
 
 export interface StoreUpdateOptions {
@@ -1017,6 +1068,11 @@ export interface StoreUpdateOptions {
   operationId?: string
   /** 周期对账可先检查是否真的写入；返回 false 时不递增 revision、不落盘、不通知。 */
   shouldCommit?: (result: unknown) => boolean
+  /**
+   * #103：这些收件箱事件在本次写入里的「未读 → 已读」只落本机、不上云（变更上会带
+   * localOnlyInboxRead）。migrateInbox 用它静默清理旧版本遗留的 task_stuck / task_timeout。
+   */
+  localOnlyInboxReadIds?: ReadonlySet<string>
 }
 
 export interface JsonStore {
@@ -1675,6 +1731,13 @@ export function createStore(root: string): JsonStore {
         cache = next
         if (options.source !== 'remote' && listeners.size) {
           const changes = diffStore(current.state, next.state)
+          if (options.localOnlyInboxReadIds?.size) {
+            for (const change of changes) {
+              if (change.entityType === 'inbox' && options.localOnlyInboxReadIds.has(change.entityId)) {
+                change.localOnlyInboxRead = true
+              }
+            }
+          }
           if (changes.length) {
             for (const listener of listeners) {
               try {

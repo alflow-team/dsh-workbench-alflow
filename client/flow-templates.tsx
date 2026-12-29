@@ -152,6 +152,23 @@ export function projectWorkflowsInput(
   }
 }
 
+/**
+ * 保存模板前的自动登记（#24 R3-M1）：workflow.edit 走归属校验，模板必须登记在调用方所属项目；
+ * 新建 / 导入时没勾登记、或切换器里选了未登记到当前项目的模板，直接保存必然 403
+ * workflow_caller_project_mismatch。保存前若还没登记到当前项目，返回要先执行的 project.workflows 入参
+ * （只追加，不改默认流程）；已登记 / 没有当前项目 → null（不产生写入，交给服务端照旧校验）。
+ */
+export function templateAutoRegisterInput(
+  project: FlowTemplateScope | undefined,
+  workflows: WorkflowDef[],
+  templateId: string,
+): ProjectWorkflowsInput | null {
+  if (!project?.id || !templateId) return null
+  const registered = projectWorkflowIds(project, workflows)
+  if (registered.includes(templateId)) return null
+  return { projectId: project.id, workflowIds: [...new Set([...registered, templateId])] }
+}
+
 const field: CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }
 const fieldLabel: CSSProperties = { color: 'var(--af-text-2)' }
 const control: CSSProperties = {
@@ -273,7 +290,7 @@ export function TemplateRegisterChecks(props: {
   )
 }
 
-/** 「新建模板」弹窗：名称 / 描述 / 起点（从零开始 | 复制当前模板）+ 两个登记勾选。 */
+/** 「新建模板」弹窗：名称 / 描述 / 起点（从零开始 | 复制当前模板）+ 两个登记勾选（有当前项目时默认登记）。 */
 export function NewTemplateDialog(props: {
   /** 「复制当前模板」的来源：流程页当前显示的那套已保存模板；没有就不提供复制。 */
   source?: WorkflowDef
@@ -287,7 +304,8 @@ export function NewTemplateDialog(props: {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [start, setStart] = useState<NewTemplateStart>('blank')
-  const [choice, setChoice] = useState<TemplateRegisterChoice>({ register: false, setDefault: false })
+  // R3-M1：新建后切到新模板编辑要能保存——有当前项目时默认登记到项目（与导入弹窗默认一致）。
+  const [choice, setChoice] = useState<TemplateRegisterChoice>({ register: canRegister, setDefault: false })
   const canCopy = !!source
   const submit = () => {
     if (!name.trim() || busy) return

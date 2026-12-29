@@ -43,6 +43,16 @@ export interface TransitionRequest {
   /** 正式发布审批专用；只由 decideReleaseApproval 写入。 */
   releaseDecision?: { note?: string }
   /**
+   * #70 C2：main 代表用户在对话里批准发布时，必须逐字引用用户原话（≤500 字）。
+   * 只在离开 approvalBy=user 的 release-approval 节点时使用；缺了 → user_quote_required。
+   */
+  userQuote?: string
+  /**
+   * #70 C/E：调用方设备 id（工具层透传）——落 release.approval.deviceId 与 transition 的 actorDeviceId；
+   * 不传时用 service 级 resolver（宿主注入的本机设备）。v3 起不再用于执行设备写守卫。
+   */
+  localDeviceId?: string
+  /**
    * main 对工作流策略的显式覆盖理由。只允许 actor=main，
    * Service 会校验长度并把理由及绕过的门禁写入审计活动。
    */

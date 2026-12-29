@@ -201,6 +201,24 @@ export function scanForbiddenKeys(value: unknown, path: string, bag: ProblemBag,
   }
 }
 
+/**
+ * 落盘 / 同步入站剔除禁止键（#24 R3-L1）：导入边界会拒绝，落盘 / 同步不拒绝但也不能把
+ * __proto__ / constructor / prototype 留在 store 里（后续若出现按键赋值就会变成原型污染面）。
+ * 顶层、steps / edges、未知字段以及任意嵌套的对象 / 数组都递归处理；不修改入参。
+ */
+export function stripForbiddenKeys(value: unknown, depth = 0): unknown {
+  if (depth > MAX_SCAN_DEPTH) return undefined
+  if (Array.isArray(value)) return value.map((item) => stripForbiddenKeys(item, depth + 1))
+  if (!isPlainObject(value)) return value
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_KEYS.has(key)) continue
+    const stripped = stripForbiddenKeys(value[key], depth + 1)
+    if (stripped !== undefined) out[key] = stripped
+  }
+  return out
+}
+
 export function checkString(field: string, value: unknown, max: number, bag: ProblemBag, audit = false): void {
   if (typeof value !== 'string') {
     bag.add(field, `必须是字符串（当前是${typeName(value)}）`)
@@ -312,9 +330,15 @@ export function pickWorkflowTopFields(raw: Record<string, unknown>): { def: Reco
  * 落盘 / 同步入站的 workflow 字段清洗（#24 安全整改 S-2）：与导入边界同一份字段规格，但这里只清洗、不拒绝
  * （落盘路径拒绝等于丢数据）。已知字段类型不对 → 删掉；审计字段（含 #24 S-3 追加的 assigneeRole / status）
  * 折叠控制字符；文本按同一上限截断。未知字段仍原样透传（自定义模板 / 历史数据依赖它），规模不在这里处理。
+ * R3-L1：导入边界禁止的键（__proto__ / constructor / prototype）在任意层级都被剔除，不随未知字段透传。
  */
 function sanitizeStoredFields(raw: Record<string, unknown>, specs: Record<string, FieldSpec>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...raw }
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key)) continue
+    const value = stripForbiddenKeys(raw[key])
+    if (value !== undefined) out[key] = value
+  }
   for (const [key, spec] of Object.entries(specs)) {
     if (!Object.hasOwn(out, key)) continue
     const value = out[key]

@@ -8,6 +8,7 @@ import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LA
 import { sortSubtasks, subtaskNodeLabel, subtaskRunBadge } from './subtask-list'
 import { EXEC_BADGE_STYLE } from './status-badge'
 import { SkipRemainingDialog } from './skip-dialog'
+import { pendingReplyHoverTitle, pendingReplyItems, sendPendingReply, type PendingReplyItem } from './pending-replies'
 import { EffectConfirmationPanel } from './runtime-banner'
 import { INBOX_BANNER_CLAMP, inboxBannerDetail, inboxBannerHeadline } from './inbox-labels'
 import { TicketEnvSection } from './env'
@@ -80,7 +81,7 @@ const EXEC_STYLE: Record<TicketExecutionKind, { color: string; bg: string; borde
 /** 一节：细分隔线 + 小标题（右侧可放该节的主操作）。
  *
  * `collapsible`：任务正文下面的横向折叠节（流转 / 环境 / 测试环境 / 合并），默认收起、点标题展开。 */
-function Section(props: { title: string; right?: React.ReactNode; children: React.ReactNode; collapsible?: boolean }) {
+function Section(props: { title: string; right?: React.ReactNode; children: React.ReactNode; collapsible?: boolean; titleStyle?: React.CSSProperties }) {
   if (props.collapsible) {
     return (
       <details style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 10, flex: '1 1 260px', minWidth: 240 }}>
@@ -95,7 +96,7 @@ function Section(props: { title: string; right?: React.ReactNode; children: Reac
   return (
     <section style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 12, marginTop: 12 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-        <span style={{ fontSize: 13, fontWeight: 600, opacity: 0.72 }}>{props.title}</span>
+        <span style={{ fontSize: 13, fontWeight: 600, opacity: 0.72, ...props.titleStyle }}>{props.title}</span>
         {props.right}
       </div>
       {props.children}
@@ -191,6 +192,175 @@ export function SubtaskList(props: {
           </button>
         )
       })}
+    </div>
+  )
+}
+
+/** #106 父任务「待你回复」卡片：可点击的 #N + 标题，沿用 onOpenTicket 打开子任务。 */
+export function PendingReplyOpenLink(props: { child: Ticket; onOpenTicket?: (id: string) => void }) {
+  const { child, onOpenTicket } = props
+  return (
+    <button
+      type="button"
+      data-pending-reply-open={child.id}
+      disabled={!onOpenTicket}
+      onClick={onOpenTicket ? () => onOpenTicket(child.id) : undefined}
+      title={`打开子任务 #${child.number}`}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'baseline',
+        flexWrap: 'wrap',
+        gap: '2px 6px',
+        minWidth: 0,
+        maxWidth: '100%',
+        padding: 0,
+        border: 0,
+        background: 'transparent',
+        color: 'inherit',
+        font: 'inherit',
+        textAlign: 'left',
+        cursor: onOpenTicket ? 'pointer' : 'default',
+      }}
+    >
+      <span style={{ color: 'var(--af-accent)', fontWeight: 600, whiteSpace: 'nowrap' }}>#{child.number}</span>
+      <span style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{child.title}</span>
+      <span style={{ color: 'var(--af-accent)', fontSize: 12, whiteSpace: 'nowrap' }}>查看子任务 →</span>
+    </button>
+  )
+}
+
+/** #106 父任务详情里单个子任务的待回复卡片：输入 / busy / error / notice 全按子任务 id 本地隔离。 */
+export function PendingReplyCard(props: {
+  item: PendingReplyItem
+  onOpenTicket?: (id: string) => void
+  onChanged: () => Promise<void>
+  deviceNames?: Record<string, string>
+}) {
+  const { item, onOpenTicket, onChanged, deviceNames } = props
+  const { child, messages } = item
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const busyRef = useRef(false)
+  const send = async () => {
+    const value = text.trim()
+    if (!value || busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const outcome = await sendPendingReply({
+        child,
+        text: value,
+        replyTo: item.replyTo,
+        send: (payload) => command(payload),
+        deviceNames,
+      })
+      if (!outcome.ok) {
+        setError(outcome.error)
+        return
+      }
+      setText('')
+      setNotice(outcome.notice)
+      await onChanged()
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+  return (
+    <div
+      data-pending-reply-card={child.id}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+        minWidth: 0,
+        padding: '8px 10px',
+        border: '1px solid var(--af-border-soft)',
+        borderRadius: 8,
+        background: 'var(--af-surface-2)',
+      }}
+    >
+      <PendingReplyOpenLink child={child} onOpenTicket={onOpenTicket} />
+      <div data-pending-reply-messages={child.id} style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+        {messages.map((message, index) => {
+          const muted = message.source === 'gate' || message.source === 'fallback'
+          return (
+            <div
+              key={`${message.source}-${index}`}
+              data-pending-reply-message={message.source}
+              style={{ fontSize: 13, lineHeight: 1.55, minWidth: 0, color: muted ? 'var(--af-text-2)' : undefined }}
+            >
+              {message.title && <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{message.title}</div>}
+              <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{message.text}</div>
+            </div>
+          )
+        })}
+      </div>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end', minWidth: 0 }}>
+        <textarea
+          data-pending-reply-input={child.id}
+          aria-label={`回复子任务 #${child.number}`}
+          placeholder={`回复子任务 #${child.number}…`}
+          value={text}
+          rows={1}
+          disabled={busy}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+            event.preventDefault()
+            void send()
+          }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            boxSizing: 'border-box',
+            padding: '5px 8px',
+            fontSize: 13,
+            lineHeight: '20px',
+            minHeight: 32,
+            resize: 'vertical',
+            border: '1px solid var(--af-border-soft)',
+            borderRadius: 8,
+            background: 'var(--af-surface)',
+            color: 'var(--af-text)',
+            fontFamily: 'inherit',
+            outline: 'none',
+          }}
+        />
+        <button
+          type="button"
+          data-pending-reply-send={child.id}
+          aria-label={`发送回复到子任务 #${child.number}`}
+          title="发送（Enter 发送，Shift+Enter 换行）"
+          disabled={busy || !text.trim()}
+          onClick={() => void send()}
+          style={{
+            ...btn,
+            flexShrink: 0,
+            background: 'var(--af-accent)',
+            border: '1px solid var(--af-accent)',
+            color: '#fff',
+            fontWeight: 600,
+            opacity: busy || !text.trim() ? 0.45 : 1,
+          }}
+        >
+          {busy ? '发送中…' : '发送'}
+        </button>
+      </div>
+      {error && (
+        <div role="alert" data-pending-reply-error={child.id} style={{ fontSize: 12, color: 'var(--af-danger)', overflowWrap: 'anywhere' }}>
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div role="status" data-pending-reply-notice={child.id} style={{ fontSize: 12, color: 'var(--af-text-2)', overflowWrap: 'anywhere' }}>
+          {notice}
+        </div>
+      )}
     </div>
   )
 }
@@ -546,6 +716,8 @@ export function Detail(props: {
   onError: (msg: string) => void
   /** M20：同项目的任务，用来找父任务 / 子任务。 */
   relatedTickets?: Ticket[]
+  /** #106：当前项目全量 inbox（含已读）；用于透传子任务的待回复消息。缺省 []。 */
+  relatedInbox?: InboxEvent[]
   /** M20：点父任务 / 子任务时打开对应详情。 */
   onOpenTicket?: (id: string) => void
   /** 这张票的 agent 留言（含已读），详情里按时间展示并支持逐条回复。 */
@@ -559,7 +731,7 @@ export function Detail(props: {
   /** 副作用确认成功后刷新运行账本与任务状态。 */
   onRuntimeChanged?: () => void
 }) {
-  const { ticket, project, workflows = [], roleLabel = {}, unreadInbox = [], ticketInbox = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, deviceNames = {}, localDeviceId, roundFocus, runtime = null, onRuntimeChanged } = props
+  const { ticket, project, workflows = [], roleLabel = {}, unreadInbox = [], ticketInbox = [], relatedInbox = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, deviceNames = {}, localDeviceId, roundFocus, runtime = null, onRuntimeChanged } = props
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState(ticket.title)
   const [description, setDescription] = useState(ticket.description)
@@ -1287,6 +1459,8 @@ export function Detail(props: {
   const parentTicket = ticket.parentId ? relatedTickets.find((t) => t.id === ticket.parentId) : undefined
   // #85：全部未归档子任务（不受列表页搜索词过滤），与状态标签 hover 共用同一排序。
   const childTickets = sortSubtasks(relatedTickets, ticket.id)
+  // #106：子任务待用户回复的消息（并集判定）——父任务详情直接展示正文 + 就地回复。
+  const pendingReplies = useMemo(() => pendingReplyItems(ticket, childTickets, relatedInbox), [ticket, childTickets, relatedInbox])
   const doneChildren = childTickets.filter((t) => t.status === 'done' || t.status === 'cancelled').length
   // #30：父任务子任务进度摘要（x/y 完成 · 分桶）与集成状态。
   const childrenProgress = childTickets.length ? childProgress(childTickets) : undefined
@@ -1405,6 +1579,19 @@ export function Detail(props: {
                   ? { text: '已结束', color: 'var(--af-ok)' }
                   : { text: '等待流转', color: 'var(--af-ok)' }
                 : { text: '未派发', color: 'rgba(127,127,127,0.7)' }
+  // #106 顶栏执行状态标签的原生 hover：有子任务等待回复时追加「#N 标题：消息摘要（共 N 条）」。
+  const execTitle = runningCount
+    ? '有子代理正在运行'
+    : stoppedCount
+      ? sessionBridge.readOnly
+        ? '有轮次的会话已经结束但还没有提交结果；当前任务仅支持查看和回复'
+        : '有轮次的会话已经结束但还没有提交结果，可在「任务轨迹」里标记结束'
+      : ticket.autoAdvance
+        ? '当前节点通过后已进入下一节点，等待 main 安排执行；超时只标记不通知'
+        : exec.text === '等待流转'
+          ? '这一轮已完成，任务还停在当前节点；可以由 main 流转，也可以在详情里手动操作'
+          : '当前没有子代理在运行'
+  const pendingReplyTitle = pendingReplyHoverTitle(pendingReplies)
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', containerType: 'inline-size' }}>
@@ -1438,19 +1625,7 @@ export function Detail(props: {
         {roundsLoaded && (
           <span
             style={{ fontSize: 11, color: exec.color, border: '1px solid currentColor', borderRadius: 6, padding: '1px 7px', whiteSpace: 'nowrap' }}
-            title={
-              runningCount
-                ? '有子代理正在运行'
-                : stoppedCount
-                  ? sessionBridge.readOnly
-                    ? '有轮次的会话已经结束但还没有提交结果；当前任务仅支持查看和回复'
-                    : '有轮次的会话已经结束但还没有提交结果，可在「任务轨迹」里标记结束'
-                  : ticket.autoAdvance
-                    ? '当前节点通过后已进入下一节点，等待 main 安排执行；超时只标记不通知'
-                  : exec.text === '等待流转'
-                    ? '这一轮已完成，任务还停在当前节点；可以由 main 流转，也可以在详情里手动操作'
-                    : '当前没有子代理在运行'
-            }
+            title={pendingReplyTitle ? `${execTitle}\n\n${pendingReplyTitle}` : execTitle}
           >
             {exec.text}
           </span>
@@ -1755,6 +1930,22 @@ export function Detail(props: {
             </div>
           )}
         </div>
+        {/* #106 子任务待回复透传：位于标题 / 描述之后、「子任务」小节之前；无待回复时不渲染任何 DOM。 */}
+        {pendingReplies.length > 0 && (
+          <Section title={`待你回复（${pendingReplies.length}）`} titleStyle={{ color: 'var(--af-warn)' }}>
+            <div data-pending-replies style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+              {pendingReplies.map((item) => (
+                <PendingReplyCard
+                  key={item.child.id}
+                  item={item}
+                  onOpenTicket={onOpenTicket}
+                  onChanged={onChanged}
+                  deviceNames={deviceNames}
+                />
+              ))}
+            </div>
+          </Section>
+        )}
         {childTickets.length > 0 && (
           <Section
             title="子任务"

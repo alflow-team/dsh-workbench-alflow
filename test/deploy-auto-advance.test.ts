@@ -80,6 +80,10 @@ const otherDeployFlow: WorkflowDef = {
 }
 
 const OVERRIDE = '用户已在会话中明确授权本版本直接进入发布审批并上线（测试用授权理由）'
+// #70 C：对话批准须逐字引用用户原话，并由 main 租约持有者落票。
+const USER_QUOTE = '全权负责发版，尽快上线（测试用用户原话）'
+// #70 D：release-flow 发版票的 record_deploy 必须登记实际部署产物 SHA-256。
+const ARTIFACT_SHA = 'a'.repeat(64)
 
 let root: string
 let repo: string
@@ -115,6 +119,8 @@ beforeEach(async () => {
   })
   projectId = project.id
   await service.setProjectWorkflows({ projectId, workflowIds: ['release-flow', 't-release', 't-other-deploy'] })
+  // #70 A/C：main-1 是宿主登记的项目 main 并持有租约 → 可以落对话批准。
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -140,19 +146,29 @@ async function ticketAtReleaseApproval(): Promise<Ticket> {
     creatorSessionId: 'main-1',
     autoDispatch: false,
   })
+  // #70 C（v3.2）：审批是部署的前置事实——真实发版票在 release-approval 之前已有绑定 main commit 的发布计划。
+  // 这里补种计划 + 测试服务器回归，后续离开审批节点的 C2 才能真正写入匹配当前 plan 的 release.approval。
+  await store.update((state) => {
+    const current = state.tickets.find((x) => x.id === t.id)!
+    current.mergedRev = head
+    current.release = { plan: { id: 'plan-1', commit: head, hash: 'plan-hash-1', createdAt: 1, targets: [] } }
+    current.stagingRegression = {
+      id: 'reg-1', commit: head, targetIds: [], verdict: 'pass', summary: '回归通过', actor: 'tester', testedAt: 1,
+    }
+  })
   await service.moveTicket({ ticketId: t.id, to: 'release-plan', actor: 'main' })
-  await service.moveTicket({ ticketId: t.id, to: 'release-approval', actor: 'main', mainOverrideReason: OVERRIDE })
+  await service.moveTicket({ ticketId: t.id, to: 'release-approval', actor: 'main', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
   return ticketOf(t.id)
 }
 
 describe('#72 record_deploy 自动推进 production-deploy → production-smoke', () => {
   it('production-deploy 票调用 record_deploy 后 status 变为 production-smoke，并生成 tester 派发项（autoDispatch=false 也补）', async () => {
     const t = await ticketAtReleaseApproval()
-    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE })
+    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
     expect((await ticketOf(t.id)).autoDispatch).toBe(false)
 
     const r = await tool('alflow_record_deploy').execute(
-      { ticketId: t.id, summary: '1.36.42 正式上线，公网版本与关键路径验证通过', rev: head },
+      { ticketId: t.id, summary: '1.36.42 正式上线，公网版本与关键路径验证通过', rev: head, artifactSha256: ARTIFACT_SHA },
       exec(),
     )
     expect(r.ok).toBe(true)
@@ -182,9 +198,24 @@ describe('#72 record_deploy 自动推进 production-deploy → production-smoke'
 
   it('非 production-deploy 节点调用 record_deploy 行为不变：不流转、不产生 production-smoke 派发项', async () => {
     const t = await ticketAtReleaseApproval()
+    // #70 C（v3.2）：记录上线前该发版计划必须已获批；本用例验证的是节点不是 production-deploy 时不自动推进。
+    await store.update((state) => {
+      const current = state.tickets.find((x) => x.id === t.id)!
+      current.release = {
+        ...(current.release ?? {}),
+        approval: {
+          planId: current.release!.plan!.id,
+          planHash: current.release!.plan!.hash,
+          decision: 'approved',
+          decidedBy: 'user',
+          via: 'workbench',
+          decidedAt: 2,
+        },
+      }
+    })
     const before = (await service.read()).state.obligations?.length ?? 0
     const r = await tool('alflow_record_deploy').execute(
-      { ticketId: t.id, summary: '部署记录（非 production-deploy 节点）', rev: head },
+      { ticketId: t.id, summary: '部署记录（非 production-deploy 节点）', rev: head, artifactSha256: ARTIFACT_SHA },
       exec(),
     )
     expect(r.ok).toBe(true)
@@ -216,11 +247,24 @@ describe('#72 record_deploy 自动推进 production-deploy → production-smoke'
     await store.update((state) => {
       const current = state.tickets.find((x) => x.id === t.id)!
       current.status = 'production-deploy'
+      // #70 C（v3.2）：直接置到 production-deploy 的历史快照不是真实审批路径，补种匹配 approval；
+      // 本用例只验证旧快照的 host 发布器门禁沿用已通过的用户授权自动推进。
+      current.release = {
+        ...(current.release ?? {}),
+        approval: {
+          planId: current.release!.plan!.id,
+          planHash: current.release!.plan!.hash,
+          decision: 'approved',
+          decidedBy: 'user',
+          via: 'workbench',
+          decidedAt: 2,
+        },
+      }
       current.workflowSteps.find((s) => s.id === 'production-deploy')!.requiresReleaseLive = true
       current.workflowSteps.find((s) => s.id === 'production-smoke')!.requiresReleaseApproval = true
     })
     const r = await tool('alflow_record_deploy').execute(
-      { ticketId: t.id, summary: '旧快照门禁下的自动推进', rev: head },
+      { ticketId: t.id, summary: '旧快照门禁下的自动推进', rev: head, artifactSha256: ARTIFACT_SHA },
       exec(),
     )
     expect(r.ok).toBe(true)
@@ -235,10 +279,10 @@ describe('#72 record_deploy 自动推进 production-deploy → production-smoke'
 
   it('集成：release-approval → production-deploy → record_deploy 自动推进 → production-smoke → done，无需手动 move 跨过 production-deploy', async () => {
     const t = await ticketAtReleaseApproval()
-    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE })
+    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
 
     // 只调 record_deploy，不调用 move_ticket：自动到 production-smoke。
-    const outcome = await service.recordDeployWithOutcome(t.id, '1.36.42 上线并验证', 'main', { rev: head })
+    const outcome = await service.recordDeployWithOutcome(t.id, '1.36.42 上线并验证', 'main', { rev: head, artifactSha256: ARTIFACT_SHA })
     expect(outcome.ticket.status).toBe('production-smoke')
     expect(outcome.autoAdvance?.moved).toBe(true)
 
@@ -246,7 +290,7 @@ describe('#72 record_deploy 自动推进 production-deploy → production-smoke'
     const dispatched = await service.dispatch({ ticketId: t.id, nodeId: 'production-smoke', orchestratorSessionId: 'main-1' })
     expect(dispatched.ticket.nodeSessions?.['production-smoke']?.round).toBe(1)
     const result = await service.recordResult(
-      { ticketId: t.id, nodeId: 'production-smoke', status: 'completed', verdict: 'pass', summary: '正式环境版本与关键路径验证通过' },
+      { ticketId: t.id, nodeId: 'production-smoke', status: 'completed', verdict: 'pass', summary: '正式环境版本与关键路径验证通过', artifactSha256: ARTIFACT_SHA },
       { source: 'main' },
     )
     expect(result.ticket.status).toBe('production-smoke')
@@ -275,10 +319,11 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     await service.setMainSession(other.id, 'main-other', { hostAuthorized: true })
     const t = await ticketAtReleaseApproval()
     await clearSession(t.id)
-    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE })
+    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
 
     const r = await service.recordDeployWithOutcome(t.id, '别的项目 main 调 record_deploy', 'main', {
       rev: head,
+      artifactSha256: ARTIFACT_SHA,
       actorSessionId: 'main-other',
     })
     expect(r.ticket.status).toBe('production-smoke')
@@ -289,9 +334,10 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     const t = await ticketAtReleaseApproval()
     await clearSession(t.id)
-    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE })
+    await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
     const r = await service.recordDeployWithOutcome(t.id, '本项目 main 调 record_deploy', 'main', {
       rev: head,
+      artifactSha256: ARTIFACT_SHA,
       actorSessionId: 'main-1',
     })
     expect(r.ticket.status).toBe('production-smoke')
@@ -302,9 +348,10 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     await service.bindSession(boundTicket.id, 'bound-orch', { hostAuthorized: true })
     const second = await ticketAtReleaseApproval()
     await clearSession(second.id)
-    await service.moveTicket({ ticketId: second.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE })
+    await service.moveTicket({ ticketId: second.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
     const r2 = await service.recordDeployWithOutcome(second.id, '绑本项目票的会话调 record_deploy', 'main', {
       rev: head,
+      artifactSha256: ARTIFACT_SHA,
       actorSessionId: 'bound-orch',
     })
     expect(r2.ticket.status).toBe('production-smoke')

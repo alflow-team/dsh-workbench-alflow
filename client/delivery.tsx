@@ -1,6 +1,6 @@
 // 交付与部署：项目级配置（项目类型 / 部署目标 / 构建）+ 任务级交付状态条。
 // 配置只放非敏感信息；authSecret 只是 secret 的引用名，值在 Secrets 里。
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { command, executionDeviceLabel, fetchState, type DeliverableKind, type DeliveryTarget, type DeliveryTargetState, type Project, type ProjectDeliveryConfig, type Ticket } from './api'
 import { childDeliveryLabel } from '../src/domain/subtask'
 import { projectTypeOf } from '../src/domain/delivery'

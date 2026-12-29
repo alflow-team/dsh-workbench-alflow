@@ -11,7 +11,7 @@ type Route = { path: string; fetch(request: Request): Promise<Response> | Respon
 let root: string
 let routes: Map<string, Route>
 let provider: RuntimeSkillProviderLike | undefined
-let invalidateSkillCatalog: ReturnType<typeof vi.fn>
+let invalidateSkillCatalog: ReturnType<typeof vi.fn<() => void>>
 let restrict: ReturnType<typeof vi.fn>
 let disposeRestriction: ReturnType<typeof vi.fn>
 let agent: {

@@ -19,6 +19,7 @@ import { EnvTemplatePanel } from './env'
 import { DeliveryConfigPanel } from './delivery'
 import { startTaskSession as startTask, type WorkbenchService, type WorkspaceInfo } from './platform'
 import { openHref } from './open'
+import { WORKBENCH_VARIANT } from '../src/variant'
 import {
   NAVIGATION_HIGHLIGHT_MS,
   NAVIGATION_NOTICE_MS,
@@ -804,7 +805,10 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     }
     void command({ op: 'session.claimMain', input: { projectId: project.id, sessionId } })
       .then((r) => {
-        if (!r.ok && r.error?.code !== 'subagent_session') setError(`主会话登记失败：${r.error?.message ?? ''}`)
+        // subagent_session / session_not_found 是目标会话不可用（不是本面板出错），与既有口径一致不弹错。
+        if (!r.ok && r.error?.code !== 'subagent_session' && r.error?.code !== 'session_not_found') {
+          setError(`主会话登记失败：${r.error?.message ?? ''}`)
+        }
         if (r.ok) void reload()
       })
       .catch((e: Error) => setError(`主会话登记失败：${e.message}`))
@@ -1405,6 +1409,13 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               <MenuItem onClick={fromMenu(() => { setDataText(''); setDataModal('importJson') })}>导入 JSON…</MenuItem>
               <MenuItem onClick={fromMenu(takeSnapshot)}>快照备份</MenuItem>
               <MenuItem onClick={fromMenu(openSnapshots)}>快照恢复…</MenuItem>
+              {WORKBENCH_VARIANT === 'oss' && (
+                <>
+                  <div style={{ borderTop: '1px solid rgba(127,127,127,0.2)', margin: '4px 0' }} />
+                  <div style={{ fontSize: 10, opacity: 0.5, padding: '4px 8px 2px' }}>完整版</div>
+                  <MenuItem onClick={fromMenu(() => void openHref('https://alflow.cn'))}>需要登录 / 跨设备协作？了解完整版…</MenuItem>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -1727,6 +1738,8 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           }}
           // #85：详情页子任务清单必须取不受搜索词过滤的全量项目票（子任务自己过滤 archived）。
           relatedTickets={allTickets}
+          // #106：子任务待回复透传用项目级全量 inbox（panel 已有，零新请求）；unreadInbox / ticketInbox 仍只含当前票。
+          relatedInbox={inbox}
           onOpenTicket={openTicketFromUi}
           roundFocus={roundFocus}
         />

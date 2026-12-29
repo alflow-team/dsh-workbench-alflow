@@ -21,6 +21,7 @@ let originBare: string
 let repo: string
 let wtRoot: string
 let service: WorkbenchService
+let store: ReturnType<typeof createStore>
 let projectId: string
 
 async function loadSoftwareDev(): Promise<WorkflowDef> {
@@ -54,6 +55,28 @@ async function loadSoftwareDev(): Promise<WorkflowDef> {
   return wf
 }
 
+/**
+ * #70 M4（v3.4）：默认模板的 production-deploy 属于发版段（快照含 release 审批门禁），
+ * 部署节点回写必须带与 release.plan 匹配的 approved release.approval；这里补种真实形状的计划 + 批准，
+ * 让本文件继续只验证「部署只认 origin/main」的护栏（断言不变）。
+ */
+async function seedApprovedRelease(ticketId: string, commit: string): Promise<void> {
+  await store.update((state) => {
+    const current = state.tickets.find((t) => t.id === ticketId)!
+    current.release = {
+      plan: { id: `plan-${ticketId}`, commit, hash: `hash-${ticketId}`, createdAt: 1, targets: [] },
+      approval: {
+        planId: `plan-${ticketId}`,
+        planHash: `hash-${ticketId}`,
+        decision: 'approved',
+        decidedBy: 'user',
+        via: 'workbench',
+        decidedAt: 2,
+      },
+    }
+  })
+}
+
 async function advanceToMerge(ticketId: string): Promise<void> {
   await service.moveTicket({ ticketId, to: 'dev-frontend', actor: 'main' })
   await service.moveTicket({ ticketId, to: 'code-review', actor: 'main' })
@@ -78,7 +101,8 @@ beforeEach(async () => {
   await git(repo, ['remote', 'add', 'origin', originBare])
   await git(repo, ['push', '-q', '-u', 'origin', 'main'])
 
-  service = new WorkbenchService(createStore(join(tmp, 'data')))
+  store = createStore(join(tmp, 'data'))
+  service = new WorkbenchService(store)
   await service.seedBuiltinTemplates([await loadSoftwareDev()])
   const p = await service.createProject({
     name: 'Demo',
@@ -240,6 +264,7 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
 describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可跳过', () => {
   it('部署节点回写：缺 rev / 票分支 rev / 不含本票的旧 main rev 全被拦截；合入后的 origin/main rev 通过', async () => {
     const oldMain = await git(originBare, ['rev-parse', 'refs/heads/main'])
+    const artifactSha = 'a'.repeat(64)
     const t = await service.createTicket({ projectId, title: '部署校验' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'e.txt'), 'e\n')
@@ -250,6 +275,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     await advanceToMerge(t.id)
     const merged = await service.merge(t.id)
     expect(merged.pushed).toBe(true)
+    await seedApprovedRelease(t.id, merged.mergedCommit!)
     await service.moveTicket({ ticketId: t.id, to: 'qa-testing', actor: 'main' })
     await service.moveTicket({ ticketId: t.id, to: 'staging-deploy', actor: 'main', verdict: 'pass' })
     await service.moveTicket({ ticketId: t.id, to: 'user-acceptance', actor: 'main' })
@@ -263,19 +289,19 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
 
     await service.dispatch({ ticketId: t.id, nodeId: 'production-deploy', orchestratorSessionId: 'main-1' })
 
-    // 1. 缺 rev
+    // 1. 缺 rev（带产物指纹以越过 D2，命中的是 rev 必填）
     await expect(
-      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了' }),
+      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了', artifactSha256: artifactSha }),
     ).rejects.toMatchObject({ code: 'deploy_rev_required' })
 
-    // 2. 填未合并的票分支 rev
+    // 2. 填未合并的票分支 rev（带产物指纹以越过 D2，命中的是主干校验）
     await expect(
-      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了', rev: unmergedRev }),
+      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了', rev: unmergedRev, artifactSha256: artifactSha }),
     ).rejects.toMatchObject({ code: 'deploy_not_on_main' })
 
     // 3. 填旧的 origin/main（不含本票当前分支提交）
     await expect(
-      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了', rev: oldMain }),
+      service.recordResult({ ticketId: t.id, nodeId: 'production-deploy', status: 'completed', summary: '上线了', rev: oldMain, artifactSha256: artifactSha }),
     ).rejects.toMatchObject({ code: 'deploy_missing_ticket_commit' })
 
     // 4. 汇报部署失败（verdict=fail）不被 rev 拦住
@@ -298,6 +324,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
       verdict: 'pass',
       summary: '线上健康检查通过',
       rev: merged.mergedCommit,
+      artifactSha256: artifactSha,
     })
     expect(ok.ticket.deployedAt).toBeTruthy()
     expect(ok.ticket.deployedRev).toBe(merged.mergedCommit)
@@ -343,6 +370,8 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     const m2 = await service.merge(t2.id)
     expect(m2.pushed).toBe(true)
     const releaseRev = m2.mergedCommit!
+    await seedApprovedRelease(t1.id, releaseRev)
+    await seedApprovedRelease(t2.id, releaseRev)
     await service.moveTicket({ ticketId: t2.id, to: 'qa-testing', actor: 'main' })
     await service.moveTicket({ ticketId: t2.id, to: 'staging-deploy', actor: 'main', verdict: 'pass' })
     await service.moveTicket({ ticketId: t2.id, to: 'user-acceptance', actor: 'main' })
@@ -358,6 +387,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
         verdict: 'pass',
         summary: `随联合发版 ${releaseRev.slice(0, 8)} 上线`,
         rev: releaseRev,
+        artifactSha256: 'b'.repeat(64),
       })
       expect(r.ticket.deployedRev).toBe(releaseRev)
       const done = await service.moveTicket({ ticketId: id, to: 'done', actor: 'main' })
@@ -412,6 +442,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     expect(mRun.pushed).toBe(true)
     const mainHead = await git(originBare, ['rev-parse', 'refs/heads/main'])
     expect(mRun.mergedCommit).toBe(mainHead)
+    await seedApprovedRelease(tid, mainHead)
 
     // 合并推送后可以推进到 production-deploy
     expect((await call('alflow_move_ticket', { ticketId: tid, to: 'qa-testing' })).ok).toBe(true)
@@ -428,6 +459,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
       verdict: 'pass',
       summary: `已部署 ${mainHead.slice(0, 8)}`,
       rev: mainHead,
+      artifactSha256: 'c'.repeat(64),
     })
     expect(rec.ok).toBe(true)
     expect(rec.ticket.deployedRev).toBe(mainHead)

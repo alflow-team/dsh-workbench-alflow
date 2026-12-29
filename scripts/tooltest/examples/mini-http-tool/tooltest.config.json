@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "name": "mini-http-tool",
+  "adapter": "http-app",
+  "build": {
+    "repo": ".",
+    "cwd": ".",
+    "command": "node build.mjs",
+    "pack": "node -e \"process.exit(0)\"",
+    "artifact": "mini-http-tool-*.tgz",
+    "timeoutMs": 60000
+  },
+  "instance": {
+    "root": "~/.alflow-tooltest/mini-http-tool",
+    "dshHome": "dsh-home",
+    "profile": "mini-http-tool",
+    "host": "127.0.0.1",
+    "port": 51910
+  },
+  "adapterConfig": {
+    "fingerprintFile": "server.mjs",
+    "entry": "server.mjs"
+  },
+  "health": { "timeoutMs": 15000, "intervalMs": 200 },
+  "state": { "retainBuilds": 2 },
+  "guard": { "protectedPaths": ["~/.dsh"] }
+}

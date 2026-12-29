@@ -150,6 +150,11 @@ describe('测试服务器回归后的正式发布', () => {
 
     await service.moveTicket({ ticketId, to: 'production-smoke', actor: 'main' })
     await service.dispatch({ ticketId, nodeId: 'production-smoke', orchestratorSessionId: 'main' })
+    // #70 N1：production-smoke 通过必须带实际线上产物 SHA-256，且等于 deployedArtifactSha256。
+    const artifactSha256 = 'f'.repeat(64)
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === ticketId)!.deployedArtifactSha256 = artifactSha256
+    })
     await service.recordResult(
       {
         ticketId,
@@ -157,6 +162,7 @@ describe('测试服务器回归后的正式发布', () => {
         status: 'completed',
         verdict: 'pass',
         summary: '正式服务器健康、版本和关键路径验证通过',
+        artifactSha256,
       },
       { source: 'node' },
     )

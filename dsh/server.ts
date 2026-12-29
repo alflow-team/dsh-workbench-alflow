@@ -13,9 +13,10 @@ import { access, readdir, readFile, realpath, rm, stat, statfs } from 'node:fs/p
 import { homedir, release as osRelease } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isAbsolute, join } from 'node:path'
+import { sessionWorkspacePathFromRegistry, workspacePathsFromRegistry } from '../src/host/workspace-registry'
 import { createStore, StoreError } from '../src/store/json-store'
 import { WorkbenchService, ServiceError, isOrphanNodeRound } from '../src/domain/service'
-import { ALFLOW_TOOLS, allowMergeNodeSession, isIntakeBlockedTool, orchestratorSessionIds, registerAlflowTools, type ToolRuntimeLike } from '../src/tools'
+import { ALFLOW_TOOLS, allowMergeNodeSession, createLiveMainSessionSet, isIntakeBlockedTool, registerAlflowTools, type ToolRuntimeLike } from '../src/tools'
 import {
   ALFLOW_WORKBENCH_SERVICE,
   createAlflowWorkbenchService,
@@ -245,7 +246,7 @@ type Command =
   | { op: 'ticket.targets'; input: { ticketId: string } }
   | { op: 'ticket.comment'; input: { ticketId: string; text: string; actor?: string } }
   | { op: 'session.bind'; input: { ticketId: string; sessionId: string } }
-  | { op: 'session.claimMain'; input: { projectId: string; sessionId: string } }
+  | { op: 'session.claimMain'; input: { projectId: string; sessionId: string; force?: boolean } }
   | { op: 'ticket.dispatch'; input: Parameters<WorkbenchService['dispatch']>[0] }
   | { op: 'ticket.recordResult'; input: Parameters<WorkbenchService['recordResult']>[0] }
   | { op: 'ticket.bindChild'; input: { ticketId: string; nodeId: string; childSessionId: string } }
@@ -409,13 +410,8 @@ export function apply(ctx: HostContext, config: { root: string }) {
   let alflowVisibility: ReturnType<typeof createAlflowVisibilityManager> | undefined
   const workspacePathsForVisibility = (): ReadonlyMap<string, string> | undefined => {
     try {
-      const rows = PlatformServices.workspaceRegistry(ctx)?.list?.() ?? []
-      const paths = new Map<string, string>()
-      for (const row of rows) {
-        const id = row.workspaceId ?? (row.id ? String(row.id) : '')
-        if (id && row.path) paths.set(id, row.path)
-      }
-      return paths.size > 0 ? paths : undefined
+      // DSH 0.4 起 workspace 行不再带 path，路径要经 defaultEnvironmentId 从环境解析；旧形状仍兼容。
+      return workspacePathsFromRegistry(PlatformServices.workspaceRegistry(ctx))
     } catch {
       return undefined
     }
@@ -487,8 +483,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
     const sessionId = ticket.creatorSessionId ?? ticket.sessionId
     if (!sessionId) return undefined
     try {
-      const rows = PlatformServices.workspaceRegistry(ctx)?.list?.() ?? []
-      return rows.find((row) => row.sessionIds?.includes(sessionId) && row.path)?.path
+      return sessionWorkspacePathFromRegistry(PlatformServices.workspaceRegistry(ctx), sessionId)
     } catch {
       return undefined
     }
@@ -620,21 +615,21 @@ export function apply(ctx: HostContext, config: { root: string }) {
       warn: (message) => console.warn(`[alflow-workbench] ${message}`),
     })
   }
-  // main 会话登记表：guard 是同步的，所以用内存集合，启动时从 store 预热，工具写入时同步更新。
+  // main 会话登记表：guard 是同步的，所以用内存注册表，启动时从 store 预热，工具写入时同步更新。
   // 一个会话对应一个任务：除了各项目的 main，绑定了任务的会话也能调 main 专属工具。
-  const mainSessions = new Set<string>()
+  // #70 N1：租约自然过期不写盘，注册表的 has() 会按当前时间核对租约到期时间（不再等下一次 store 变化）。
+  const mainSessions = createLiveMainSessionSet()
   const intakeSessions = new Set<string>()
-  void service
-    .read()
-    .then(({ state }) => {
-      for (const id of orchestratorSessionIds(state)) mainSessions.add(id)
-    })
-    .catch(() => undefined)
   const resyncMainSessions = async () => {
     const { state } = await service.snapshot()
-    mainSessions.clear()
-    for (const id of orchestratorSessionIds(state)) mainSessions.add(id)
+    mainSessions.sync(state)
   }
+  void resyncMainSessions().catch(() => undefined)
+  // #70 A：main 身份从 mainLease（有效期内）派生 —— 每次状态变化后重建内存集合，
+  // 这样强制接管 / 释放之后旧持有会话不再被 guard 放行；租约自然过期由 has() 的实时到期判断兜住。
+  store.onChange(() => {
+    void resyncMainSessions().catch(() => undefined)
+  })
   const noStore = { 'cache-control': 'no-store' }
   const json = (payload: unknown, status = 200) => Response.json(payload, { status, headers: noStore })
   const fail = (
@@ -988,22 +983,58 @@ export function apply(ctx: HostContext, config: { root: string }) {
           case 'ticket.comment':
             result = await service.comment(command.input.ticketId, command.input.text, command.input.actor)
             break
-          case 'session.bind':
+          case 'session.bind': {
             // R3-2：面板的 session.bind 是用户显式改绑（宿主授权），可以越过「原绑定冲突」；
             // 跨项目归属校验仍然生效（不能把别的项目的会话绑到本项目的票上）。
-            result = await service.bindSession(command.input.ticketId, command.input.sessionId, { hostAuthorized: true })
-            if (command.input.sessionId) mainSessions.add(command.input.sessionId)
+            // #77 R1-1：目标会话必须可解析；空 sessionId 沿用服务层「sessionId 不能为空」的既有校验
+            // （session.bind / bindSession 没有解绑语义，不因新增校验而引入）。
+            const sessionId = command.input.sessionId
+            if (sessionId) {
+              const target = PlatformServices.agents(ctx)?.get?.(sessionId)
+              if (!target) {
+                throw new ServiceError('目标会话不存在或已结束，不能绑定为编排会话。', 404, 'session_not_found')
+              }
+              // #77 R1-2：子代理 origin（含尚未写进 nodeSessions 的派发中 / 嵌套子代理）一律拒绝。
+              const header = target.session?.header
+              if (header?.origin === 'subagent' || !!header?.parentSession) {
+                throw new ServiceError('这是节点子代理的会话，不能绑定为编排会话。', 422, 'subagent_session')
+              }
+            }
+            result = await service.bindSession(command.input.ticketId, sessionId, { hostAuthorized: true })
+            if (sessionId) mainSessions.add(sessionId)
             break
+          }
           case 'session.claimMain': {
-            // M-S1：面板命令是用户动作 = 宿主显式授权（传输层只认宿主命令，不接受工具参数伪造）。
+            // M-S1（#23）：面板命令是用户动作 = 宿主显式授权（传输层只认宿主命令，不接受工具参数伪造）。
             // 但子代理 origin（含尚未写进 nodeSessions 的派发中 / 嵌套子代理）仍然一律拒绝：
             // 判据读宿主 Agent header，不只看 store 里有没有记录。
-            const header = PlatformServices.agents(ctx)?.get?.(command.input.sessionId)?.session?.header
+            // #77 R1-1：目标会话必须可解析（不存在 / 已结束 → 404 session_not_found，store 不变）。
+            const sessionId = command.input.sessionId
+            const target = sessionId ? PlatformServices.agents(ctx)?.get?.(sessionId) : undefined
+            if (sessionId && !target) {
+              throw new ServiceError('目标会话不存在或已结束，不能登记为项目 main。', 404, 'session_not_found')
+            }
+            const header = target?.session?.header
             if (header?.origin === 'subagent' || !!header?.parentSession) {
               throw new ServiceError('这是子代理会话，不能登记为项目 main。', 422, 'subagent_session')
             }
-            result = await service.setMainSession(command.input.projectId, command.input.sessionId, { hostAuthorized: true })
-            mainSessions.add(command.input.sessionId)
+            // #70 A：与 alflow_claim_main 同一套租约语义（宿主显式授权通道，默认不 force）。
+            // 被拒时不报错、照常打开会话并绑票，只是不当 main。
+            const claimSessionId = command.input.sessionId
+            try {
+              const claimed = await service.claimMain(command.input.projectId, claimSessionId, {
+                hostAuthorized: true,
+                force: command.input.force === true,
+              })
+              mainSessions.add(claimSessionId)
+              result = { ok: true, lease: service.describeMainLease(claimed.project) ?? claimed.lease }
+            } catch (error) {
+              if (error instanceof ServiceError && error.code === 'main_lease_held') {
+                result = { ok: false, error: { code: error.code, message: error.message }, lease: error.details?.lease }
+              } else {
+                throw error
+              }
+            }
             break
           }
           case 'ticket.dispatch':
@@ -1681,10 +1712,8 @@ export function apply(ctx: HostContext, config: { root: string }) {
           case 'store.restore': {
             if (command.input.confirm !== true) throw new ServiceError('恢复快照会覆盖当前全部数据，需要二次确认。', 428, 'confirm_required')
             result = await service.restoreBackup(command.input.id, { confirm: true })
-            // 恢复后 main 会话登记表可能变了，按新状态重建。
-            const { state } = await service.snapshot()
-            mainSessions.clear()
-            for (const project of state.projects) if (project.mainSessionId) mainSessions.add(project.mainSessionId)
+            // 恢复后 main 会话登记表可能变了，按新状态重建（与启动 / 存储变化同一口径：有效租约 + 绑票会话）。
+            await resyncMainSessions()
             break
           }
           case 'workflow.get': {

@@ -15,7 +15,7 @@ export function InboxPanel({
   highlight,
 }: {
   inbox: InboxEvent[]
-  /** projectId → 项目名，项目级事件（disk_usage）用。 */
+  /** projectId → 项目名，项目级事件（disk_usage / main_changed）用。 */
   projectNames?: Record<string, string>
   onChanged: () => Promise<void>
   onOpenTicket: (ticketId: string) => void
@@ -92,7 +92,7 @@ export function InboxPanel({
                   ? 'var(--af-border)'
                   : e.type === 'task_timeout'
                     ? 'var(--af-danger)'
-                    : e.type === 'disk_usage' || isMessage
+                    : e.type === 'disk_usage' || e.type === 'main_changed' || isMessage
                       ? 'var(--af-accent)'
                       : 'var(--af-warn)'
               }`,

@@ -113,10 +113,29 @@ export interface WorkingDirectoryLike {
   ensure?(agent: AgentLike, signal?: AbortSignal): Promise<string>
 }
 
-/** ctx.workspaceRegistry：项目 workspaceId → 本机路径。旧云项目只有 workspaceId，靠它判断当前 cwd。 */
+/** ctx.workspaceRegistry 的 workspace 行：旧版直接带 path，DSH 0.4 起只带 defaultEnvironmentId。 */
+export interface WorkspaceRegistryWorkspace {
+  id?: string
+  workspaceId?: string
+  path?: string
+  sessionIds?: string[]
+  defaultEnvironmentId?: string
+}
+
+/** ctx.workspaceRegistry.environments：路径需要经它从环境 id 解析（DSH 0.4+）。 */
+export interface WorkspaceRegistryEnvironmentsLike {
+  mainDirectory?(environmentId: string): string | undefined
+  get?(environmentId: string): {
+    mainDirectory?: string
+    resources?: Array<{ kind?: string; path?: string }>
+  } | undefined
+}
+
+/** ctx.workspaceRegistry：项目 workspaceId → 本机路径。兼容旧 {path} 行与 DSH 0.4 环境形状。 */
 export interface WorkspaceRegistryLike {
-  get?(id: string): { id?: string; path?: string; sessionIds?: string[] } | undefined
-  list?(): Array<{ id?: string; workspaceId?: string; path?: string; sessionIds?: string[] }>
+  get?(id: string): WorkspaceRegistryWorkspace | undefined
+  list?(): WorkspaceRegistryWorkspace[]
+  environments?: WorkspaceRegistryEnvironmentsLike
 }
 
 /** 宿主工具执行面：用于不经模型直接调用平台 `subagent` 工具。 */

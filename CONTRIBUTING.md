@@ -9,7 +9,7 @@
 
 请在 issue 里写清：
 
-1. 插件版本（AlFlow 面板「关于」或 `package.json` 的 `version`）
+1. 插件版本（`package.json` 的 `version`）
 2. DSH 版本与形态（DSH Desktop / DSH NEXT / 其它）与操作系统
 3. 复现步骤（做了什么 → 期望什么 → 实际什么）
 4. 相关日志位置：
