@@ -95,7 +95,8 @@ describe('#102 审查 B2 · superseded 轮次不放开关键节点门禁', () =>
     await service.moveTicket({ ticketId: t.id, to: 'deploy', actor: 'main' })
     await expect(service.recordDeploy(t.id, 'main 直接部署')).rejects.toMatchObject({ code: 'deploy_node_required' })
     await expect(
-      service.recordDeploy(t.id, 'main 直接部署', 'main', { mainOverrideReason: '轮次被取代，确认已按用户要求部署（测试）', rev: 'abc123' }),
+      // #86 S5：rev 必须是 7–40 位 hex（原 'abc123' 只有 6 位，会先报 rev_invalid）；这里用合法长度继续验证 repo_not_set。
+      service.recordDeploy(t.id, 'main 直接部署', 'main', { mainOverrideReason: '轮次被取代，确认已按用户要求部署（测试）', rev: 'abc1234' }),
     ).rejects.toMatchObject({ code: 'repo_not_set' })
   })
 })

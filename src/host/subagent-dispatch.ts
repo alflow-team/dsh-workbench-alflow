@@ -96,7 +96,14 @@ export async function startNodeSubagent(input: {
       return { ambiguous: true, candidates: claimed.candidates, names: claimed.names }
     }
   }
-  const parent = await findParentAgent(mainSessionId, input.agents, input.sessionController)
+  let parent: Awaited<ReturnType<typeof findParentAgent>>
+  try {
+    parent = await findParentAgent(mainSessionId, input.agents, input.sessionController)
+  } catch (error) {
+    // #55 R4-1：平台冷恢复失败（session not found 等）与「拿不到 live Agent」统一前缀，
+    // 宿主据此把派发项归类为 orchestrator_unreachable（建议 claim 接管），而不是笼统的退避。
+    throw new Error(`无法加载编排会话 ${mainSessionId.slice(0, 8)}：${error instanceof Error ? error.message : String(error)}`)
+  }
   if (!parent) throw new Error(`无法加载编排会话 ${mainSessionId.slice(0, 8)} 的 live Agent`)
 
   if (typeof input.subagents?.startActivation !== 'function') {

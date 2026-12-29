@@ -160,7 +160,7 @@ describe('deriveExecutionStatus（列表 / 看板 / 详情同一份状态）', (
     })
   })
 
-  it('没有未结束轮次时，main 留在旧节点上的未读 feedback 仍应显示待用户反馈', () => {
+  it('#131：没有未结束轮次时，main-only 的未读 feedback 不再让用户看到待用户反馈；canonical user 待办才算', () => {
     const t = ticket({ status: 'merge' })
     const rounds = [
       round('code-review', { finishedAt: 2500, verdict: 'pass', summary: '[completed/pass] 复审通过' }),
@@ -178,7 +178,18 @@ describe('deriveExecutionStatus（列表 / 看板 / 详情同一份状态）', (
       createdAt: 2600,
       nodeId: 'code-review',
     }
-    expect(classifyStopStatus({ ticket: t, rounds, unreadInbox: [feedback] })).toMatchObject({
+    expect(classifyStopStatus({ ticket: t, rounds, unreadInbox: [feedback] })?.kind).not.toBe('waiting_feedback')
+    const userFact = {
+      ...feedback,
+      id: 'u-1',
+      recipient: 'user',
+      status: 'pending',
+      messageType: 'user.acceptance',
+      whatUserMustDo: '请验收',
+      action: { label: '去验收', target: { surface: 'ticket', ticketId: 't-1', focus: 'acceptance' } },
+      revision: 1,
+    } as unknown as InboxEvent
+    expect(classifyStopStatus({ ticket: t, rounds, unreadInbox: [userFact] })).toMatchObject({
       kind: 'waiting_feedback',
       label: '待用户反馈',
     })

@@ -4,6 +4,7 @@
  */
 import { readFile, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { embeddedVersionLiterals } from './lib/embedded-version.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const pkg = JSON.parse(await readFile(`${root}/package.json`, 'utf8'))
@@ -57,6 +58,32 @@ need(Buffer.byteLength(client) <= 8 * 1024 * 1024, 'lib/client.js 超过 8 MiB')
 const server = await readFile(`${root}/dsh/server.js`, 'utf8').catch(() => '')
 need(!/\b__require\(/.test(server), 'dsh/server.js 含 __require(：ESM 产物不能使用 require()，请改成静态 import')
 need(server.includes('export {'), 'dsh/server.js 不是 ESM 产物（缺 export）')
+
+// #133 发布事故门禁：产物内嵌版本必须等于 package.json.version。
+// 只改 package.json 不重新 build（或复用旧 server.js）时，宿主会上报旧版本，
+// 自动更新永远认为「已安装但仍在运行旧版本」。构建由 scripts/build.mjs 负责内联。
+const serverVersions = embeddedVersionLiterals(server)
+need(
+  serverVersions.length > 0,
+  'dsh/server.js 缺少内嵌版本字面量 WORKBENCH_VERSION（先跑 npm run build 重新构建）',
+)
+for (const embedded of new Set(serverVersions)) {
+  need(
+    embedded === pkg.version,
+    `dsh/server.js 内嵌版本 ${embedded} 与 package.json.version ${pkg.version} 不一致：没有重新 build 就打包/复用了旧 server.js？先跑 npm run build 再 check`,
+  )
+}
+// 客户端当前不内嵌版本；若将来内嵌，同样必须与 package.json.version 一致。
+// 注意：client 构建开了 minify，将来若把版本内联进客户端，标识符会被压成短名，
+// 这里按变量名 WORKBENCH_VERSION 匹配会静默漏检（fail-open）。届时须改用
+// 稳定的可检索形式（如单独的 version 字面量字段）再校验，不能只依赖本段。
+const clientVersions = embeddedVersionLiterals(client)
+for (const embedded of new Set(clientVersions)) {
+  need(
+    embedded === pkg.version,
+    `lib/client.js 内嵌版本 ${embedded} 与 package.json.version ${pkg.version} 不一致：先跑 npm run build 再 check`,
+  )
+}
 
 // 插件图标（#12 落地 icon.svg）：声明了就必须存在、≤256 KiB、是 SVG，并且被 files 覆盖。
 // 宿主解析失败会静默丢图标（不报错也不回退默认图）；漏进 files 则发布包里根本没有图标。

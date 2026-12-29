@@ -207,6 +207,7 @@ export const WAIT_REASON_LABEL = {
   agent_died: '子代理已结束但未提交结果',
   stuck: '子代理长时间无进展',
   unbound: '子代理正在启动',
+  waiting_host: '限流熔断（等待宿主）',
 } as const
 
 export function waitReasonOf(ticket: Ticket, live?: Record<string, Record<string, LiveNode>>): string | undefined {
@@ -455,7 +456,7 @@ export interface StateResponse {
   state?: Store
   unchanged?: boolean
   projectId?: string
-  error?: { message: string }
+  error?: { code?: string; message: string }
 }
 
 export interface CommandResponse<T = unknown> {
@@ -464,20 +465,106 @@ export interface CommandResponse<T = unknown> {
   error?: { code?: string; message: string }
 }
 
+export type HostFailureKind = 'auth' | 'unavailable' | 'forbidden' | 'protocol' | 'offline' | 'network' | 'unknown'
+
+/**
+ * 宿主/传输层失败：和业务错误（HTTP 200 但 ok:false）区分开，
+ * 让界面能判断「首次加载没拿到数据」到底是登录态、宿主关闭还是返回损坏，
+ * 而不是把所有失败都当成「没有项目」。
+ */
+export class HostRequestError extends Error {
+  readonly kind: Exclude<HostFailureKind, 'network' | 'unknown'>
+  readonly status?: number
+  readonly retryable: boolean
+
+  constructor(
+    message: string,
+    details: { kind: Exclude<HostFailureKind, 'network' | 'unknown'>; status?: number; retryable?: boolean },
+  ) {
+    super(message)
+    this.name = 'HostRequestError'
+    this.kind = details.kind
+    this.status = details.status
+    this.retryable = details.retryable ?? false
+  }
+}
+
+export interface HostFailureInfo {
+  kind: HostFailureKind
+  message: string
+  retryable: boolean
+  status?: number
+}
+
+/** 把一次读取失败归类；首次加载、自动重连和是否入问题账本都用这一套判断。 */
+export function hostFailureInfo(error: unknown): HostFailureInfo {
+  if (error instanceof HostRequestError) {
+    return {
+      kind: error.kind,
+      message: error.message,
+      retryable: error.retryable,
+      ...(error.status !== undefined ? { status: error.status } : {}),
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  if (error instanceof TypeError) {
+    // fetch 自身拒绝（宿主进程不在、切网、睡眠唤醒后的连接重置）。
+    return { kind: 'network', message: '无法连接本地 DSH 宿主。', retryable: true }
+  }
+  return { kind: 'unknown', message: message || '读取工作台失败。', retryable: false }
+}
+
+function hostStatusError(status: number, action: string, body?: string): HostRequestError {
+  if (status === 401) {
+    return new HostRequestError('宿主登录态暂不可用（HTTP 401），正在自动重连。', { kind: 'auth', status, retryable: true })
+  }
+  if (status === 403) {
+    return new HostRequestError('本地 DSH 宿主拒绝了这次请求（HTTP 403）。', { kind: 'forbidden', status, retryable: false })
+  }
+  if (status === 503) {
+    return new HostRequestError('本地 DSH 宿主暂时不可用（HTTP 503），正在自动重连。', { kind: 'unavailable', status, retryable: true })
+  }
+  if (status >= 500) {
+    // 网关/代理返回的 HTML 错误页沿用原来的可执行提示；不要把它误报成登录失效。
+    return new HostRequestError(
+      body && !/^\s*</.test(body) ? `${action}失败（HTTP ${status}）。` : `DSH 返回了无法解析的响应（HTTP ${status}）。请完整重启 DSH Desktop。`,
+      { kind: 'unavailable', status, retryable: true },
+    )
+  }
+  return new HostRequestError(`${action}失败（HTTP ${status}）。`, { kind: 'protocol', status, retryable: false })
+}
+
 export async function readJsonResponse<T>(r: Response, action: string): Promise<T> {
   if (!(r as unknown as { text?: unknown }).text && typeof (r as unknown as { json?: unknown }).json === 'function') {
     return await (r as unknown as { json(): Promise<T> }).json()
   }
   if (typeof r.text !== 'function') throw new Error(`${action}失败：宿主返回了无法识别的响应。`)
   const text = await r.text()
+  if (!r.ok) {
+    // DSH 准入层拒绝时返回纯文本（401 unauthorized / 403 forbidden / 503 authentication unavailable）；
+    // 插件自己的业务错误始终是 JSON 信封，不能把前者被 JSON.parse 吞成「宿主返回无法解析」。
+    try {
+      const parsed = JSON.parse(text) as T
+      if (parsed && typeof parsed === 'object') return parsed
+    } catch {
+      // 落到下面的按状态码分类。
+    }
+    throw hostStatusError(r.status, action, text)
+  }
   if (!text.trim()) {
-    if (!r.ok) throw new Error(`${action}失败（HTTP ${r.status}）。`)
-    throw new Error('本地 DSH 宿主已断开，请完整退出并重新打开 DSH Desktop。')
+    throw new HostRequestError('本地 DSH 宿主已断开，请完整退出并重新打开 DSH Desktop。', {
+      kind: 'offline',
+      retryable: true,
+    })
   }
   try {
     return JSON.parse(text) as T
   } catch {
-    throw new Error(`DSH 返回了无法解析的响应（HTTP ${r.status}）。请完整重启 DSH Desktop。`)
+    throw new HostRequestError(`DSH 返回了无法解析的响应（HTTP ${r.status}）。请完整重启 DSH Desktop。`, {
+      kind: 'protocol',
+      status: r.status,
+      retryable: true,
+    })
   }
 }
 
@@ -485,7 +572,7 @@ export async function fetchState(options: {
   projectId?: string
   workspaceId?: string
   revision?: number
-  view?: 'board' | 'notify'
+  view?: 'board'
 } = {}): Promise<StateResponse> {
   const query = new URLSearchParams({ view: options.view ?? 'board' })
   if (options.projectId) query.set('projectId', options.projectId)
@@ -497,6 +584,27 @@ export async function fetchState(options: {
       workflowSnapshots?: Record<string, { steps: unknown; edges: unknown }>
     }
   }>(r, '读取工作台')
+  if (response.ok === false) {
+    const code = response.error?.code
+    const kind = code === 'unauthorized' || code === 'unauthenticated'
+      ? 'auth'
+      : code === 'unavailable' || code === 'store_unavailable'
+        ? 'unavailable'
+        : 'protocol'
+    throw new HostRequestError(response.error?.message ?? '读取工作台失败。', {
+      kind,
+      status: r.status,
+      retryable: true,
+    })
+  }
+  if (!response.unchanged && !response.state) {
+    // 没有 state 的「成功」响应不能交给面板当成「没有项目」。
+    throw new HostRequestError('宿主返回了空的工作台数据，正在重试。', {
+      kind: 'protocol',
+      status: r.status,
+      retryable: true,
+    })
+  }
   const snapshots = response.state?.workflowSnapshots
   if (snapshots && response.state) {
     for (const ticket of response.state.tickets as Array<Ticket & { workflowSnapshotId?: string }>) {
@@ -636,6 +744,23 @@ export function doneLabel(ticket: Ticket, workflows?: WorkflowDef[]): string {
   }
   if (ticket.releaseRecord) return [base, version].filter(Boolean).join(' · ')
   return base
+}
+
+/**
+ * #120 done 票的完成方式紧凑标签（看板卡片 / 列表行 / 详情页头部共用）：
+ * - 有 completion：方式名 + 上线版本号（缺省时按 modeId 在本票流程声明里找 name）；
+ * - 只有 releaseRecord.version：固定「已上线 · <版本号>」；
+ * - 两者都没有 / 非 done：空串，老票保持原样不显示。
+ * 文案与 doneLabel 同源（版本号以发布记录为准，没有才用 completion.version），只读票上数据。
+ */
+export function completionTag(ticket: Ticket, workflows?: WorkflowDef[]): string {
+  if (ticket.status !== 'done') return ''
+  const base = SYSTEM_LABEL.done ?? '完成'
+  const label = doneLabel(ticket, workflows)
+  const detail = label.startsWith(`${base} · `) ? label.slice(base.length + 3) : ''
+  if (!detail) return ''
+  // 老票只有发布记录时 doneLabel 只带版本号；标签要明确标出「已上线」。
+  return ticket.completion ? detail : `已上线 · ${detail}`
 }
 
 export { declaredCompletionModes }

@@ -4,6 +4,7 @@
 import { useEffect, useState, type CSSProperties } from 'react'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 import { command, projectWorkflowIds } from './api'
+import { useEnterSubmit } from './enter-submit'
 
 /** 流程页用到的项目字段：默认流程 + 登记列表 + id（登记命令要 projectId）。 */
 export interface FlowTemplateScope {
@@ -319,6 +320,8 @@ export function NewTemplateDialog(props: {
       choice,
     )
   }
+  // #116：模板名称输入框在输入法组合中按回车只上屏，不提交新建模板。
+  const enterSubmit = useEnterSubmit(submit)
   return (
     <div
       role="dialog"
@@ -359,7 +362,7 @@ export function NewTemplateDialog(props: {
             value={name}
             placeholder="模板名称"
             onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && submit()}
+            {...enterSubmit}
             style={control}
           />
         </label>

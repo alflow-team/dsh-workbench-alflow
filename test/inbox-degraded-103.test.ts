@@ -79,7 +79,7 @@ describe('#103 ② sanitizeStore 退化来源标记', () => {
 })
 
 describe('#103 ② migrateInbox 豁免退化事件', () => {
-  it('AC-13/AC-16 退化事件不因 superseded 标已读；真正的 task_stuck / task_timeout 照旧；项目级 main_changed 迁移后仍未读', async () => {
+  it('AC-13/AC-16 退化事件保留 degradedFrom 并 fail-closed 到 log；task_stuck/timeout 与 main_changed 同口径只留痕', async () => {
     const { project, ticket } = await seededProject()
     const store = (service as any).store
     await store.update((state: any) => {
@@ -91,21 +91,24 @@ describe('#103 ② migrateInbox 豁免退化事件', () => {
       ]
     })
     // store.update 的 sanitize 已把未知类型退化成 task_stuck 并记录来源。
-    const before = Object.fromEntries((await service.listInbox()).map((item) => [item.id, item]))
+    const before = Object.fromEntries(((await service.read()).state.inbox ?? []).map((item) => [item.id, item]))
     expect(before.degraded).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: false })
     expect(before.mc).toMatchObject({ type: 'main_changed', read: false })
 
     const result = await service.migrateInbox({ now: clock })
-    expect(result.read).toBe(2)
-    const after = Object.fromEntries((await service.listInbox()).map((item) => [item.id, item]))
-    expect(after['real-stuck']?.read).toBe(true)
-    expect(after['real-timeout']?.read).toBe(true)
-    expect(after.degraded?.read).toBe(false)
-    expect(after.mc?.read).toBe(false)
-    expect((await service.listInbox({ unreadOnly: true })).map((item) => item.id).sort()).toEqual(['degraded', 'mc'])
+    // #130：迁移不改 read（历史 read 保持）；所有不可成为用户待办的旧记录转 log 关闭。
+    expect(result.read).toBe(0)
+    expect(result.report).toMatchObject({ totalLegacy: 4, keptUser: 0, movedToLog: 4, unknown: 3 })
+    const after = Object.fromEntries((await service.listInbox({ recipient: 'all', scope: 'all' })).map((item) => [item.id, item]))
+    expect(after.degraded).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', degradedFrom: 'future_type', read: false })
+    expect(after['real-stuck']).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', read: false })
+    expect(after['real-timeout']).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', read: false })
+    expect(after.mc).toMatchObject({ messageType: 'log.main_changed', recipient: 'log', status: 'resolved', read: false })
+    expect(await service.listInbox()).toEqual([])
+    expect(await service.listMainQueue()).toEqual([])
   })
 
-  it('AC-14 归档项目 / 孤儿票 / 过期三条自动标已读规则对退化事件仍然生效', async () => {
+  it('AC-14 归档项目 / 孤儿票 / 过期退化事件：仍保留 degradedFrom，全部 fail-closed 到 log，不改 read', async () => {
     const { project } = await seededProject()
     const archived = await service.createProject({ name: '归档项目', defaultWorkflowId: flow.templateId })
     const archivedTicket = await service.createTicket({ projectId: archived.id, title: '归档票' })
@@ -120,11 +123,15 @@ describe('#103 ② migrateInbox 豁免退化事件', () => {
       ]
     })
     const result = await service.migrateInbox({ now: clock })
-    const after = Object.fromEntries((await service.listInbox()).map((item) => [item.id, item]))
-    expect(after['degraded-archived']).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: true })
-    expect(after['degraded-orphan']).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: true })
-    expect(after['degraded-expired']).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: true })
-    expect(after['degraded-fresh']).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: false })
-    expect(result.read).toBe(3)
+    expect(result.read).toBe(0)
+    expect(result.report).toMatchObject({ totalLegacy: 4, keptUser: 0, movedToLog: 4, unknown: 4 })
+    const after = Object.fromEntries((await service.listInbox({ recipient: 'all', scope: 'all' })).map((item) => [item.id, item]))
+    for (const id of ['degraded-archived', 'degraded-orphan', 'degraded-expired', 'degraded-fresh']) {
+      expect(after[id]).toMatchObject({
+        messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved',
+        degradedFrom: 'future_type', read: false,
+      })
+    }
+    expect(await service.listInbox()).toEqual([])
   })
 })

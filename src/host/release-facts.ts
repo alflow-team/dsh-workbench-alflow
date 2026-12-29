@@ -12,6 +12,9 @@ import { DEFAULT_WORKBENCH_UPDATE_FEED } from '../runtime/auto-update'
 
 const PROBE_TIMEOUT_MS = 8000
 
+/** #114 B3：发版事实对账间隔 —— 60s（#102）→ 5min（历史 done 票已跳过，在途票才探测）。 */
+export const RELEASE_FACTS_INTERVAL_MS = 5 * 60_000
+
 export interface ReleaseFactsDeps {
   service: WorkbenchService
   fetchImpl?: typeof fetch
@@ -190,8 +193,11 @@ function candidateReleaseTickets(state: Pick<Store, 'tickets'>, ticketId?: strin
   return state.tickets.filter((ticket) =>
     ticket.workflowId === 'release-flow'
     && !ticket.archived
+    // #114 B1：只对在途发版票（stocking / pending-release / production-deploy / production-smoke 等）
+    // 对账。done / cancelled 是终态：历史发版票不再复核（否则 mismatch 永远 true → 每轮重写票面
+    // → updatedAt 变 → outbox 永不空、两台设备互相写互相拉）。
+    && ticket.status !== 'done'
     && ticket.status !== 'cancelled'
-    && (ticket.status === 'done' || !!ticket.deployedRev)
     && !releaseFactsSettled(ticket)
     && (!ticketId || ticket.id === ticketId))
 }

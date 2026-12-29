@@ -53,8 +53,9 @@ function isInteractionActivity(activity: Activity): boolean {
   if (!activity.ticketId) return false
   if (activity.type === 'reply') return true
   if (activity.type !== 'comment') return false
-  if (activity.text.trim().startsWith('📨 给用户留言')) return false
-  return activity.actor === 'user' || activity.actor === 'main'
+  // #131 审查 r2 B5：过程记录保留全量历史（含 log / main 留痕）。notify_user 写的「📨 给用户留言」就是该消息
+  // 在活动流里的历史来源（同页 AgentMessageCard 已删除）；不再按文案排除，也不重放 inbox 行、不计未读。
+  return activity.actor === 'user' || activity.actor === 'main' || activity.actor === 'log'
 }
 
 function isTraceEvent(activity: Activity): boolean {

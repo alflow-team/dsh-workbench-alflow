@@ -5,7 +5,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { InboxEvent, LiveNode, Project, RuntimeView, Ticket, TicketExecutionStatus, WorkflowDef } from './api'
 import type { ProjectTypeDef, RoleDef } from '../src/roles/registry'
-import { columnLabel, command, fetchRuntime, fetchState, hasRunningNode, projectWorkflowIds, readJsonResponse, remainingSteps, resolveFlowTemplateId, searchTickets, type StateResponse } from './api'
+import { columnLabel, command, fetchRuntime, fetchState, hasRunningNode, hostFailureInfo, projectWorkflowIds, readJsonResponse, remainingSteps, resolveFlowTemplateId, searchTickets, type HostFailureInfo, type StateResponse } from './api'
+import { loadFailureCopy, workbenchLoadPhase } from './load-state'
 import { SkipRemainingDialog } from './skip-dialog'
 import { Kanban } from './kanban'
 import { Detail } from './detail'
@@ -13,11 +14,20 @@ import { WorkflowEditor } from './editor'
 import { ProjectWorkflowsSection, TemplateRegisterChecks, projectWorkflowsInput, type TemplateRegisterChoice } from './flow-templates'
 import { RolesPanel } from './roles'
 import { InboxPanel } from './inbox'
+import { userTodosFrom, unreadCount as countUnreadTodos } from './user-inbox'
+import { mainClaimRequest, mainClaimResponseFailure, type MainClaimHostResult, type MainClaimNotice } from './main-claim'
 import { AutomationPanel } from './automation'
 import { DiskPanel } from './disk'
 import { EnvTemplatePanel } from './env'
 import { DeliveryConfigPanel } from './delivery'
-import { startTaskSession as startTask, type WorkbenchService, type WorkspaceInfo } from './platform'
+import {
+  startTaskSession as startTask,
+  claimMainForSession,
+  reconcileMainIdentity,
+  shortSessionIdForUi,
+  type WorkbenchService,
+  type WorkspaceInfo,
+} from './platform'
 import { openHref } from './open'
 import { WORKBENCH_VARIANT } from '../src/variant'
 import {
@@ -34,6 +44,7 @@ import {
 } from './navigation'
 import type { NavigationIntent } from '../src/host/alflow-workbench'
 import { ModelPickerDialog, type ModelPick } from './model-picker'
+import { useEnterSubmit } from './enter-submit'
 import { loadOpenTicket, saveOpenTicket } from './open-ticket-state'
 import { UpdateStatusBar } from './update-status'
 import type { WorkspacePanelAction } from './workspace-menu'
@@ -223,6 +234,9 @@ async function copyText(text: string): Promise<boolean> {
 
 export function WorkbenchPanel({ service, active, workspaceOverride, initialWorkspaceAction, initialNavId, initialProjectId }: PanelProps) {
   const [data, setData] = useState<StateResponse | null>(null)
+  // 首次加载没拿到数据时的失败信息；有 data 后保留旧数据，不把界面清成空项目态。
+  const [loadFailure, setLoadFailure] = useState<HostFailureInfo | null>(null)
+  const lastLoadFailureRef = useRef('')
   const [runtime, setRuntime] = useState<RuntimeView | null>(null)
   // #49：顶部不再展示 error / notice / navNotice（只保留 UpdateStatusBar）。setter 保留：error 仍进事件账本，
   // notice / navNotice 静默；都按原时限自动清空，避免残留。
@@ -250,6 +264,14 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   const [navNotice, setNavNotice] = useState('')
   const [highlightTicket, setHighlightTicket] = useState<{ id: string; seq: number } | null>(null)
   const [highlightEvent, setHighlightEvent] = useState<{ id: string; seq: number } | null>(null)
+  /** #131：收件箱 → 详情处理区焦点（focus 锚点 + 1.6s 高亮）；换票/普通入口清空。 */
+  const [detailFocus, setDetailFocus] = useState<{ ticketId: string; focus: string; seq: number } | null>(null)
+  /** #131：收件箱筛选受控（父任务入口切到「待你回复」）。 */
+  const [inboxFilter, setInboxFilter] = useState<'all' | 'reply' | 'acceptance' | 'confirm' | 'release'>('all')
+  /** #131：project focus（main-settings）落点：切到项目设置后滚动 / 聚焦 / 高亮对应区块。 */
+  const [settingsFocus, setSettingsFocus] = useState<{ focus: string; seq: number } | null>(null)
+  /** #131：项目设置里「重新设为 main」的就地反馈（顶部 notice 已按 #49 移除）；反馈绑定项目 id，租约被占时需二次确认才 force。 */
+  const [mainClaim, setMainClaim] = useState<MainClaimNotice>({ busy: false, text: '', tone: '' })
   const [roundFocus, setRoundFocus] = useState<{ ticketId: string; node: string; round: number; seq: number } | null>(null)
   const [boardViewRequest, setBoardViewRequest] = useState<{ view: 'kanban' | 'list'; seq: number } | null>(null)
   const [explicitProjectId, setExplicitProjectId] = useState(initialProjectId ?? '')
@@ -282,6 +304,26 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     setWorkspaceBindingMode(false)
     setTab('board')
   }, [initialWorkspaceAction, workspaceOverride?.workspaceId])
+  // #131：project focus（main-settings）落点：切到项目设置后等区块渲染，滚动 / 聚焦 / 高亮 1.6s。
+  useEffect(() => {
+    if (!settingsFocus || tab !== 'env') return
+    const focus = settingsFocus.focus.replace(/[^a-zA-Z0-9_-]/g, '')
+    let raf = 0
+    let tries = 0
+    const apply = () => {
+      const node = document.querySelector<HTMLElement>(`[data-focus="${focus}"]`)
+      if (!node) {
+        if (++tries < 30) raf = requestAnimationFrame(apply)
+        return
+      }
+      node.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      node.focus?.({ preventScroll: true })
+      node.setAttribute('data-focus-highlight', '1')
+      setTimeout(() => node.removeAttribute('data-focus-highlight'), 1600)
+    }
+    raf = requestAnimationFrame(apply)
+    return () => cancelAnimationFrame(raf)
+  }, [settingsFocus, tab])
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   // 工作台与右侧会话的分栏：平台用 --workbench-business-width 控制，这里给一个可拖动的手柄并记住宽度。
@@ -319,6 +361,7 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   const searchRef = useRef<HTMLInputElement>(null)
 
   const state = data?.state
+  const loadPhase = workbenchLoadPhase(data !== null, loadFailure)
   const projects = useMemo(() => (state?.projects ?? []).filter((p) => !p.archived), [state])
   const workflows = state?.workflows ?? []
   const workspaceId = workspace?.workspaceId
@@ -403,20 +446,24 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       return !project || pid === project.id
     }) as InboxEvent[]
   }, [state, project?.id])
+  // #131 收件箱：state.inbox 经 #130 过滤后交给客户端；这里再做一次 canonical 必填校验（fail-closed），
+  // 不读 legacy type/kind。没有 canonical 字段的旧记录不会进入收件箱（宁缺勿噪）。
+  const userInbox = useMemo(() => userTodosFrom(inbox), [inbox])
   const projectNames = useMemo(() => Object.fromEntries((state?.projects ?? []).map((p) => [p.id, p.name])), [state])
   const secretAudit = useMemo(
     () => (state?.activities ?? []).filter((a) => a.projectId === project?.id && a.type === 'secret').slice(-3),
     [state, project?.id],
   )
-  const unreadInbox = useMemo(() => inbox.filter((e) => !e.read), [inbox])
+  const userInboxUnread = useMemo(() => countUnreadTodos(userInbox), [userInbox])
+  // #131：未读徽标只统计 user pending 且 read=false（main/log/已关闭不计）。
   const unreadByTicket = useMemo(() => {
     const map: Record<string, number> = {}
-    for (const e of unreadInbox) {
-      if (!e.ticketId) continue
+    for (const e of userInbox) {
+      if (e.read || !e.ticketId) continue
       map[e.ticketId] = (map[e.ticketId] ?? 0) + 1
     }
     return map
-  }, [unreadInbox])
+  }, [userInbox])
 
   const clearConnectionError = () => setErrorState((current) => (
     /^(本地 DSH 宿主已断开|DSH 返回了)/.test(current) ? '' : current
@@ -430,17 +477,65 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       ...(revision !== undefined ? { revision } : {}),
     }).then((response) => {
       clearConnectionError()
+      lastLoadFailureRef.current = ''
+      setLoadFailure(null)
       if (response.unchanged) return
       loadedScopeRef.current = response.projectId ?? scope
       setData(response)
-    }).catch((e: Error) => setError(e.message))
+    }).catch((e: Error) => {
+      const failure = hostFailureInfo(e)
+      const failureKey = `${failure.kind}:${failure.status ?? ''}`
+      if (lastLoadFailureRef.current !== failureKey) {
+        // 只在连接状态变化时留一条日志，便于下次复现 401 / 断连；自动重试不刷屏。
+        lastLoadFailureRef.current = failureKey
+        console.warn(`[alflow-workbench] 读取工作台失败（${failureKey}），自动重连中`)
+      }
+      setLoadFailure(failure)
+      // 宿主重启 / 切网 / 热更新期间的短暂失败由自动重连处理，不反复写问题账本。
+      if (!failure.retryable) setError(e.message)
+    })
+  }
+  /**
+   * #131 PRD A-2 / UI §6.3：项目 main 设置的唯一写入动作——把当前会话重新登记为项目 main（权限语义由 host 校验）。
+   * 审查 r2 N10：首次点击不带 force；遇 main_lease_held 明确提示并等用户再点「确认强制接管」，
+   * 二次确认才带 force + reason 接管（旧持有者会收到通知）。
+   */
+  const claimCurrentSessionAsMain = async (force = false) => {
+    const sessionId = currentSessionId || service?.currentSession()
+    if (!project) return
+    const projectId = project.id
+    if (!sessionId) {
+      setMainClaim({ busy: false, text: '当前没有可登记的会话', tone: 'error', projectId })
+      return
+    }
+    if (project.mainSessionId === sessionId) {
+      setMainClaim({ busy: false, text: '当前会话已是项目 main', tone: 'ok', projectId })
+      return
+    }
+    setMainClaim({ busy: true, text: force ? '正在接管 main…' : '', tone: '', projectId })
+    try {
+      const r = await command<MainClaimHostResult>({ op: 'session.claimMain', input: mainClaimRequest(projectId, sessionId, force) })
+      // 审查 r3 B6：host 的租约冲突是「外层 ok=true + result.ok=false」；两层都成功才算登记成功。
+      const failure = mainClaimResponseFailure(r)
+      if (failure) {
+        setMainClaim({ ...failure, projectId })
+        return
+      }
+      setMainClaim({ busy: false, text: '当前会话已重新登记为项目 main', tone: 'ok', projectId })
+      await reload()
+    } catch (e) {
+      setMainClaim({ busy: false, text: `重新登记 main 失败：${e instanceof Error ? e.message : String(e)}`, tone: 'error', projectId })
+    }
   }
   const reloadRuntime = () => fetchRuntime()
     .then((value) => {
       clearConnectionError()
       setRuntime(value)
     })
-    .catch((e: Error) => setError(e.message))
+    .catch((e: Error) => {
+      const failure = hostFailureInfo(e)
+      if (!failure.retryable) setError(e.message)
+    })
   const pollState = () => {
     if (pollingStateRef.current) return
     pollingStateRef.current = true
@@ -455,6 +550,18 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       pollingRuntimeRef.current = false
     })
   }
+  const retryInitialLoad = () => {
+    setLoadFailure(null)
+    pollState()
+  }
+  // 首次加载失败：加载中 / 加载失败两种状态之外不渲染空项目态；这里自动重试，恢复后 reload 直接写入 data。
+  useEffect(() => {
+    if (loadPhase !== 'failed' || !loadFailure) return
+    const timer = setInterval(() => {
+      if (!document.hidden) pollState()
+    }, loadFailure.retryable ? 1500 : 5000)
+    return () => clearInterval(timer)
+  }, [loadPhase, loadFailure])
   // 点击任意任务：入口 → navigateFromUi(open_ticket) → Host 校验 → 统一应用器 commit。
   // 提交侧仍在这里：setOpenTicket + 受守卫的「切到任务主会话」（含归档 / 未知会话预检）。
   const switchToTicketSession = (ticket: Ticket) => {
@@ -497,7 +604,7 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   }
 
   /** UI 入口（看板卡片 / 父子任务链接 / 收件箱「查看」/ 通知点击）：统一走 ui.navigate(open_ticket)。 */
-  const openTicketFromUi = (id: string) => {
+  const openTicketFromUi = (id: string, focus?: string) => {
     const ticket = state?.tickets.find((x) => x.id === id)
     // 现有跨项目守卫：任务在别的工作区项目里时保留原提示，不自动切工作区。
     if (ticket && (!project || ticket.projectId !== project.id)) {
@@ -505,6 +612,9 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       setNotice(`任务 #${ticket.number} 在项目「${other?.name ?? ''}」里，请切到它所在的工作区`)
       return
     }
+    // #131：收件箱主操作直达处理区（reply / acceptance / …），不先落在详情顶部。
+    if (focus) setDetailFocus({ ticketId: id, focus, seq: ++navigationSeqRef.current })
+    else setDetailFocus(null)
     void navigateFromUi({ action: 'open_ticket', ticket: id })
   }
   // #16 导航提交依赖：plan 只经 commitNavigation 写这些面板状态（tab / 详情 / 折叠轮次 / 文档 / 高亮）。
@@ -572,10 +682,14 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     }
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
+    window.addEventListener('online', onVisible)
+    window.addEventListener('pageshow', onVisible)
     return () => {
       clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
+      window.removeEventListener('online', onVisible)
+      window.removeEventListener('pageshow', onVisible)
     }
   }, [])
   // 有运行中的节点子代理时每 3s：读一次各节点的最新输出（卡片实时行 + 详情 transcript）；没有就停。
@@ -795,23 +909,19 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       .catch(() => undefined)
   }, [state, workspaceId, workspace?.path, workspace?.title, workspaceProjects.length])
 
-  // 右侧当前会话就是这个项目的 main：会话变化 / 项目变化时登记（幂等）。子代理会话不能登记，host 会拒绝，这里不提示。
+  // #114：切换会话不再自动 claimMain（main 只能由「新会话」流程或用户显式操作登记）。
+  // 这里只请求宿主对齐「同一段对话」的会话 id：会话被 DSH 恢复 / rewind 后 header.id 变了，
+  // 且新 id 与现有 main 是同一对话时用它自愈；切到别的会话 / 子代理 / 其它工作区会话时宿主 no-op。
   useEffect(() => {
     const sessionId = currentSessionId || service?.currentSession()
-    if (!sessionId || !project || project.mainSessionId === sessionId) return
+    if (!sessionId || !project) return
     if (workspaceOverride && service?.workspaceFor) {
       const sessionWorkspace = service.workspaceFor(sessionId)
       if (sessionWorkspace && sessionWorkspace.workspaceId !== workspaceOverride.workspaceId) return
     }
-    void command({ op: 'session.claimMain', input: { projectId: project.id, sessionId } })
-      .then((r) => {
-        // subagent_session / session_not_found 是目标会话不可用（不是本面板出错），与既有口径一致不弹错。
-        if (!r.ok && r.error?.code !== 'subagent_session' && r.error?.code !== 'session_not_found') {
-          setError(`主会话登记失败：${r.error?.message ?? ''}`)
-        }
-        if (r.ok) void reload()
-      })
-      .catch((e: Error) => setError(`主会话登记失败：${e.message}`))
+    void reconcileMainIdentity(project.id, sessionId)
+      .then((changed) => (changed ? reload() : undefined))
+      .catch(() => undefined)
   }, [service, project?.id, currentSessionId, workspaceOverride?.workspaceId])
 
   // 快捷键走捕获阶段并 stopPropagation：Esc 只关我们自己的浮层（菜单 / 快照 / 详情），
@@ -892,6 +1002,8 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     setTab('board')
     await reload()
   }
+  // #116：输入法组合中的回车只上屏，不创建项目 / 任务。
+  const newProjectEnter = useEnterSubmit(() => void createProject())
 
   const bindExistingProject = async () => {
     if (!workspaceId || !bindProjectId) return
@@ -925,6 +1037,7 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       const r = await startTask(service, wsId, project, model, sessionTitle)
       if (r.titleResult && !r.titleResult.ok) setNotice(`会话已创建，但标题设置失败：${r.titleResult.error ?? '未知原因'}`)
       if (r.modelResult && !r.modelResult.ok) setNotice(`会话已创建，但模型应用失败：${r.modelResult.error ?? '未知原因'}`)
+      if (r.claimResult && !r.claimResult.ok) setNotice(`会话已创建，但没有登记为项目 main：${r.claimResult.error ?? '未知原因'}`)
       if (r.seedResult && !r.seedResult.ok) setNotice(`会话已创建，但初始任务说明发送失败：${r.seedResult.error ?? '未知原因'}`)
     } catch (e) {
       setError(`新建会话失败：${(e as Error).message}`)
@@ -967,6 +1080,7 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     setDraft('')
     await reload()
   }
+  const newTicketEnter = useEnterSubmit(() => void createTicket())
 
   const move = async (ticket: Ticket, to: string, skip?: { reason: string }) => {
     const r = await command<{ activity: { text: string } }>({
@@ -1171,6 +1285,25 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     void fn()
   }
 
+  const loadFailureView = loadPhase === 'failed' && loadFailure ? loadFailureCopy(loadFailure) : null
+  const loadingState = (
+    <div role="status" aria-live="polite" style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+      <div style={{ fontSize: 15, fontWeight: 600 }}>正在加载工作台…</div>
+      <div style={{ opacity: 0.6, fontSize: 12 }}>正在读取本地任务数据</div>
+    </div>
+  )
+  const loadFailedState = loadFailureView ? (
+    <div role="alert" aria-live="assertive" style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 24, textAlign: 'center' }}>
+      <div style={{ fontSize: 15, fontWeight: 600 }}>{loadFailureView.title}</div>
+      <div style={{ opacity: 0.7, fontSize: 12, maxWidth: 420 }}>{loadFailureView.detail}</div>
+      <div style={{ opacity: 0.55, fontSize: 11 }}>{loadFailureView.hint}</div>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 2 }}>
+        <button type="button" style={primaryBtn} onClick={retryInitialLoad}>立即重试</button>
+        <span style={{ opacity: 0.55, fontSize: 11 }}>{loadFailure?.retryable === false ? '每 5 秒自动重试' : '正在自动重试…'}</span>
+      </div>
+    </div>
+  ) : null
+
   const emptyState = (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
       {!currentSessionId ? (
@@ -1316,7 +1449,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
 :where(.af) :where(button){background:var(--af-surface-2);border:1px solid var(--af-border-soft);border-radius:var(--af-radius-sm);font-family:inherit;transition:background-color .15s,border-color .15s,opacity .15s}
 :where(.af) :where(button:hover:not(:disabled)){background:var(--af-hover);border-color:var(--af-border)}
 .af button:disabled{opacity:.5;cursor:not-allowed}
-.af-hover:hover{background:var(--af-hover)}.af-tab:hover{background:var(--af-hover)}.af-split:hover{background:rgba(65,118,230,.18)}`}</style>
+.af-hover:hover{background:var(--af-hover)}.af-tab:hover{background:var(--af-hover)}.af-split:hover{background:rgba(65,118,230,.18)}[data-focus-highlight]{outline:2px solid var(--af-accent)!important;outline-offset:2px;border-radius:8px}@media(prefers-reduced-motion:reduce){[data-focus-highlight]{outline-offset:0}}`}</style>
 
       {/* ① 头部：项目上下文 + 搜索；低频操作收进「更多」。窄面板放不下时整体换行，「+ 新会话」和「⋯」不会被挤出去。 */}
       <header style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 34, flexShrink: 0, flexWrap: 'wrap', rowGap: 6 }}>
@@ -1350,7 +1483,11 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           </>
         ) : (
           <span style={{ opacity: 0.6, fontSize: 12 }}>
-            {workspace ? `工作区 ${workspace.title}` : currentSessionId ? '当前会话不在任何工作区里' : '还没有打开会话'}
+            {loadPhase === 'loading'
+              ? '正在加载工作台…'
+              : loadPhase === 'failed'
+                ? '工作台连接中断'
+                : workspace ? `工作区 ${workspace.title}` : currentSessionId ? '当前会话不在任何工作区里' : '还没有打开会话'}
           </span>
         )}
         <span style={{ flex: '1 1 0', minWidth: 8 }} />
@@ -1399,6 +1536,9 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               <div style={{ borderTop: '1px solid rgba(127,127,127,0.2)', margin: '4px 0' }} />
               <div style={{ fontSize: 10, opacity: 0.5, padding: '4px 8px 2px' }}>项目</div>
               <MenuItem onClick={fromMenu(() => setNewProjectOpen(true))}>新建项目…</MenuItem>
+              {project && currentSessionId && project.mainSessionId !== currentSessionId && (
+                <MenuItem onClick={fromMenu(() => void claimCurrentSessionAsMain())}>设为当前会话 main…</MenuItem>
+              )}
               {workspaceId && project && (
                 <MenuItem onClick={fromMenu(unbindCurrentProject)}>解除当前项目绑定…</MenuItem>
               )}
@@ -1446,7 +1586,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             value={newProject}
             placeholder="项目名"
             onChange={(e) => setNewProject(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void createProject()}
+            {...newProjectEnter}
             style={{ ...input, width: 180 }}
           />
           <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} style={select} aria-label="流程模板">
@@ -1480,7 +1620,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             placeholder="新任务标题，回车创建"
             disabled={!project}
             onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void createTicket()}
+            {...newTicketEnter}
             style={{ ...input, flex: '1 1 180px', minWidth: 140, borderRadius: 10, padding: '6px 12px' }}
           />
           <select value={ticketRole} onChange={(e) => setTicketRole(e.target.value)} style={select} title="新任务的负责角色；留空按流程入口节点自动分配" aria-label="新任务角色">
@@ -1541,8 +1681,8 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               }}
             >
               {t.label}
-              {t.id === 'inbox' && unreadInbox.length > 0 && (
-                <span style={{ marginLeft: 4, fontSize: 10, background: '#c0392b', color: '#fff', borderRadius: 8, padding: '0 5px', lineHeight: '14px', display: 'inline-block' }}>{unreadInbox.length}</span>
+              {t.id === 'inbox' && userInboxUnread > 0 && (
+                <span style={{ marginLeft: 4, fontSize: 10, background: '#c0392b', color: '#fff', borderRadius: 8, padding: '0 5px', lineHeight: '14px', display: 'inline-block' }}>{userInboxUnread > 99 ? '99+' : userInboxUnread}</span>
               )}
             </button>
           ))}
@@ -1563,7 +1703,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
       </div>
 
       {/* ③ 内容区 */}
-      {tab === 'flow' ? (
+      {loadPhase === 'loading' ? loadingState : loadPhase === 'failed' ? loadFailedState : tab === 'flow' ? (
         <WorkflowEditor
           workflows={workflows}
           roles={roles}
@@ -1575,15 +1715,20 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
         />
       ) : tab === 'inbox' ? (
         <InboxPanel
-          inbox={inbox}
+          inbox={userInbox}
           projectNames={projectNames}
           onChanged={reload}
           onError={setError}
           onOpenTicket={openTicketFromUi}
           highlight={highlightEvent}
-          onOpenProject={(id) => {
+          filter={inboxFilter}
+          onFilterChange={setInboxFilter}
+          onOpenProject={(id, focus) => {
             if (!project || id !== project.id) return setNotice('这个事件属于其它工作区的项目，请切到对应工作区')
+            // #131 QA：project + main-settings 落到项目设置的 main 区块（滚动 / 聚焦 / 高亮），并执行「重新设为 main」。
             setTab('env')
+            if (focus) setSettingsFocus({ focus, seq: Date.now() })
+            if (focus === 'main-settings') void claimCurrentSessionAsMain()
           }}
         />
       ) : tab === 'roles' ? (
@@ -1609,6 +1754,47 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             }}
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px 24px', alignContent: 'flex-start' }}>
+              {/* #131：project + main-settings 落点（PRD A-2 / UI §6.3）。收件箱「重新设为 main」直达此处并执行登记。 */}
+              <section
+                data-focus="main-settings"
+                id="focus-main-settings"
+                tabIndex={-1}
+                style={{ flex: '1 1 100%', outline: 'none', border: '1px solid var(--af-border-soft)', borderRadius: 8, padding: '9px 12px', background: 'var(--af-surface-2)', fontSize: 12 }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13 }}>项目 main 会话</strong>
+                  <span style={{ opacity: 0.75 }}>
+                    {project.mainSessionId ? '已登记' : '未登记'}
+                  </span>
+                  <span style={{ flex: 1 }} />
+                  <button
+                    type="button"
+                    disabled={mainClaim.busy || !(currentSessionId || service?.currentSession()) || project.mainSessionId === (currentSessionId || service?.currentSession())}
+                    onClick={() => void claimCurrentSessionAsMain()}
+                    style={{ ...btn, fontWeight: 600 }}
+                    title="把当前会话重新登记为这个项目的 main（由宿主校验会话权限）"
+                  >
+                    {mainClaim.busy ? '登记中…' : '重新设为 main'}
+                  </button>
+                  {mainClaim.projectId === project.id && mainClaim.needForce && (
+                    <button
+                      type="button"
+                      data-testid="force-main"
+                      disabled={mainClaim.busy || !(currentSessionId || service?.currentSession())}
+                      onClick={() => void claimCurrentSessionAsMain(true)}
+                      style={{ ...btn, fontWeight: 600, borderColor: 'var(--af-danger)', color: 'var(--af-danger)' }}
+                      title="立即接管其它会话或设备持有的 main 租约（旧持有者会收到通知）"
+                    >
+                      {mainClaim.busy ? '接管中…' : '确认强制接管'}
+                    </button>
+                  )}
+                </div>
+                {mainClaim.text && mainClaim.projectId === project.id && (
+                  <div role={mainClaim.tone === 'error' ? 'alert' : 'status'} style={{ marginTop: 6, color: mainClaim.tone === 'error' ? 'var(--af-danger)' : 'var(--af-ok)' }}>
+                    {mainClaim.text}
+                  </div>
+                )}
+              </section>
 
               <Section title="仓库" hint="任务工作区从这里创建；基线分支留空时使用仓库当前分支" style={{ flex: '1 1 260px' }}>
                 <input value={repoDraft} onChange={(e) => setRepoDraft(e.target.value)} placeholder="/abs/path/to/repo" style={{ ...input, ...mono, width: '100%' }} />
@@ -1724,8 +1910,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           project={project}
           workflows={workflows}
           roleLabel={roleLabel}
-          unreadInbox={unreadInbox.filter((e) => e.ticketId === selected.id)}
-          ticketInbox={inbox.filter((e) => e.ticketId === selected.id && e.type === 'agent_message')}
+          userTodos={userInbox}
           activities={activities}
           service={service}
           onChanged={reload}
@@ -1738,10 +1923,14 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           }}
           // #85：详情页子任务清单必须取不受搜索词过滤的全量项目票（子任务自己过滤 archived）。
           relatedTickets={allTickets}
-          // #106：子任务待回复透传用项目级全量 inbox（panel 已有，零新请求）；unreadInbox / ticketInbox 仍只含当前票。
-          relatedInbox={inbox}
+          // #131：父任务「待你回复」单条入口只数子任务 user.question；点击切到收件箱「待你回复」筛选。
+          onOpenPendingReplies={() => {
+            setInboxFilter('reply')
+            setTab('inbox')
+          }}
           onOpenTicket={openTicketFromUi}
           roundFocus={roundFocus}
+          focusRequest={detailFocus}
         />
       ) : (
         <div style={{ flex: 1, minHeight: 0 }}>
@@ -1760,7 +1949,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               revealSubtasks={query.trim() !== ''}
               onMove={moveWithSkipCheck}
               unreadByTicket={unreadByTicket}
-              unreadInbox={unreadInbox}
+              unreadInbox={[]}
               roleLabel={roleLabel}
               live={live}
               executionStatuses={executionStatuses}

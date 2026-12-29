@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import type { ModelCatalogView } from '../src/host/agent-session'
 import { command } from './api'
+import { useEnterSubmit } from './enter-submit'
 
 export interface ModelPick {
   provider: string
@@ -66,8 +67,6 @@ export function ModelPickerDialog(props: {
     }
   }, [open])
 
-  if (!open) return null
-
   const providerOf = (key: string) => key.slice(0, Math.max(0, key.indexOf('::')))
   const modelOf = (key: string) => key.slice(key.indexOf('::') + 2)
   const entry = catalog.providers.find((p) => p.id === providerOf(modelKey))?.models.find((m) => m.id === modelOf(modelKey))
@@ -77,6 +76,10 @@ export function ModelPickerDialog(props: {
     ? { provider: providerOf(modelKey), model: modelOf(modelKey), ...(selectedEffort ? { effort: selectedEffort } : {}) }
     : null
   const defaultLabel = catalog.defaultModel ? `跟随默认（${catalog.defaultModel.model}）` : '跟随 DSH 默认模型'
+  // #116：会话标题框在中文输入法组合中按回车只上屏，不创建会话。
+  const enterSubmit = useEnterSubmit(() => onConfirm(pick, sessionTitle.trim()), { enabled: !busy })
+
+  if (!open) return null
 
   return (
     <div
@@ -110,9 +113,14 @@ export function ModelPickerDialog(props: {
           placeholder="例如：修复登录失败"
           onChange={(e) => setSessionTitle(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !busy) onConfirm(pick, sessionTitle.trim())
-            if (e.key === 'Escape' && !busy) onCancel()
+            if (e.key === 'Escape') {
+              if (!busy) onCancel()
+              return
+            }
+            enterSubmit.onKeyDown(e)
           }}
+          onCompositionStart={enterSubmit.onCompositionStart}
+          onCompositionEnd={enterSubmit.onCompositionEnd}
           style={{ width: '100%', fontSize: 13, padding: '6px 8px', borderRadius: 6, marginBottom: 10, boxSizing: 'border-box' }}
         />
 

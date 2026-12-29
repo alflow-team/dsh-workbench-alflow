@@ -1,6 +1,6 @@
 {
   "name": "dsh-workbench-alflow",
-  "version": "1.36.46",
+  "version": "1.36.56",
   "private": true,
   "description": "AlFlow 开源版：本地工单 + workflow 节点驱动状态 + main 会话协调的 DSH 工作台插件（不含登录与跨设备能力）。",
   "type": "module",
@@ -57,6 +57,7 @@
     "build": "node scripts/build.mjs",
     "test": "vitest run",
     "check": "node scripts/check-package.mjs",
+    "verify:tgz": "node scripts/verify-release-tgz.mjs",
     "verify": "npm run build && tsc --noEmit && npm test && npm run check",
     "pack:local": "npm pack",
     "tooltest": "node scripts/tooltest/cli.mjs"

@@ -11,6 +11,7 @@ import type { StartupRecoveryCandidate, WorkbenchService } from '../domain/servi
 import type { AutoResumeReason, NodeSessionRef, Ticket, WorkflowStepDef } from '../domain/types'
 import { AUTO_RESUME_GRACE_MS, AUTO_RESUME_MAX, AUTO_RESUME_REASON_LABEL, RECOVERY_CATEGORY_LABEL } from '../domain/types'
 import { findStep, stepIdOf } from '../domain/workflow'
+import { implicitInheritEnabled, orchestratorCandidate } from '../domain/orchestrator'
 import { lastAssistantText, sessionFinished } from './settlement'
 import { lastGoal } from './round-outcome'
 
@@ -440,6 +441,9 @@ export function createAutoResumeWatcher(deps: AutoResumeDeps) {
       const candidates = (await service.listAutoResumeCandidates({ now: now(), graceMs, includeExhausted: true })).filter(
         (candidate) => !target || (candidate.ticketId === target.ticketId && candidate.nodeId === target.nodeId),
       )
+      // #55 R3-1：编排会话候选与 dispatch() 同口径（票 sessionId ?? 项目 main），不再只看 ticket.sessionId。
+      const { state: resumeState } = await service.snapshot()
+      const implicitInherit = implicitInheritEnabled(resumeState.settings)
       // maxPerRun 只限制「成功注入」的次数：exhausted / 门禁 / 部署 / live / 无 main 等候选会继续往后看，
       // 不能被前面的旧候选占满名额（否则旧票 starving 新票）。达到注入上限后停止，剩余候选等下次启动扫描。
       const injectedLimit = Math.max(0, maxPerRun)
@@ -472,8 +476,13 @@ export function createAutoResumeWatcher(deps: AutoResumeDeps) {
             outcomes.push({ ...base, action: 'blocked', reason: 'gate_or_side_effect' })
             continue
           }
-          if (!ticket.sessionId) {
-            await service.notifyResumeBlocked(ticketId, nodeId, '任务没有编排会话（ticket.sessionId 为空），无法注入续跑指令。请先在编排会话里认领任务 / 手动派发。')
+          const orchestratorSession = orchestratorCandidate(
+            ticket,
+            resumeState.projects.find((project) => project.id === ticket.projectId),
+            { implicitInherit },
+          )
+          if (!orchestratorSession) {
+            await service.notifyResumeBlocked(ticketId, nodeId, '任务没有编排会话（ticket.sessionId 为空且项目没有 main 会话），无法注入续跑指令。请先在编排会话里认领任务 / 手动派发。')
             outcomes.push({ ...base, action: 'blocked', reason: 'no_main_session' })
             continue
           }
@@ -578,7 +587,7 @@ export function createAutoResumeWatcher(deps: AutoResumeDeps) {
           try {
             const accepted = await controller.prompt(
               {
-                sessionId: ticket.sessionId,
+                sessionId: orchestratorSession,
                 requestId: randomUUID(),
                 mode: 'queue',
                 content: [{ type: 'text', text: directive }],
@@ -606,7 +615,7 @@ export function createAutoResumeWatcher(deps: AutoResumeDeps) {
           scheduleWatchdog(ticketId, nodeId, round)
           outcomes.push({ ...base, action: 'resumed', reason })
           injected += 1
-          log(`自动续跑：任务 #${ticket.number} 节点 ${nodeId} 第 ${round} 轮（${reason}），已向 main 会话 ${ticket.sessionId.slice(0, 8)} 注入指令`)
+          log(`自动续跑：任务 #${ticket.number} 节点 ${nodeId} 第 ${round} 轮（${reason}），已向 main 会话 ${orchestratorSession.slice(0, 8)} 注入指令`)
         } catch (error) {
           // 单票异常不能拖垮其它票：记失败结果 + 日志，下次启动再看。
           outcomes.push({ ...base, action: 'failed', reason: 'error' })

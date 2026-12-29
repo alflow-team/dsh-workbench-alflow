@@ -18,14 +18,16 @@ export interface RoleModelHookDeps {
   getSessionController?: () => SessionControllerLike | undefined
   /** DSH 0.3+ 目录服务；旧 getSessionController 保留作兼容。 */
   getModelCatalogServices?: () => Omit<ModelCatalogServices, 'sessionController'> | undefined
-  /** 合并节点子会话第一轮请求前登记，guard 才能放行 alflow_merge_check / alflow_merge。 */
+  /** 节点子会话第一轮请求前登记会话级工具放行表（nodeAgentTools 的结果；合并 / 发版节点额外拿工具）。 */
+  onNodeSession?: (sessionId: string, tools: readonly string[]) => void
+  /** 兼容旧名：合并节点子会话第一轮请求前登记，guard 才能放行 alflow_merge_check / alflow_merge。 */
   onMergeNodeSession?: (sessionId: string) => void
   log?: (message: string) => void
   warn?: (message: string) => void
 }
 
 export async function handleAgentCreatedForRoleModel(
-  deps: Pick<RoleModelHookDeps, 'service' | 'getSessionController' | 'getModelCatalogServices' | 'onMergeNodeSession' | 'log' | 'warn'>,
+  deps: Pick<RoleModelHookDeps, 'service' | 'getSessionController' | 'getModelCatalogServices' | 'onNodeSession' | 'onMergeNodeSession' | 'log' | 'warn'>,
   payload: AgentCreatedPayload,
 ): Promise<{ matched: boolean; ticketId?: string; nodeId?: string; result?: ApplyRoleModelResult }> {
   const agent = payload?.agent
@@ -83,7 +85,10 @@ export async function handleAgentCreatedForRoleModel(
   }
 
   // 第一轮请求前把工具集裁到节点子代理需要的范围；失败不影响执行。
-  restrictToolsForAgent(agent, deps.log, nodeAgentTools(target.ticket, target.nodeId))
+  const nodeTools = nodeAgentTools(target.ticket, target.nodeId)
+  restrictToolsForAgent(agent, deps.log, nodeTools)
+  // #106：会话级放行表登记（合并节点三件套 / 发版节点四件套）；旧 onMergeNodeSession 仍兼容。
+  deps.onNodeSession?.(sessionId, nodeTools)
   if (isMergeNode(target.ticket, target.nodeId)) deps.onMergeNodeSession?.(sessionId)
 
   const roleModel = await deps.service.getRoleModelForNode(target.ticket, target.nodeId)

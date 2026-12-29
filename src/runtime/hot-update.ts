@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { renameWithRetry } from '../utils/rename-retry'
 
@@ -50,6 +52,40 @@ export interface HotUpdateHmr {
   }>
 }
 
+/** 运行时安装器（生产为 DSH pluginManager，测试为桩）的入参。 */
+export interface ProfileInstallRequest {
+  packageName: string
+  version: string
+  /** 已复制到 profile 本地 imports 目录的 tgz 绝对路径，profile 依赖应固定到它。 */
+  tgzPath: string
+  profileDir: string
+  /**
+   * 必须在 DSH profile 写锁内（pluginManager.change 的 operation 中）执行；
+   * 校验 profile 清单 / lockfile 根 importer / node_modules 版本，失败抛错后由
+   * 安装器在同一把锁内恢复 package.json 与 pnpm-lock.yaml。
+   */
+  verify(): Promise<void>
+}
+
+export interface ProfileInstallResult {
+  ok: boolean
+  error?: string
+}
+
+/**
+ * Workbench self-update 需要的 profile 安装能力。真实实现必须通过 DSH 的受锁
+ * 包操作（pluginManager.change + runPnpm，不触发 HMR reload）更新
+ * `<profile>/package.json` 与 `pnpm-lock.yaml`，不得只手写 lockfile；安装与
+ * 校验失败的回滚也必须在这把锁内完成。
+ */
+export interface HotUpdateProfileSync {
+  /** 含 package.json / pnpm-lock.yaml 的 DSH profile 目录。 */
+  profileDir: string
+  /** profile 本地 tgz 目录；不传时从现有 file: 依赖推导（缺省 <profile>/../../imports）。 */
+  importsDir?: string
+  install(input: ProfileInstallRequest): Promise<ProfileInstallResult>
+}
+
 export interface HotUpdateResult {
   ok: boolean
   application: 'applied' | 'restart-required' | 'failed'
@@ -85,6 +121,10 @@ export interface HotUpdateManifest {
   /** 依赖变更被拒绝时的人工步骤。 */
   blockedReason?: string
   appliedAt?: number
+  /** profile 依赖（package.json + pnpm-lock.yaml）已固定到的本地 tgz。 */
+  profileTgz?: string
+  /** 上一次安装是否已经同步 profile 依赖；false/缺省表示没有同步。 */
+  profileSynced?: boolean
 }
 
 function isRuntimeArtifact(path: string): boolean {
@@ -243,6 +283,165 @@ function dependencySignature(dependencies: Record<string, string> | undefined): 
   return JSON.stringify(Object.entries(dependencies ?? {}).sort(([a], [b]) => a.localeCompare(b)))
 }
 
+async function readTextIfExists(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+async function writeBytesAtomic(path: string, bytes: Buffer, mode = 0o600): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(temporary, bytes, { flag: 'wx', mode })
+  await renameWithRetry(temporary, path)
+}
+
+/**
+ * `file:` tgz 依赖解析为绝对路径。其它 spec（link:/git/registry）返回 undefined：
+ * 那些安装方式不由 workbench 自更新接管，绝不擅自把开发链接改写成 tgz。
+ */
+function localTgzSpecPath(spec: string | undefined, profileDir: string): string | undefined {
+  if (!spec) return undefined
+  const trimmed = spec.trim()
+  if (!trimmed.startsWith('file:')) return undefined
+  let raw = trimmed.slice('file:'.length)
+  if (!raw) return undefined
+  if (raw.startsWith('//')) {
+    // `file:///C:/...`（Windows 盘符）与 `file://server/share/...`（UNC）交给
+    // Node 的 file URL 解析，避免手工拼路径把盘符 / UNC 根丢掉。
+    try {
+      raw = fileURLToPath(`file:${raw}`)
+    } catch {
+      return undefined
+    }
+  } else if (raw.startsWith('~')) {
+    raw = join(homedir(), raw.slice(1))
+  } else {
+    // pnpm 也可能把 Windows 绝对路径保存成 `file:C:/...` 或 `file:/C:/...`。
+    const drive = /^\/?([A-Za-z]:[\\/].*)$/.exec(raw)
+    if (drive?.[1]) raw = drive[1]
+  }
+  if (!/\.tgz$/i.test(raw)) return undefined
+  return resolve(profileDir, raw)
+}
+
+interface LockImporterPin {
+  specifier?: string
+  version?: string
+}
+
+function indentOf(line: string): number {
+  let indent = 0
+  while (line[indent] === ' ') indent += 1
+  return indent
+}
+
+function unquoteYamlScalar(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'")
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replaceAll('\\"', '"')
+  }
+  return trimmed
+}
+
+function yamlEntry(line: string): { indent: number; key: string; rest: string } | undefined {
+  const indent = indentOf(line)
+  const content = line.slice(indent)
+  if (!content || content.startsWith('#') || content.startsWith('- ')) return undefined
+  const colon = content.indexOf(':')
+  if (colon <= 0) return undefined
+  return {
+    indent,
+    key: unquoteYamlScalar(content.slice(0, colon)),
+    rest: content.slice(colon + 1).trim(),
+  }
+}
+
+/**
+ * 读取 pnpm-lock.yaml 根 importer 的依赖条目。只认真正位于
+ * `importers -> . -> dependencies -> dsh-workbench-alflow` 下的
+ * specifier / version，不把文件其它位置出现同名字符串当作已锁定。
+ * 支持 lockfile v6+ 的嵌套写法与更早的 inline 写法；格式无法识别返回 undefined。
+ */
+function readLockImporterDependency(lockText: string, packageName: string): LockImporterPin | undefined {
+  const lines = lockText.split(/\r?\n/)
+  const importersStart = lines.findIndex((line) => /^importers:\s*$/.test(line))
+  if (importersStart < 0) return undefined
+  let importerIndent: number | undefined
+  let importerStart = -1
+  for (let index = importersStart + 1; index < lines.length; index += 1) {
+    const line = lines[index]!
+    if (!line.trim() || line.trimStart().startsWith('#')) continue
+    if (indentOf(line) === 0) break
+    const entry = yamlEntry(line)
+    if (entry && entry.rest === '' && (entry.key === '.' || entry.key === './')) {
+      importerIndent = entry.indent
+      importerStart = index
+      break
+    }
+  }
+  if (importerStart < 0 || importerIndent === undefined) return undefined
+  let importerEnd = lines.length
+  for (let index = importerStart + 1; index < lines.length; index += 1) {
+    const line = lines[index]!
+    if (!line.trim() || line.trimStart().startsWith('#')) continue
+    if (indentOf(line) <= importerIndent) {
+      importerEnd = index
+      break
+    }
+  }
+  let dependenciesIndent: number | undefined
+  let dependenciesStart = -1
+  for (let index = importerStart + 1; index < importerEnd; index += 1) {
+    const line = lines[index]!
+    if (!line.trim() || line.trimStart().startsWith('#')) continue
+    const entry = yamlEntry(line)
+    if (entry && entry.key === 'dependencies' && entry.rest === '') {
+      dependenciesIndent = entry.indent
+      dependenciesStart = index
+      break
+    }
+  }
+  if (dependenciesStart < 0 || dependenciesIndent === undefined) return undefined
+  let dependenciesEnd = importerEnd
+  for (let index = dependenciesStart + 1; index < importerEnd; index += 1) {
+    const line = lines[index]!
+    if (!line.trim() || line.trimStart().startsWith('#')) continue
+    if (indentOf(line) <= dependenciesIndent) {
+      dependenciesEnd = index
+      break
+    }
+  }
+  for (let index = dependenciesStart + 1; index < dependenciesEnd; index += 1) {
+    const line = lines[index]!
+    if (!line.trim() || line.trimStart().startsWith('#')) continue
+    const entry = yamlEntry(line)
+    if (!entry || entry.key !== packageName) continue
+    if (entry.rest !== '') {
+      const inline = unquoteYamlScalar(entry.rest)
+      return { specifier: inline, version: inline }
+    }
+    const pin: LockImporterPin = {}
+    for (let childIndex = index + 1; childIndex < dependenciesEnd; childIndex += 1) {
+      const childLine = lines[childIndex]!
+      if (!childLine.trim() || childLine.trimStart().startsWith('#')) continue
+      if (indentOf(childLine) <= entry.indent) break
+      const field = yamlEntry(childLine)
+      if (!field) continue
+      if (field.key === 'specifier') pin.specifier = unquoteYamlScalar(field.rest)
+      else if (field.key === 'version') pin.version = unquoteYamlScalar(field.rest)
+    }
+    return pin
+  }
+  return undefined
+}
+
 async function extractPackage(tgzPath: string, destination: string): Promise<void> {
   await mkdir(destination, { recursive: true, mode: 0o700 })
   const listing = await execFileAsync('tar', ['-tzf', tgzPath], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })
@@ -300,7 +499,7 @@ export class HotUpdateManager {
   readonly updateRoot: string
   readonly currentPath: string
 
-  constructor(readonly root: string, readonly packageRoot: string) {
+  constructor(readonly root: string, readonly packageRoot: string, readonly profile?: HotUpdateProfileSync) {
     this.updateRoot = join(root, 'runtime', 'updates')
     this.currentPath = join(this.updateRoot, 'current.json')
   }
@@ -317,6 +516,11 @@ export class HotUpdateManager {
   async stage(input: {
     tgzPath: string
     expectedSha256?: string
+    /**
+     * 正在运行的 Host 版本。更新必须高于它；但它可以等于磁盘上已安装的版本，
+     * 这样「磁盘已是新包、内存仍在跑旧版」时还能用同一版本包恢复。
+     */
+    runningVersion?: string
     now?: () => number
   }): Promise<HotUpdateManifest> {
     const now = input.now ?? (() => Date.now())
@@ -335,11 +539,21 @@ export class HotUpdateManager {
       throw new Error(`更新包包名不匹配：${candidate.name ?? '缺少'}`)
     }
     if (!candidate.version) throw new Error('更新包缺少 version。')
-    const order = current.version && candidate.version
+    const runningVersion = input.runningVersion ?? current.version
+    const runningOrder = runningVersion && candidate.version
+      ? compareVersions(candidate.version, runningVersion)
+      : undefined
+    if (runningOrder === undefined) throw new Error(`无法比较版本：${runningVersion ?? '?'} → ${candidate.version}`)
+    if (runningOrder <= 0) {
+      throw new Error(`更新包版本必须高于当前运行版本：${runningVersion} → ${candidate.version}`)
+    }
+    const installedOrder = current.version && candidate.version
       ? compareVersions(candidate.version, current.version)
       : undefined
-    if (order === undefined) throw new Error(`无法比较版本：${current.version ?? '?'} → ${candidate.version}`)
-    if (order <= 0) throw new Error(`更新包版本必须高于当前版本：${current.version} → ${candidate.version}`)
+    // 磁盘比运行版本新时，同版本包是恢复路径；但比磁盘还旧仍是真实降级，拒绝。
+    if (installedOrder !== undefined && installedOrder < 0) {
+      throw new Error(`更新包版本不得低于已安装版本：${current.version} → ${candidate.version}`)
+    }
     await selectUpdateArtifacts(extracted)
     const manifest: HotUpdateManifest = {
       id,
@@ -419,12 +633,20 @@ export class HotUpdateManager {
           warnings: [...installed.warnings, ...result.reconciled.warnings],
         }
       }
+      const profileResult = await this.syncProfilePin({ version: staged.version, sourceTgz: staged.packagePath, expectedHash: staged.packageHash, now })
+      if (!profileResult.ok) {
+        throw new Error(`profile 依赖更新失败：${profileResult.error || '未知错误'}`)
+      }
+      // #133：profile 未注入时不再静默跳过；warning 必须进入结果与清单，重启后仍可见。
+      const warnings = [...result.reconciled.warnings, ...(profileResult.warning ? [profileResult.warning] : [])]
       const applied: HotUpdateManifest = {
         ...installing,
         state: 'applied',
         updatedAt: now(),
         installed: result.installed,
-        warnings: result.reconciled.warnings,
+        warnings,
+        profileSynced: profileResult.tgzPath !== undefined,
+        ...(profileResult.tgzPath ? { profileTgz: profileResult.tgzPath } : {}),
       }
       await writeJsonAtomic(this.currentPath, applied)
       return {
@@ -432,7 +654,7 @@ export class HotUpdateManager {
         ok: true,
         application: 'applied',
         installed: result.installed,
-        warnings: result.reconciled.warnings,
+        warnings,
       }
     } catch (error) {
       await rollbackFiles(this.packageRoot, artifacts, backup)
@@ -475,6 +697,7 @@ export class HotUpdateManager {
   async installFromPackage(input: {
     tgzPath: string
     expectedSha256?: string
+    runningVersion?: string
     hmr?: HotUpdateHmr
     now?: () => number
   }): Promise<HotUpdateResult> {
@@ -524,18 +747,30 @@ export class HotUpdateManager {
         await copyAtomic(join(extracted, path), join(this.packageRoot, path))
         installed.push(path)
       }
+      // 关键：只复制 node_modules 而不更新 profile 依赖，会让下一次 pnpm install
+      // 按旧清单把工作台静默装回旧版本。profile 更新失败时必须整体回滚并标 failed；
+      // profile 未注入（缺 DSH profileContext）时保留安装但必须返回 warning（#133）。
+      const profileResult = await this.syncProfilePin({ version: staged.version, sourceTgz: staged.packagePath, expectedHash: staged.packageHash, now })
+      if (!profileResult.ok) {
+        throw new Error(`profile 依赖更新失败：${profileResult.error || '未知错误'}`)
+      }
+      const warnings = [...(installing.warnings ?? []), ...(profileResult.warning ? [profileResult.warning] : [])]
       await writeJsonAtomic(this.currentPath, {
         ...installing,
         state: 'installed',
         updatedAt: now(),
         installed,
         restartReason,
+        warnings,
+        profileSynced: profileResult.tgzPath !== undefined,
+        ...(profileResult.tgzPath ? { profileTgz: profileResult.tgzPath } : {}),
       } satisfies HotUpdateManifest)
       return {
         ...base,
         ok: true,
         application: 'restart-required',
         installed,
+        warnings,
         restartReason,
         nextStep: 'restart',
         userAction: RESTART_USER_ACTION,
@@ -556,10 +791,312 @@ export class HotUpdateManager {
     }
   }
 
-  /** Mark an installed package as active after the restarted host reports the new version. */
-  async markApplied(version?: string, input: { now?: () => number } = {}): Promise<HotUpdateManifest | undefined> {
+  private async installedVersion(): Promise<string | undefined> {
+    try {
+      return (await readManifest(join(this.packageRoot, MANIFEST))).version
+    } catch {
+      return undefined
+    }
+  }
+
+  private async profileImportsDir(): Promise<string | undefined> {
+    if (!this.profile) return undefined
+    if (this.profile.importsDir) return resolve(this.profile.importsDir)
+    try {
+      const manifest = await readManifest(join(this.profile.profileDir, MANIFEST))
+      const existing = localTgzSpecPath(manifest.dependencies?.[PACKAGE_NAME], this.profile.profileDir)
+      if (existing) return dirname(existing)
+    } catch {
+      // 没有可读的 profile 清单时退回 DSH 约定目录。
+    }
+    return resolve(this.profile.profileDir, '..', '..', 'imports')
+  }
+
+  /**
+   * profile 依赖是否固定到目标版本的本地 tgz，且 lockfile 根 importer 真正固定了它。
+   * 配置了 profile 集成但依赖缺失 / 非 file:*.tgz 时返回 ok=false（unsupported），
+   * 不再沉默当作成功，避免掩盖 link/git/registry/全局安装或让对账误标 applied。
+   */
+  private async profilePinStatus(version: string): Promise<{
+    managed: boolean
+    ok: boolean
+    error?: string
+    expectedTgz?: string
+    spec?: string
+  }> {
+    if (!this.profile) return { managed: false, ok: true }
+    let manifest: { dependencies?: Record<string, string> }
+    try {
+      manifest = await readManifest(join(this.profile.profileDir, MANIFEST))
+    } catch (error) {
+      return { managed: true, ok: false, error: `无法读取 profile 清单：${error instanceof Error ? error.message : String(error)}` }
+    }
+    const spec = manifest.dependencies?.[PACKAGE_NAME]
+    if (!spec) {
+      return {
+        managed: false,
+        ok: false,
+        error: `profile ${this.profile.profileDir} 没有声明 ${PACKAGE_NAME} 的依赖；该安装方式（全局或非 profile 管理）不受工作台自更新接管，请按原安装方式更新。`,
+      }
+    }
+    const specPath = localTgzSpecPath(spec, this.profile.profileDir)
+    if (!specPath) {
+      return {
+        managed: false,
+        ok: false,
+        spec,
+        error: `profile 依赖 ${spec} 不是受支持的 file:*.tgz 本地包；工作台自更新不会擅自改写 link/git/registry 安装，请按该安装方式更新。`,
+      }
+    }
+    const importsDir = (await this.profileImportsDir()) ?? dirname(specPath)
+    const expectedTgz = join(importsDir, `${PACKAGE_NAME}-${version}.tgz`)
+    if (resolve(specPath) !== resolve(expectedTgz)) {
+      return { managed: true, ok: false, spec, expectedTgz, error: `profile 依赖仍固定 ${spec}，期望 ${expectedTgz}` }
+    }
+    const exists = await stat(expectedTgz).then((info) => info.isFile()).catch(() => false)
+    if (!exists) {
+      return { managed: true, ok: false, spec, expectedTgz, error: `profile 依赖指向的更新包不存在：${expectedTgz}` }
+    }
+    const lock = await readTextIfExists(join(this.profile.profileDir, 'pnpm-lock.yaml'))
+    if (lock === undefined) {
+      return {
+        managed: true,
+        ok: false,
+        spec,
+        expectedTgz,
+        error: 'profile 缺少 pnpm-lock.yaml，无法确认依赖已被锁定；拒绝按已安装处理。',
+      }
+    }
+    const importer = readLockImporterDependency(lock, PACKAGE_NAME)
+    const specifierPath = localTgzSpecPath(importer?.specifier, this.profile.profileDir)
+    if (!importer || !specifierPath || resolve(specifierPath) !== resolve(expectedTgz)) {
+      return {
+        managed: true,
+        ok: false,
+        spec,
+        expectedTgz,
+        error: `pnpm-lock.yaml 根 importer 的 specifier 未固定到 ${expectedTgz}（实际 ${importer?.specifier ?? '缺失'}）。`,
+      }
+    }
+    const lockVersionPath = localTgzSpecPath(importer.version, this.profile.profileDir)
+    const versionMatches = importer.version === version
+      || (lockVersionPath !== undefined && resolve(lockVersionPath) === resolve(expectedTgz))
+    if (!versionMatches) {
+      return {
+        managed: true,
+        ok: false,
+        spec,
+        expectedTgz,
+        error: `pnpm-lock.yaml 根 importer 的 version 字段未指向 ${basename(expectedTgz)} / ${version}（实际 ${importer.version ?? '缺失'}）。`,
+      }
+    }
+    return { managed: true, ok: true, spec, expectedTgz }
+  }
+
+  /**
+   * 把候选 tgz 放到 profile 本地 imports 目录，再调用真实安装器更新 profile
+   * 的 package.json / pnpm-lock.yaml（以及 node_modules）。安装器必须在同一把
+   * DSH profile 写锁内执行 verify，并在失败时恢复清单 / lockfile；调用方负责
+   * 回滚插件产物与本次复制进去的 imports tgz。
+   */
+  private async syncProfilePin(input: {
+    version: string
+    sourceTgz?: string
+    /** current.json 记录的候选包 SHA-256；复用 imports tgz 前必须核对。 */
+    expectedHash?: string
+    now: () => number
+  }): Promise<{ ok: boolean; error?: string; warning?: string; tgzPath?: string }> {
+    const profile = this.profile
+    if (!profile) {
+      // #133：DSH profile 上下文未注入时不能静默当作已同步。包文件照常写盘，
+      // 但把「profile 钉 / lockfile / imports tgz 未更新」明确暴露到结果与状态。
+      return {
+        ok: true,
+        warning: 'DSH profile 上下文未注入（profileContext.dir 缺失）：已写入工作台文件，但 profile 依赖钉、pnpm-lock 与 imports tgz 没有同步。下次 pnpm install 或重启重装可能把工作台装回旧版本；请完整退出并重新打开 DSH 后重试，仍失败请用新 tgz 整包重装。',
+      }
+    }
+    let manifest: { dependencies?: Record<string, string> }
+    try {
+      manifest = await readManifest(join(profile.profileDir, MANIFEST))
+    } catch (error) {
+      return { ok: false, error: `无法读取 profile 清单：${error instanceof Error ? error.message : String(error)}` }
+    }
+    const spec = manifest.dependencies?.[PACKAGE_NAME]
+    if (!spec) {
+      return {
+        ok: false,
+        error: `profile ${profile.profileDir} 没有声明 ${PACKAGE_NAME} 的依赖；该安装方式不受工作台自更新接管，拒绝修改 profile。`,
+      }
+    }
+    const specPath = localTgzSpecPath(spec, profile.profileDir)
+    if (!specPath) {
+      return {
+        ok: false,
+        error: `profile 依赖 ${spec} 不是受支持的 file:*.tgz 本地包；工作台自更新不会擅自改写 link/git/registry 安装。`,
+      }
+    }
+    const importsDir = (await this.profileImportsDir()) ?? dirname(specPath)
+    const target = join(importsDir, `${PACKAGE_NAME}-${input.version}.tgz`)
+    const source = input.sourceTgz ? resolve(input.sourceTgz) : target
+    const sourceExists = await stat(source).then((info) => info.isFile()).catch(() => false)
+    const targetExists = await stat(target).then((info) => info.isFile()).catch(() => false)
+    const expected = async (path: string): Promise<boolean> => {
+      if (input.expectedHash !== undefined) {
+        return await sha256File(path).catch(() => undefined) === input.expectedHash
+      }
+      const identity = await readPackageIdentityFromTgz(path).catch(() => undefined)
+      return identity?.name === PACKAGE_NAME && identity.version === input.version
+    }
+    const useSource = sourceExists && await expected(source)
+      ? source
+      : targetExists && await expected(target)
+        ? target
+        : undefined
+    if (useSource === undefined) {
+      return {
+        ok: false,
+        error: `找不到版本 ${input.version} 的完整更新包（文件缺失或 SHA-256 校验失败）：${source}。请重新获取更新包后再试。`,
+      }
+    }
+    const targetBefore = targetExists ? await readFile(target) : undefined
+    const sourceBytes = await readFile(useSource)
+    let targetCopied = false
+    // Verification MUST run inside the installer's locked profile operation
+    // (pluginManager.change -> runPnpm). If it throws, the installer restores
+    // package.json / pnpm-lock.yaml under the same lock before releasing it.
+    const verify = async (): Promise<void> => {
+      const status = await this.profilePinStatus(input.version)
+      if (!status.ok) throw new Error(status.error || 'profile 依赖未固定到目标版本。')
+      const installed = await this.installedVersion()
+      if (installed !== input.version) {
+        throw new Error(`profile 安装后 node_modules 中的工作台版本是 ${installed ?? '未知'}，期望 ${input.version}。`)
+      }
+    }
+    try {
+      if (resolve(useSource) !== resolve(target) || !targetExists) {
+        await writeBytesAtomic(target, sourceBytes)
+        targetCopied = true
+      }
+      const result = await profile.install({
+        packageName: PACKAGE_NAME,
+        version: input.version,
+        tgzPath: target,
+        profileDir: profile.profileDir,
+        verify,
+      })
+      if (!result.ok) throw new Error(result.error || 'profile 依赖安装失败，未提供错误详情。')
+      return { ok: true, tgzPath: target }
+    } catch (error) {
+      // package.json / pnpm-lock.yaml are restored by the installer inside its
+      // profile write lock. Never touch them out here. Only the imports tgz we
+      // copied (outside the profile manifest lock) is cleaned up, and only if it
+      // still equals the bytes we wrote.
+      if (targetCopied && sourceBytes !== undefined) {
+        const currentTarget = await readFile(target).catch(() => undefined)
+        if (currentTarget !== undefined && Buffer.compare(currentTarget, sourceBytes) === 0) {
+          if (targetBefore === undefined) await rm(target, { force: true }).catch(() => undefined)
+          else await writeBytesAtomic(target, targetBefore).catch(() => undefined)
+        }
+      }
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  private async findTgzForVersion(
+    version: string,
+    preferred: Array<string | undefined> = [],
+    expectedHash?: string,
+  ): Promise<string | undefined> {
+    const importsDir = await this.profileImportsDir()
+    const candidates = [
+      ...preferred.filter((path): path is string => typeof path === 'string' && path.length > 0),
+      ...(importsDir ? [join(importsDir, `${PACKAGE_NAME}-${version}.tgz`)] : []),
+    ]
+    for (const candidate of candidates) {
+      const exists = await stat(candidate).then((info) => info.isFile()).catch(() => false)
+      if (!exists) continue
+      if (expectedHash !== undefined) {
+        // Never reuse a tampered / half-written imports tgz: it must match the
+        // SHA-256 recorded in current.json for this version.
+        const hash = await sha256File(candidate).catch(() => undefined)
+        if (hash !== expectedHash) continue
+      } else {
+        const identity = await readPackageIdentityFromTgz(candidate).catch(() => undefined)
+        if (identity?.name !== PACKAGE_NAME || identity.version !== version) continue
+      }
+      return candidate
+    }
+    return undefined
+  }
+
+  /** 启动对账自愈：重新写盘并重新固定 profile 依赖；失败时保留原状态并报告。 */
+  private async healInstalledUpdate(current: HotUpdateManifest, now: () => number): Promise<{ ok: boolean; error?: string }> {
+    const disk = await this.installedVersion()
+    const pin = await this.profilePinStatus(current.version)
+    if (disk === current.version && pin.ok) return { ok: true }
+    const corrupted = await this.stagedPackageProblem(current)
+    if (!corrupted) {
+      const result = await this.installForRestart(current, {
+        now,
+        restartReason: current.restartReason || 'startup-reconcile',
+      })
+      if (result.ok) return { ok: true }
+      return { ok: false, error: result.error || `重新安装 ${current.version} 失败。` }
+    }
+    if (disk === current.version && !pin.ok) {
+      const tgz = await this.findTgzForVersion(current.version, [current.packagePath], current.packageHash)
+      if (!tgz) {
+        return {
+          ok: false,
+          error: `无法修复 profile 依赖：找不到 ${current.version} 的更新包，且暂存包不可用（${corrupted}）。请重新执行一次工作台更新或整包重装。`,
+        }
+      }
+      const pinResult = await this.syncProfilePin({ version: current.version, sourceTgz: tgz, expectedHash: current.packageHash, now })
+      return pinResult.ok ? { ok: true } : { ok: false, error: pinResult.error }
+    }
+    return {
+      ok: false,
+      error: `磁盘上的工作台版本与 profile 依赖不一致，且 ${current.version} 的暂存包缺失或损坏（${corrupted}），无法自动修复。请重新执行一次工作台更新或整包重装。`,
+    }
+  }
+
+  /** 运行版本已经不低于清单版本时，把 profile 依赖修到真正在运行的版本。 */
+  private async healProfileToRunning(
+    version: string,
+    now: () => number,
+    preferred: Array<string | undefined> = [],
+    expectedHash?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.profile) return { ok: true }
+    const pin = await this.profilePinStatus(version)
+    const disk = await this.installedVersion()
+    if (disk === version && pin.ok) return { ok: true }
+    const tgz = await this.findTgzForVersion(version, preferred, expectedHash)
+    if (!tgz) {
+      return {
+        ok: false,
+        error: `无法修复 profile 依赖：找不到版本 ${version} 的本地更新包。请重新执行一次工作台更新或整包重装。`,
+      }
+    }
+    const pinResult = await this.syncProfilePin({ version, sourceTgz: tgz, ...(expectedHash === undefined ? {} : { expectedHash }), now })
+    if (!pinResult.ok) return { ok: false, error: pinResult.error }
+    return { ok: true }
+  }
+
+  /**
+   * Mark an installed package as active after the restarted host reports the new
+   * version. Requires running version == target, disk package == target, and the
+   * profile pin/lockfile consistent; otherwise returns the unchanged manifest.
+   */
+  async markApplied(version: string, input: { now?: () => number; runningVersion: string }): Promise<HotUpdateManifest | undefined> {
     const current = await this.current()
-    if (!current || current.state !== 'installed' || (version && current.version !== version)) return current
+    if (!current || current.state !== 'installed' || current.version !== version) return current
+    if (input.runningVersion !== version) return current
+    if (await this.installedVersion() !== version) return current
+    const pin = await this.profilePinStatus(version)
+    // 只有 profile 依赖也固定到目标版本时才能宣称 applied；否则留给启动对账
+    // 修复或报告明确错误，避免下一次 pnpm install 静默回退。
+    if (!pin.ok) return current
     const applied: HotUpdateManifest = {
       ...current,
       state: 'applied',
@@ -568,6 +1105,20 @@ export class HotUpdateManager {
     }
     await writeJsonAtomic(this.currentPath, applied)
     return applied
+  }
+
+  /**
+   * Complete consistency check used by the auto-updater before reporting
+   * `updated`: running host, on-disk package, and profile pin/lockfile must all
+   * agree with the target version.
+   */
+  async verifyApplied(version: string, runningVersion: string): Promise<boolean> {
+    if (runningVersion !== version) return false
+    const current = await this.current()
+    if (!current || current.version !== version || (current.state !== 'applied' && current.state !== 'installed')) return false
+    if (await this.installedVersion() !== version) return false
+    const pin = await this.profilePinStatus(version)
+    return pin.ok
   }
 
   /**
@@ -588,8 +1139,57 @@ export class HotUpdateManager {
     const newerThanRunning = order === undefined ? current.version !== input.runningVersion : order > 0
 
     if (current.state === 'applied') {
-      if (!newerThanRunning) return { action: 'none', version: current.version, log: '' }
-      const message = `更新 ${current.version} 标记为已应用，但当前仍在运行 ${input.runningVersion}。请完整重启 DSH；仍不一致请按发版流程整包重装。`
+      // applied 只允许在「运行版本 = 磁盘版本 = profile 固定版本」时成立。
+      // 旧清单可能是在 node_modules 已被原地改掉时写下的；启动时必须核对
+      // running / packageRoot / profile package.json + lockfile 四者。
+      const targetVersion = newerThanRunning ? current.version : input.runningVersion
+      const disk = await this.installedVersion()
+      const pin = await this.profilePinStatus(targetVersion)
+      const drift = disk !== targetVersion || !pin.ok
+      if (drift) {
+        const heal = newerThanRunning
+          ? await this.healInstalledUpdate(current, now)
+          : await this.healProfileToRunning(targetVersion, now, [
+              current.version === targetVersion ? current.packagePath : undefined,
+            ], current.version === targetVersion ? current.packageHash : undefined)
+        if (!heal.ok) {
+          const message = `工作台更新状态不一致（清单 ${current.version}，运行 ${input.runningVersion}，磁盘 ${disk ?? '未知'}）：${heal.error || '无法自动修复'} 修复前不会按已应用处理。请重新获取更新包或整包重装。`
+          await writeJsonAtomic(this.currentPath, {
+            ...current,
+            state: 'failed',
+            updatedAt: now(),
+            error: message,
+          } satisfies HotUpdateManifest).catch(() => undefined)
+          return {
+            action: 'failed',
+            version: current.version,
+            notice: {
+              code: 'update_install_failed',
+              severity: 'error',
+              title: '工作台更新与 profile 依赖不一致',
+              message,
+              actionRequired: true,
+            },
+            log: message,
+          }
+        }
+      }
+      if (!newerThanRunning) {
+        return { action: 'none', version: current.version, log: '' }
+      }
+      // 运行中的 Host 仍是旧版：绝不能继续报告 applied，降级为待重启。
+      const message = `更新 ${current.version} 曾被标记为已应用，但当前仍在运行 ${input.runningVersion}。已核对并修复 profile 依赖，改为等待完整重启 DSH；重启后才会生效。`
+      await writeJsonAtomic(this.currentPath, {
+        ...current,
+        state: 'installed',
+        updatedAt: now(),
+        ...(this.profile ? { profileSynced: true } : {}),
+        warnings: [
+          ...(current.warnings ?? []),
+          `启动对账：运行版本 ${input.runningVersion} 低于清单 ${current.version}，已撤销 applied 标记。`,
+        ],
+      } satisfies HotUpdateManifest).catch(() => undefined)
+      log(message)
       return {
         action: 'restart-required',
         version: current.version,
@@ -599,10 +1199,96 @@ export class HotUpdateManager {
     }
     if (current.state === 'installed') {
       if (!newerThanRunning) {
-        await this.markApplied(current.version, { now }).catch(() => undefined)
+        const targetVersion = input.runningVersion
+        const disk = await this.installedVersion()
+        const pin = await this.profilePinStatus(targetVersion)
+        if (disk !== targetVersion || !pin.ok) {
+          const heal = await this.healProfileToRunning(targetVersion, now, [
+            current.version === targetVersion ? current.packagePath : undefined,
+          ], current.version === targetVersion ? current.packageHash : undefined)
+          if (!heal.ok) {
+            const message = `工作台正在运行 ${input.runningVersion}，但磁盘版本 ${disk ?? '未知'} 或 profile 依赖与它不一致：${heal.error || '无法自动修复'} 修复前不会标记为已应用。请重新获取更新包或整包重装。`
+            await writeJsonAtomic(this.currentPath, {
+              ...current,
+              state: 'failed',
+              updatedAt: now(),
+              error: message,
+            } satisfies HotUpdateManifest).catch(() => undefined)
+            return {
+              action: 'failed',
+              version: current.version,
+              notice: {
+                code: 'update_install_failed',
+                severity: 'error',
+                title: '工作台更新与 profile 依赖不一致',
+                message,
+                actionRequired: true,
+              },
+              log: message,
+            }
+          }
+        }
+        if (current.version !== targetVersion) {
+          // 清单版本比正在运行的版本旧（手动装过更新版本）：标记结束，绝不降级。
+          const message = `工作台清单版本 ${current.version} 已被运行中的 ${targetVersion} 取代，未重复安装。`
+          await writeJsonAtomic(this.currentPath, {
+            ...current,
+            state: 'applied',
+            updatedAt: now(),
+            appliedAt: now(),
+            warnings: [...(current.warnings ?? []), `启动对账：运行版本 ${targetVersion} 已高于 ${current.version}。`],
+          } satisfies HotUpdateManifest).catch(() => undefined)
+          log(message)
+          return { action: 'applied', version: current.version, log: message }
+        }
+        const applied = await this.markApplied(current.version, {
+          now,
+          runningVersion: input.runningVersion,
+        }).catch(() => undefined)
+        if (applied?.state !== 'applied') {
+          const message = `工作台已运行 ${current.version}，但 profile 依赖仍不一致，未标记为已应用。请重新获取更新包或整包重装。`
+          return {
+            action: 'failed',
+            version: current.version,
+            notice: {
+              code: 'update_install_failed',
+              severity: 'error',
+              title: '工作台更新与 profile 依赖不一致',
+              message,
+              actionRequired: true,
+            },
+            log: message,
+          }
+        }
         const message = `工作台已更新到 ${current.version}。`
         log(message)
         return { action: 'applied', version: current.version, log: message }
+      }
+      const disk = await this.installedVersion()
+      const pin = await this.profilePinStatus(current.version)
+      if (disk !== current.version || !pin.ok) {
+        const heal = await this.healInstalledUpdate(current, now)
+        if (!heal.ok) {
+          const message = `工作台 ${current.version} 已写入磁盘，但运行版本仍是 ${input.runningVersion}，且无法修复 profile 依赖：${heal.error || '未知错误'} 修复前不会按已安装生效处理。请重新获取更新包或整包重装。`
+          await writeJsonAtomic(this.currentPath, {
+            ...current,
+            state: 'failed',
+            updatedAt: now(),
+            error: message,
+          } satisfies HotUpdateManifest).catch(() => undefined)
+          return {
+            action: 'failed',
+            version: current.version,
+            notice: {
+              code: 'update_install_failed',
+              severity: 'error',
+              title: '工作台更新与 profile 依赖不一致',
+              message,
+              actionRequired: true,
+            },
+            log: message,
+          }
+        }
       }
       const message = `工作台 ${current.version} 已写入磁盘，但当前仍在运行 ${input.runningVersion}。请完整退出并重新打开 DSH。`
       return {
@@ -663,6 +1349,35 @@ export class HotUpdateManager {
       }
     }
     if (!newerThanRunning) {
+      const targetVersion = input.runningVersion
+      const disk = await this.installedVersion()
+      const pin = await this.profilePinStatus(targetVersion)
+      if (disk !== targetVersion || !pin.ok) {
+        const heal = await this.healProfileToRunning(targetVersion, now, [
+          current.version === targetVersion ? current.packagePath : undefined,
+        ], current.version === targetVersion ? current.packageHash : undefined)
+        if (!heal.ok) {
+          const message = `暂存的工作台更新 ${current.version} 已被运行中的 ${targetVersion} 取代，但磁盘版本 ${disk ?? '未知'} 或 profile 依赖与它不一致：${heal.error || '无法自动修复'} 修复前不会标记为已应用。请重新获取更新包或整包重装。`
+          await writeJsonAtomic(this.currentPath, {
+            ...current,
+            state: 'failed',
+            updatedAt: now(),
+            error: message,
+          } satisfies HotUpdateManifest).catch(() => undefined)
+          return {
+            action: 'failed',
+            version: current.version,
+            notice: {
+              code: 'update_install_failed',
+              severity: 'error',
+              title: '工作台更新与 profile 依赖不一致',
+              message,
+              actionRequired: true,
+            },
+            log: message,
+          }
+        }
+      }
       // 已经通过别的途径装到同版本或更高版本（例如手工覆盖过插件目录）：标记结束，绝不降级。
       await writeJsonAtomic(this.currentPath, {
         ...current,

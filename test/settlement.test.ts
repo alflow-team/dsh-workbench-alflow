@@ -44,6 +44,8 @@ const dispatchAndBind = async () => {
   await service.dispatch({ ticketId, nodeId: 'impl', orchestratorSessionId: 'main-1' })
   await service.bindNodeChild(ticketId, 'impl', 'child-1')
 }
+// #130：结果缺失/需回写提醒归 main 队列，不再进用户收件箱。
+const mainQueue = async () => service.listMainQueue()
 
 /** 真实计时器：轮询到条件成立（宽限期用 20ms，整体仍很快）。 */
 async function until(cond: () => Promise<boolean> | boolean, timeoutMs = 3000): Promise<void> {
@@ -167,17 +169,22 @@ describe('service：兜底回写幂等 / 未回写列表 / 按短名绑定 / 缺
     expect(state.tickets.find((t) => t.id === ticketId)!.nodeSessions!.impl!.sessionId).toBe('')
   })
 
-  it('notifyResultMissing 同票未读只记一次，标已读后可再记', async () => {
+  it('notifyResultMissing 同 fact 幂等（main 队列不按 read 隐藏）；不同 round/reason 新增', async () => {
     const a = await service.notifyResultMissing(ticketId, 'impl', 't-1-impl-1')
-    expect(a).toMatchObject({ type: 'user_action_required', ticketId, ticketNumber: 1, read: false })
+    expect(a).toMatchObject({ type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', status: 'pending', ticketId, ticketNumber: 1, read: false })
     expect(a!.detail).toContain('t-1-impl-1')
-    expect(await service.notifyResultMissing(ticketId, 'impl')).toBeUndefined()
+    const same = await service.notifyResultMissing(ticketId, 'impl')
+    expect(same?.id).toBe(a!.id)
     await service.markInboxRead([a!.id])
     // 同一 ticket + node + round + reason：跨已读状态仍只留一条，避免 60s sweep 重复刷。
-    expect(await service.notifyResultMissing(ticketId, 'impl')).toBeUndefined()
+    expect((await service.notifyResultMissing(ticketId, 'impl'))?.id).toBe(a!.id)
+    expect(await mainQueue()).toHaveLength(1)
+    expect(await service.listInbox()).toEqual([])
     // 不同 round / reason 才允许新增一条。
     const b = await service.notifyResultMissing(ticketId, 'impl', undefined, { round: 2, reason: 'agent_yielded' })
-    expect(b).toMatchObject({ type: 'user_action_required', round: 2, reason: 'agent_yielded' })
+    expect(b).toMatchObject({ type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', round: 2, status: 'pending' })
+    expect(b!.id).not.toBe(a!.id)
+    expect(b!.factKey).toContain(':agent_yielded')
   })
 })
 
@@ -283,13 +290,14 @@ describe('settlement watcher', () => {
     w.dispose()
   })
 
-  it('没有结果块：记 user_action_required 提醒，不回写', async () => {
+  it('没有结果块：记 main.result_missing 提醒（用户收件箱不出现），不回写', async () => {
     await dispatchAndBind()
     const { w, emit } = harness()
     emit({ id: 'child-1', lastAssistantMessage: [{ type: 'text', text: '我做完了但没按格式' }] })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     expect(await service.listUnsettledNodeSessions()).toHaveLength(1)
-    expect((await service.listInbox())[0]).toMatchObject({ type: 'user_action_required', ticketId })
+    expect((await mainQueue())[0]).toMatchObject({ type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', status: 'pending', ticketId })
+    expect(await service.listInbox()).toEqual([])
     w.dispose()
   })
 
@@ -304,12 +312,12 @@ describe('settlement watcher', () => {
     w.dispose()
   })
 
-  it('M27 没有结果块：同一轮重复结算只记一次日志', async () => {
+  it('M27 没有结果块：同一轮重复结算只记一次日志（main 队列提醒不按 read 隐藏）', async () => {
     await dispatchAndBind()
     const logs: string[] = []
     const { w, emit } = harness({ log: (m) => logs.push(m) })
     emit({ id: 'child-1', lastAssistantMessage: [{ type: 'text', text: '做完了但没按格式' }] })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     await service.markInboxRead('all')
     await w.settle('child-1', '还是没有结果块')
     await w.settle('child-1', '还是没有结果块')
@@ -338,7 +346,7 @@ describe('settlement watcher', () => {
     w.dispose()
   })
 
-  it('gate 节点 goal complete 但没有 verdict：不自动放行，通知 main 补 verdict', async () => {
+  it('gate 节点 goal complete 但没有 verdict：不自动放行，main.result_missing 通知 main 补 verdict', async () => {
     await service.dispatch({ ticketId: gateTicketId, nodeId: 'review', orchestratorSessionId: 'main-1' })
     await service.bindNodeChild(gateTicketId, 'review', 'gate-child')
     const readSession = vi.fn(async () => ({
@@ -352,12 +360,14 @@ describe('settlement watcher', () => {
     const notifyParent = vi.fn(async (_ticketId: string, _text: string) => undefined)
     const { w, emit } = harness({ readSession, readSurface: async () => ({ events: [] }), notifyParent })
     emit({ id: 'gate-child' })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     await until(async () => notifyParent.mock.calls.length > 0)
     expect((await service.read()).state.tickets.find((t) => t.id === gateTicketId)!.nodeSessions!.review!.finishedAt).toBeUndefined()
     expect(notifyParent).toHaveBeenCalled()
     expect(String(notifyParent.mock.calls[0]?.[1])).toContain('verdict')
-    expect((await service.listInbox())[0]).toMatchObject({ type: 'user_action_required', nodeId: 'review' })
+    expect((await mainQueue())[0]).toMatchObject({
+      type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', status: 'pending', nodeId: 'review',
+    })
     w.dispose()
   })
 
@@ -556,18 +566,18 @@ describe('settlement watcher', () => {
     w.dispose()
   })
 
-  it('没有结果且无法推导：父会话通知被调用', async () => {
+  it('没有结果且无法推导：父会话通知被调用（同时落 main.result_missing）', async () => {
     await dispatchAndBind()
     const notifyParent = vi.fn(async () => undefined)
     const { w, emit } = harness({ notifyParent })
     emit({ id: 'child-1', lastAssistantMessage: [{ type: 'text', text: '我做完了但没按格式' }] })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     await until(async () => notifyParent.mock.calls.length > 0)
     expect(notifyParent).toHaveBeenCalled()
     w.dispose()
   })
 
-  it('已派发但未绑定：sweep 标 unbound，通知 main + 收件箱', async () => {
+  it('已派发但未绑定：sweep 标 unbound，通知 main + main 队列', async () => {
     await service.dispatch({ ticketId, nodeId: 'impl', orchestratorSessionId: 'main-1' })
     const notifyParent = vi.fn(async (_ticketId: string, _text: string) => undefined)
     const { w } = harness({
@@ -579,9 +589,12 @@ describe('settlement watcher', () => {
       sweepEveryMs: 20,
       notifyParent,
     })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     await until(async () => notifyParent.mock.calls.length > 0)
-    expect((await service.listInbox())[0]).toMatchObject({ type: 'user_action_required', nodeId: 'impl', reason: 'unbound' })
+    expect((await mainQueue())[0]).toMatchObject({
+      type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', status: 'pending', nodeId: 'impl',
+    })
+    expect((await mainQueue())[0]!.factKey).toContain(':unbound')
     expect(notifyParent).toHaveBeenCalled()
     expect(String(notifyParent.mock.calls[0]?.[1])).toContain('unbound')
     expect(String(notifyParent.mock.calls[0]?.[1])).toContain('AlFlow 检查点')
@@ -603,9 +616,12 @@ describe('settlement watcher', () => {
       now: () => started + 20 * 60_000,
       notifyParent,
     })
-    await until(async () => (await service.listInbox()).length === 1)
+    await until(async () => (await mainQueue()).length === 1)
     await until(async () => notifyParent.mock.calls.length > 0)
-    expect((await service.listInbox())[0]).toMatchObject({ type: 'user_action_required', nodeId: 'impl', reason: 'stuck' })
+    expect((await mainQueue())[0]).toMatchObject({
+      type: 'user_action_required', messageType: 'main.result_missing', recipient: 'main', status: 'pending', nodeId: 'impl',
+    })
+    expect((await mainQueue())[0]!.factKey).toContain(':stuck')
     const ref = (await service.read()).state.tickets[0]!.nodeSessions!.impl!
     expect(ref.state).toBe('stuck')
     expect(ref.stuckReason).toContain('turn 已开始')
@@ -671,7 +687,7 @@ describe('settlement watcher', () => {
     w.dispose()
   })
 
-  it('兜底回写后，之前「子代理结束但没有可解析结果」的提醒标为已读', async () => {
+  it('兜底回写后，之前「子代理结束但没有可解析结果」的 main 提醒按条件关闭（不改 read）', async () => {
     await dispatchAndBind()
     const reminder = await service.notifyResultMissing(ticketId, 'impl', 't-1-impl-1')
     expect(reminder?.read).toBe(false)
@@ -679,7 +695,7 @@ describe('settlement watcher', () => {
     emit({ id: 'child-1', lastAssistantMessage: '<<<ALFLOW_RESULT>>> {"status":"completed","summary":"回写"}' })
     await until(async () => (await service.listUnsettledNodeSessions()).length === 0)
     const st = (await service.read()).state
-    expect(st.inbox!.find((e) => e.id === reminder!.id)?.read).toBe(true)
+    expect(st.inbox!.find((e) => e.id === reminder!.id)).toMatchObject({ status: 'resolved', read: false })
     w.dispose()
   })
 })

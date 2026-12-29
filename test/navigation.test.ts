@@ -897,7 +897,7 @@ describe('UI 入口复审修复的源码接线（F2 / F3 / F5 / F6 / F9）', () 
 
   it('F9：收件箱高亮会自动关闭 unreadOnly 过滤，并在 inbox 变化后重试滚动', () => {
     const inbox = read('inbox.tsx')
-    expect(inbox).toContain('if (target?.read && unreadOnly) setUnreadOnly(false)')
+    expect(inbox).toContain('if (unreadOnly && highlightRow.read) setUnreadOnly(false)')
     expect(inbox).toContain('scrolledHighlightSeqRef')
   })
 })

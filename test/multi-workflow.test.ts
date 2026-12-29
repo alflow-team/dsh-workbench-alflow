@@ -132,13 +132,13 @@ describe('项目多流程：登记与建票', () => {
     expect(imported.project.workflowIds).toEqual(['t-a', 't-release'])
 
     const created = await tool('alflow_create_ticket').execute(
-      { projectId, title: '走发版流程', workflowId: 't-release' },
+      { route: { uiDesign: false, devKind: 'backend' }, projectId, title: '走发版流程', workflowId: 't-release' },
       exec('main-1'),
     )
     expect(created).toMatchObject({ ok: true, ticket: { workflowId: 't-release', status: 'plan' } })
 
     const rejected = await tool('alflow_create_ticket').execute(
-      { projectId, title: '没登记的流程', workflowId: 't-b' },
+      { route: { uiDesign: false, devKind: 'backend' }, projectId, title: '没登记的流程', workflowId: 't-b' },
       exec('main-1'),
     )
     expect(rejected).toMatchObject({ ok: false, error: { code: 'workflow_not_registered' } })

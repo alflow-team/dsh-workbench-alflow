@@ -449,6 +449,15 @@ export function createHostRuntimeRecovery(input: {
           const detail = effects.map((effect) =>
             `${effect.intent.kind}: ${effect.intent.summary}${effect.intent.cwd ? `（${effect.intent.cwd}）` : ''}`,
           ).join('\n')
+          // #130：未委派/委派失败的 unknown effect 由 host runtime 事实驱动 user.effect_confirm
+          // （恢复/确认/委派后由 reconcile 或 effect.confirmed 关闭）；不再用旧的用户运维提醒。
+          await input.service.syncUnknownEffectFacts(effects.map((effect) => ({
+            effectId: effect.id,
+            ...(run.ticketId ? { ticketId: run.ticketId } : effect.ticketId ? { ticketId: effect.ticketId } : {}),
+            summary: `${effect.intent.kind}: ${effect.intent.summary}`,
+          }))).catch((error: unknown) => {
+            warn(`记录 unknown 副作用消息失败（可重试）：${error instanceof Error ? error.message : String(error)}`)
+          })
           await input.service.notifyResumeBlocked(
             run.ticketId,
             run.nodeId ?? run.ticketId,

@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ACTIVITY_PER_TICKET, createStore, emptyStore, MAX_STATE_BYTES, StoreError } from '../src/store/json-store'
+import { ACTIVITY_PER_TICKET, createStore, emptyStore, MAX_STATE_BYTES, sanitizeStore, StoreError } from '../src/store/json-store'
+import { normalizeEnvLease } from '../src/env/lease'
 
 let root: string
 
@@ -273,5 +274,43 @@ describe('json store', () => {
     const count = backups.length
     await upgraded.read()
     expect((await upgraded.listBackups()).length).toBe(count)
+  })
+
+  it('#118 SR-1：store 归一化拒绝关联仓库的保留键 id；commit 快照保留 primary、丢弃原型保留键', () => {
+    const state = sanitizeStore({
+      projects: [{
+        id: 'p1',
+        name: '项目',
+        createdAt: 1,
+        archived: false,
+        repositories: [
+          { id: 'primary', name: '坏绑定 primary', relativePath: 'a' },
+          { id: '__proto__', name: '坏绑定 proto', relativePath: 'b' },
+          { id: 'constructor', name: '坏绑定 constructor', relativePath: 'c' },
+          { id: 'prototype', name: '坏绑定 prototype', relativePath: 'd' },
+          { id: 'good', name: '正常仓库', relativePath: 'e' },
+        ],
+        // SR-4：绕过 setProjectEnvTemplate 的项目级 services: [] 在 store 收敛掉（保留其余字段），
+        // 不能让整个项目被误判成无预览。
+        envTemplate: { services: [], device: { kind: 'none' } },
+      }],
+      tickets: [],
+    })
+    expect(state.projects[0]!.repositories?.map((repo) => repo.id)).toEqual(['good'])
+    expect(state.projects[0]!.envTemplate?.services).toBeUndefined()
+    expect(state.projects[0]!.envTemplate?.device?.kind).toBe('none')
+
+    const lease = normalizeEnvLease({
+      status: 'active',
+      requestedAt: 1,
+      preview: {
+        runId: 'run-1',
+        branch: 'alflow/t-1',
+        commit: 'a'.repeat(40),
+        startedAt: 1,
+        commits: JSON.parse('{"primary":"a","__proto__":"b","constructor":"c","prototype":"d","good":"e"}'),
+      },
+    })
+    expect(lease?.preview?.commits).toEqual({ primary: 'a', good: 'e' })
   })
 })

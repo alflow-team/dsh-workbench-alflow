@@ -74,7 +74,7 @@ afterEach(async () => {
 })
 
 describe('注册', () => {
-  it('全部 83 个工具注册（P0-3 新增 alflow_commit_worktree；#18 新增多流程 / 完成方式 / 发版回写 / 自动化 5 个），远程验收已从产品入口移除', () => {
+  it('全部 88 个工具注册（P0-3 新增 alflow_commit_worktree；#18 新增多流程 / 完成方式 / 发版回写 / 自动化 5 个；#130 新增 alflow_list_main_queue），远程验收已从产品入口移除', () => {
     expect([...tools.registered.keys()].sort()).toEqual([...ALFLOW_TOOLS].sort())
     expect(ALFLOW_TOOLS).not.toContain('alflow_request_remote_acceptance')
     expect(ALFLOW_TOOLS).toContain('alflow_notify_user')
@@ -324,7 +324,7 @@ describe('可见性 guard', () => {
 
   it('一个会话一个任务：建票绑到项目 main 会话；绑了票的会话是 current 并拿到 currentTicket；orchestratorSessionIds 收齐', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '做登录' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录' }, exec('main-1'))
     // 票由项目 main 建出来 → 编排会话就是它
     expect(ticket.sessionId).toBe('main-1')
     expect(orchestratorSessionIds((await service.read()).state).has('main-1')).toBe(true)
@@ -357,7 +357,7 @@ describe('工具行为', () => {
     expect(created.ok).toBe(true)
     expect(created.project.name).toBe('新项目')
     await hostSetMain('m', created.project.id)
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId: created.project.id, title: 't' }, exec('m'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: created.project.id, title: 't' }, exec('m'))
     expect(ticket.status).toBe('spec')
   })
 
@@ -378,7 +378,7 @@ describe('工具行为', () => {
 
   it('claim_main 拒绝把节点子代理的会话登记成 main（「打开会话」后主视图可能停在它上面）', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     await service.recordNodeSession(ticket.id, 'spec', { agentName: 'child', sessionId: 'child-session', round: 1 })
     const r = await tool('alflow_claim_main').execute({ projectId }, exec('child-session'))
     expect(r.ok).toBe(false)
@@ -400,7 +400,7 @@ describe('工具行为', () => {
 
   it('update_ticket 改标题 / 描述 / 优先级 / 标签，只传的字段生效', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '占位', description: '旧描述' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '占位', description: '旧描述' }, exec('main-1'))
     const r = await tool('alflow_update_ticket').execute(
       { ticketId: ticket.id, title: '待办 CLI：todo stats 命令', priority: 'high', labels: ['cli'] },
       exec('main-1'),
@@ -418,7 +418,7 @@ describe('工具行为', () => {
 
   it('create_ticket 落入口节点，list_tickets 能查到', async () => {
     await hostSetMain('main-1')
-    const created = await tool('alflow_create_ticket').execute({ projectId, title: '做登录' }, exec('main-1'))
+    const created = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录' }, exec('main-1'))
     expect(created.ok).toBe(true)
     expect(created.ticket.status).toBe('spec')
     const listed = await tool('alflow_list_tickets').execute({ projectId }, exec('main-1'))
@@ -428,7 +428,7 @@ describe('工具行为', () => {
 
   it('M28 list_tickets 默认摘要，full=true 返回完整任务', async () => {
     await hostSetMain('main-1')
-    await tool('alflow_create_ticket').execute({ projectId, title: '做登录', description: '详细描述' }, exec('main-1'))
+    await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录', description: '详细描述' }, exec('main-1'))
     const summary = await tool('alflow_list_tickets').execute({ projectId }, exec('main-1'))
     expect(summary.tickets[0]).toMatchObject({ title: '做登录', status: 'spec' })
     expect(summary.tickets[0].description).toBeUndefined()
@@ -438,7 +438,7 @@ describe('工具行为', () => {
 
   it('M28 claim_ticket：新会话绑定任务后 currentTicket / current 生效', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '接手' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '接手' }, exec('main-1'))
     // 新会话由宿主（面板）登记为本项目 main 后，可以 claim 本项目已有的票（R3-2 后非 main 会话不能抢占已绑定的票）。
     await hostSetMain('new-session')
     const claimed = await tool('alflow_claim_ticket').execute({ ticketId: ticket.id }, exec('new-session'))
@@ -451,7 +451,7 @@ describe('工具行为', () => {
 
   it('M28 ask_user 标记等待用户决策并写收件箱；pending_results / mark_inbox_read 可用', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '问用户' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '问用户' }, exec('main-1'))
     const asked = await tool('alflow_ask_user').execute({ ticketId: ticket.id, question: '要支持离线吗？' }, exec('main-1'))
     expect(asked.ok).toBe(true)
     expect(asked.inbox.type).toBe('user_action_required')
@@ -461,18 +461,24 @@ describe('工具行为', () => {
     expect(pending.ok).toBe(true)
     expect(pending.pending).toEqual([])
     expect(pending.protocol.some((line: string) => line.includes('node_round_open'))).toBe(true)
+    // #130：main 的 mark_inbox_read 不再代用户标已读（只处理 main 队列的本地记账）。
     const marked = await tool('alflow_mark_inbox_read').execute({ all: true }, exec('main-1'))
-    expect(marked).toMatchObject({ ok: true, marked: 1 })
+    expect(marked).toMatchObject({ ok: true, marked: 0 })
+    expect((await service.read()).state.inbox![0]!.read).toBe(false)
   })
 
   it('M30 notify_user：写收件箱 + 活动、幂等、参数校验；节点子代理可调用且 actor 自动解析', async () => {
     // 先登记 main：建出来的票会绑到这个编排会话，actor 才能解析成 main。
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: '留言票' }, exec('main-1'))
-    const args = { ticketId: ticket.id, title: '请验收 PRD', message: 'PRD 在 docs/09。', kind: 'review' }
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '留言票' }, exec('main-1'))
+    const args = {
+      ticketId: ticket.id, title: '请验收 PRD', message: 'PRD 在 docs/09。', kind: 'review',
+      whatUserMustDo: '查看 PRD 并回复验收意见',
+      action: { label: '回复', target: { focus: 'reply' } },
+    }
     const first = await tool('alflow_notify_user').execute(args, exec('main-1'))
     expect(first.ok).toBe(true)
-    expect(first.inbox).toMatchObject({ type: 'agent_message', title: '请验收 PRD', kind: 'review', read: false, actor: 'main' })
+    expect(first.inbox).toMatchObject({ type: 'agent_message', messageType: 'user.review', title: '请验收 PRD', kind: 'review', read: false, actor: 'main' })
     expect(first).toMatchObject({ deduped: false, unreadCount: 1 })
     expect(first.activity.type).toBe('comment')
     // 同内容再发：幂等，不重复写事件 / 活动，activity 为 null
@@ -487,21 +493,22 @@ describe('工具行为', () => {
     await service.recordNodeSession(ticket.id, 'spec', { agentName: 'spec-agent', sessionId: 'child-spec', round: 1 })
     const node = await tool('alflow_notify_user').execute({ ...args, title: '本节点交付完成', message: '请看一下需求稿。' }, exec('child-spec'))
     expect(node.ok).toBe(true)
-    expect(node.inbox).toMatchObject({ actor: 'spec-agent', nodeId: 'spec' })
+    // #130：节点子代理的 notify_user 不直接打扰用户，进 main.child_question（main 队列）。
+    expect(node.inbox).toMatchObject({ actor: 'spec-agent', nodeId: 'spec', messageType: 'main.child_question', recipient: 'main' })
     // 任务状态没有被留言改动
     expect((await service.read()).state.tickets[0]!.status).toBe('spec')
   })
 
   it('create_ticket 对不存在的模板返回 workflow_not_found', async () => {
     await hostSetMain('main-1')
-    const r = await tool('alflow_create_ticket').execute({ projectId, title: 'x', workflowId: 'nope' }, exec('main-1'))
+    const r = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 'x', workflowId: 'nope' }, exec('main-1'))
     expect(r.ok).toBe(false)
     expect(r.error.code).toBe('workflow_not_found')
   })
 
   it('move_ticket：合法边、gate 需 verdict、verdict 通过', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     const toReview = await tool('alflow_move_ticket').execute({ ticketId: ticket.id, to: 'review' }, exec('main-1'))
     expect(toReview.ok).toBe(true)
     const noVerdict = await tool('alflow_move_ticket').execute({ ticketId: ticket.id, to: 'ship' }, exec('main-1'))
@@ -514,7 +521,7 @@ describe('工具行为', () => {
 
   it('move_ticket：main 可用 overrideReason 代表用户跨边收口，工具结果保留覆盖审计', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 'main 直接收口' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 'main 直接收口' }, exec('main-1'))
     const moved = await tool('alflow_move_ticket').execute({
       ticketId: ticket.id,
       to: 'ship',
@@ -530,7 +537,7 @@ describe('工具行为', () => {
 
   it('move_ticket：非法 verdict / 非法边 / 版本冲突都返回结构化错误', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     const bad = await tool('alflow_move_ticket').execute({ ticketId: ticket.id, to: 'review', verdict: 'maybe' }, exec('main-1'))
     expect(bad.ok).toBe(false)
     expect(bad.error.code).toBe('invalid_verdict')
@@ -547,7 +554,7 @@ describe('工具行为', () => {
 
   it('comment 与 ask_user 都写活动流', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     const c = await tool('alflow_comment').execute({ ticketId: ticket.id, text: '补充一下验收标准' }, exec('main-1'))
     expect(c.ok).toBe(true)
     expect(c.activity.type).toBe('comment')
@@ -559,7 +566,7 @@ describe('工具行为', () => {
 
   it('record_activity：Agent 主动写可读活动；reply 清掉 pendingMainReply，避免兜底重复', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     await service.recordReply(ticket.id, {
       text: '上线了吗？真机版本是否包含这个代码？',
       sessionId: 'main-1',
@@ -592,7 +599,7 @@ describe('工具行为', () => {
 
   it('alflow_comment：Agent 主动写评论后清掉 pendingMainReply，避免兜底重复', async () => {
     await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ projectId, title: 't' }, exec('main-1'))
+    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
     await service.recordReply(ticket.id, {
       text: '上线了吗？真机版本是否包含这个代码？',
       sessionId: 'main-1',

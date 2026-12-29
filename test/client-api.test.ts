@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { command, fetchState, readJsonResponse } from '../client/api'
+import { command, fetchState, hostFailureInfo, HostRequestError, readJsonResponse } from '../client/api'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -63,6 +63,42 @@ describe('客户端宿主请求', () => {
       status: 502,
       headers: { 'content-type': 'text/html' },
     }), '读取工作台')).rejects.toThrow('完整重启 DSH Desktop')
+  })
+
+  it('401 纯文本 unauthorized 归为登录态暂不可用，可自动重连，不提示重启', async () => {
+    const error = await readJsonResponse(
+      new Response('unauthorized', { status: 401, headers: { 'content-type': 'text/plain' } }),
+      '读取工作台',
+    ).catch((failure: unknown) => failure)
+    expect(error).toBeInstanceOf(HostRequestError)
+    expect(error).toMatchObject({ kind: 'auth', status: 401, retryable: true })
+    expect((error as Error).message).toContain('401')
+    expect((error as Error).message).not.toContain('重启')
+  })
+
+  it('503 authentication unavailable 归为宿主暂不可用，可自动重连', async () => {
+    const error = await readJsonResponse(
+      new Response('authentication unavailable', { status: 503 }),
+      '读取工作台',
+    ).catch((failure: unknown) => failure)
+    expect(error).toMatchObject({ kind: 'unavailable', status: 503, retryable: true })
+  })
+
+  it('ok:false 的业务信封仍返回给调用方，由 fetchState 判失败', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ok: false,
+      error: { code: 'unauthorized', message: '宿主登录态失效。' },
+    }, { status: 401 })))
+    await expect(fetchState()).rejects.toMatchObject({ kind: 'auth', retryable: true })
+  })
+
+  it('成功的响应但缺少 state 时不返回空看板数据', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, revision: 1 })))
+    await expect(fetchState()).rejects.toMatchObject({ kind: 'protocol', retryable: true })
+  })
+
+  it('fetch 自身拒绝（宿主进程不在 / 切网）归类为可重连的网络失败', () => {
+    expect(hostFailureInfo(new TypeError('Failed to fetch'))).toMatchObject({ kind: 'network', retryable: true })
   })
 
 })

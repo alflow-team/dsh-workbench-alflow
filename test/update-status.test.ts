@@ -1,11 +1,20 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AutoUpdateStatus } from '../src/runtime/auto-update'
+
+// #138：无 restartHarness 桥时客户端回退到 Host 的 workbench.restartViaShell；这里 mock 掉命令通道。
+const commandMock = vi.fn()
+vi.mock('../client/api', () => ({
+  command: (...args: unknown[]) => commandMock(...args),
+  fetchRuntime: vi.fn(),
+}))
+afterEach(() => { commandMock.mockReset() })
 import {
   UpdateStatusBar,
   DSH_RESTART_TIMEOUT_MS,
   autoUpdateNotice,
+  blockingTasksSummary,
   launchNativeRestart,
   requiresNativeRestart,
   restartDshHarness,
@@ -79,6 +88,71 @@ describe('AlFlow 顶部更新提示', () => {
     })
   })
 
+  it('#133 waiting 主行显示阻塞任务摘要（最多 3 条 + 数量）与截止时间，完整列表与 warnings 进 hover', () => {
+    const deadline = new Date(2026, 11, 29, 16, 45, 0, 0).getTime()
+    const blocking = [
+      '#133 发版事故修复 · dev-backend',
+      '#134 另一张票 · tester',
+      '#135 第三张票 · developer',
+      '#136 第四张票 · tester',
+    ]
+    const waiting = status({
+      phase: 'waiting',
+      version: '1.33.1',
+      waitingReason: 'active_tasks',
+      waitingSince: deadline - 30 * 60_000,
+      waitingTimeoutAt: deadline,
+      blockingTasks: blocking,
+      warnings: ['profile 依赖钉未同步'],
+    })
+    const notice = autoUpdateNotice(waiting)!
+    expect(notice.text).toBe(
+      '新版本 1.33.1 已就绪 · 等待 4 个任务：#133 发版事故修复 · dev-backend、#134 另一张票 · tester、#135 第三张票 · developer 等 · 截止 16:45',
+    )
+    expect(notice.text).not.toContain('#136 第四张票')
+    expect(notice.title).toContain('运行中：#133 发版事故修复 · dev-backend、#134 另一张票 · tester、#135 第三张票 · developer、#136 第四张票 · tester')
+    expect(notice.title).toContain('最长等待至 16:45')
+    expect(notice.title).toContain('profile 依赖钉未同步')
+    expect(notice.actions).toEqual(['details', 'restart-now'])
+
+    const html = renderToStaticMarkup(React.createElement(UpdateStatusBar, { status: waiting }))
+    expect(html).toContain('等待 4 个任务')
+    expect(html).toContain('截止 16:45')
+    expect(html).toContain('data-auto-update-warnings')
+    expect(html).toContain('profile 依赖钉未同步')
+
+    // 没有可列出的阻塞任务（或超时缺省）时保持原有文案，只补截止时间。
+    const bare = status({
+      phase: 'waiting',
+      version: '1.33.1',
+      waitingReason: 'active_tasks',
+      waitingTimeoutAt: deadline,
+    })
+    expect(autoUpdateNotice(bare)?.text).toBe('新版本 1.33.1 已就绪 · 当前任务结束后自动重启 · 截止 16:45')
+
+    expect(blockingTasksSummary(['a', 'b', 'c', 'd'])).toBe('等待 4 个任务：a、b、c 等')
+    expect(blockingTasksSummary([' a ', '', 'b'])).toBe('等待 2 个任务：a、b')
+    expect(blockingTasksSummary([])).toBeUndefined()
+  })
+
+  it('#133 安装 warnings 在 restarting / updated 等状态以次要文案展示，不只在 error 里', () => {
+    const warning = 'DSH profile 上下文未注入（profileContext.dir 缺失）：已写入工作台文件，但 profile 依赖钉、pnpm-lock 与 imports tgz 没有同步。'
+    const restarting = renderToStaticMarkup(React.createElement(UpdateStatusBar, {
+      status: status({ phase: 'restarting', version: '1.33.1', warnings: [warning] }),
+    }))
+    expect(restarting).toContain('data-auto-update-warnings')
+    expect(restarting).toContain(warning)
+    const updated = renderToStaticMarkup(React.createElement(UpdateStatusBar, {
+      status: status({ phase: 'updated', version: '1.33.1', warnings: [warning] }),
+    }))
+    expect(updated).toContain('data-auto-update-warnings')
+    expect(updated).toContain(warning)
+    expect(autoUpdateNotice(status({ phase: 'updated', version: '1.33.1', warnings: [warning] }))?.title).toContain(warning)
+    expect(renderToStaticMarkup(React.createElement(UpdateStatusBar, {
+      status: status({ phase: 'restarting', version: '1.33.1' }),
+    }))).not.toContain('data-auto-update-warnings')
+  })
+
   it('渲染为顶部轻量状态行和操作按钮，不出现对话框', () => {
     const html = renderToStaticMarkup(React.createElement(UpdateStatusBar, {
       status: status({
@@ -138,10 +212,12 @@ describe('AlFlow 顶部更新提示', () => {
     await expect(restartDshHarness({
       desktopNext: { command: async () => false },
     })).resolves.toEqual({ ok: false, error: 'DSH NEXT 没有开始退出重启。' })
+    // #138：无任何桥 → 走 Host restartViaShell（这里 Host 返回非 macOS 错误）
+    commandMock.mockResolvedValue({ ok: true, result: { ok: false, error: 'restartViaShell 仅实现了 macOS；当前 win32。' } })
     await expect(restartDshHarness({})).resolves.toEqual({
       ok: false,
       retryable: false,
-      error: '当前 DSH 不支持自动重启，请完整退出后重新打开。',
+      error: 'restartViaShell 仅实现了 macOS；当前 win32。',
     })
     await expect(restartDshHarness({ dshDesktop: { restartHarness: async () => ({ ok: false, error: 'no' }) } }))
       .resolves.toEqual({ ok: false, error: 'no' })
@@ -149,13 +225,15 @@ describe('AlFlow 顶部更新提示', () => {
       .resolves.toEqual({ ok: false, error: 'DSH 没有开始自动重启。' })
   })
 
-  it('Desktop 壳在但版本没有 restartHarness 桥 → 明确要求 ⌘Q 完整退出重开，且不可重试', async () => {
+  it('Desktop 壳在但版本没有 restartHarness 桥 → #138 回退到 Host restartViaShell（macOS 可自动重启）', async () => {
     // DeepSeek Harness 0.3.0-rc.4 / 0.4.0-rc.1：preload 只暴露 fileActions/browser/…/updates，整个 asar 没有重启桥。
-    await expect(restartDshHarness({ dshDesktop: {} })).resolves.toEqual({
-      ok: false,
-      retryable: false,
-      error: '当前 DSH Desktop 版本未提供重启桥（restartHarness），无法自动重启；请用 ⌘Q（Windows 用退出菜单）完整退出 DSH 后重新打开，已安装的更新会在重启后生效。',
-    })
+    // #138 之前这里返回「请 ⌘Q」；现在由 Host 用 osascript+open 兜底。
+    commandMock.mockResolvedValue({ ok: true, result: { ok: true, method: 'osascript+open' } })
+    await expect(restartDshHarness({ dshDesktop: {} })).resolves.toEqual({ ok: true })
+    expect(commandMock.mock.calls[0]?.[0]).toMatchObject({ op: 'workbench.restartViaShell' })
+    // Host 失败时透传错误（不可重试）
+    commandMock.mockResolvedValue({ ok: true, result: { ok: false, error: 'Host 拉起失败' } })
+    await expect(restartDshHarness({ dshDesktop: {} })).resolves.toEqual({ ok: false, retryable: false, error: 'Host 拉起失败' })
     // 有 desktopNext.command 时仍优先走 DSH NEXT 官方退出重启，不会被上面的分支截走。
     let commandType: string | undefined
     await expect(restartDshHarness({

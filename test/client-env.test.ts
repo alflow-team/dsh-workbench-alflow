@@ -1,7 +1,7 @@
 // 环境面板的文案与示例模板（纯函数）：端口池占用、独占资源持有者与排队；「插入示例」给出的模板必须能通过校验。
 import { describe, expect, it } from 'vitest'
-import { SAMPLE, draftFromTemplate, exclusiveText, poolText, templateFromDraft } from '../client/env'
-import { parseEnvTemplate } from '../src/env/template'
+import { SAMPLE, draftFromTemplate, exclusiveText, poolText, previewCommitView, templateFromDraft } from '../client/env'
+import { envTemplateIsNoPreview, parseEnvTemplate } from '../src/env/template'
 
 describe('环境面板文案', () => {
   it('端口池：范围 + 已占用；全空闲时不写占用', () => {
@@ -57,5 +57,30 @@ describe('环境面板文案', () => {
     draft.deviceKind = 'none'
     draft.onlineEnabled = false
     expect(templateFromDraft(draft)).toBeUndefined()
+  })
+
+  it('#74 C5：预览按仓库提交展示（主仓在前）；staleRepositories 对应项标 stale；旧记录只显示主仓', () => {
+    const view = previewCommitView(
+      { commit: 'aaaaaaa', commits: { primary: 'aaaaaaa', 'secondary-repo': 'bbbbbbb' } },
+      [{ id: 'secondary-repo', name: 'secondary-repo' }],
+      ['secondary-repo'],
+    )
+    expect(view).toEqual([
+      { id: 'primary', label: '主仓', commit: 'aaaaaaa', stale: false },
+      { id: 'secondary-repo', label: 'secondary-repo', commit: 'bbbbbbb', stale: true },
+    ])
+    expect(previewCommitView({ commit: 'aaaaaaa' })).toEqual([
+      { id: 'primary', label: '主仓', commit: 'aaaaaaa', stale: false },
+    ])
+  })
+
+  it('#74 A1：envTemplateIsNoPreview 只在有效模板没有任何可申请资源时为 true', () => {
+    expect(envTemplateIsNoPreview(undefined)).toBe(false)
+    expect(envTemplateIsNoPreview({ services: [] })).toBe(true)
+    expect(envTemplateIsNoPreview({ services: [{ name: 'web', start: 'serve --port ${PORT}' }] })).toBe(false)
+    expect(envTemplateIsNoPreview({ services: [], device: { kind: 'none' } })).toBe(true)
+    expect(envTemplateIsNoPreview({ services: [], device: { kind: 'mumu' } })).toBe(false)
+    expect(envTemplateIsNoPreview({ services: [], db: { kind: 'sqlite' } })).toBe(false)
+    expect(envTemplateIsNoPreview({ services: [], online: { name: 'production' } })).toBe(false)
   })
 })

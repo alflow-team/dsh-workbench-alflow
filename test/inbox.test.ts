@@ -39,7 +39,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
 })
 
-describe('M31 migrateInbox：历史停滞提醒标已读（不物理删除）', () => {
+describe('M31/#130 migrateInbox：历史记录按新规则分类（不物理删除、不改 read）', () => {
   const seed = async (events: any[]) => {
     const store = (service as any).store
     await store.update((s: any) => {
@@ -47,7 +47,7 @@ describe('M31 migrateInbox：历史停滞提醒标已读（不物理删除）', 
     })
   }
 
-  it('补 projectId；未读 task_stuck / task_timeout 全部标已读，user_action_required / disk_usage 保留', async () => {
+  it('补 projectId；task_stuck/timeout 与无法判定的 user_action_required → log；disk_usage → main；历史 read 保留', async () => {
     const { state } = await service.read()
     const t = state.tickets[0]!
     const p = state.projects[0]!
@@ -63,21 +63,23 @@ describe('M31 migrateInbox：历史停滞提醒标已读（不物理删除）', 
     const r = await service.migrateInbox({ now: clock })
     // a / b 缺 projectId，补上；c 孤儿无票可补。
     expect(r.backfilled).toBe(2)
-    // a（过期 + 停滞）、c（孤儿 + 停滞）、e（停滞）标已读；f 本来就已读。
-    expect(r.read).toBe(3)
-    const events = Object.fromEntries((await service.listInbox()).map((e) => [e.id, e]))
-    expect(events.a).toMatchObject({ projectId: p.id, read: true })
-    expect(events.b).toMatchObject({ projectId: p.id, read: false })
-    expect(events.c).toMatchObject({ read: true })
-    expect(events.d).toMatchObject({ read: false })
-    expect(events.e).toMatchObject({ projectId: p.id, read: true })
+    // #130：迁移只按条件/分类关闭事实，不替用户标已读（read 保持原值）。
+    expect(r.read).toBe(0)
+    expect(r.report).toMatchObject({ totalLegacy: 6, keptUser: 0, movedToMain: 1, movedToLog: 5, unknown: 5, keptRead: 0 })
+    const events = Object.fromEntries((await service.listInbox({ recipient: 'all', scope: 'all' })).map((e) => [e.id, e]))
+    expect(events.a).toMatchObject({ projectId: p.id, read: false, recipient: 'log', status: 'resolved', messageType: 'log.unknown_legacy' })
+    expect(events.b).toMatchObject({ projectId: p.id, read: false, recipient: 'log', status: 'resolved' })
+    expect(events.c).toMatchObject({ read: false, recipient: 'log', status: 'resolved' })
+    expect(events.d).toMatchObject({ read: false, recipient: 'main', status: 'pending', messageType: 'main.disk_usage' })
+    expect(events.e).toMatchObject({ projectId: p.id, read: false, recipient: 'log', status: 'resolved' })
     expect(events.f).toMatchObject({ read: true })
-    // 不物理删除：历史仍然可查，只是不再未读。
-    expect(await service.listInbox()).toHaveLength(6)
-    expect((await service.listInbox({ unreadOnly: true })).map((e) => e.type).sort()).toEqual(['disk_usage', 'user_action_required'])
+    // 不物理删除：历史仍然可查（scope=all），但默认用户收件箱没有可成为用户待办的条目。
+    expect(await service.listInbox({ recipient: 'all', scope: 'all' })).toHaveLength(6)
+    expect(await service.listInbox()).toEqual([])
+    expect((await service.listMainQueue()).map((e) => e.id)).toEqual(['d'])
   })
 
-  it('归档项目的票：提醒标已读；没有变化时不写盘', async () => {
+  it('归档项目的票：历史提醒关闭为 log；第二次迁移幂等不写盘', async () => {
     const { state } = await service.read()
     const t = state.tickets[0]!
     const p = state.projects[0]!
@@ -85,43 +87,61 @@ describe('M31 migrateInbox：历史停滞提醒标已读（不物理删除）', 
       { id: 'a', type: 'task_stuck', ticketId: t.id, ticketNumber: t.number, projectId: p.id, actor: 'host', detail: 'x', createdAt: clock, read: false },
     ])
     await service.setProjectArchived(p.id, true)
-    expect(await service.migrateInbox({ now: clock })).toEqual({ backfilled: 0, read: 1 })
-    expect(await service.listInbox({ unreadOnly: true })).toEqual([])
+    const first = await service.migrateInbox({ now: clock })
+    expect(first).toMatchObject({ backfilled: 0, read: 0 })
+    expect(first.report).toMatchObject({ totalLegacy: 1, movedToLog: 1, unknown: 1 })
+    expect(await service.listInbox()).toEqual([])
+    const a = (await service.listInbox({ recipient: 'all', scope: 'all' })).find((e) => e.id === 'a')
+    expect(a).toMatchObject({ recipient: 'log', status: 'resolved', read: false })
     const rev = (await service.read()).revision
-    expect(await service.migrateInbox({ now: clock })).toEqual({ backfilled: 0, read: 0 })
+    const second = await service.migrateInbox({ now: clock })
+    expect(second).toMatchObject({ backfilled: 0, read: 0 })
+    expect(second.report).toMatchObject({ totalLegacy: 0 })
     expect((await service.read()).revision).toBe(rev)
   })
 })
 
 describe('收件箱列表 / 已读', () => {
-  it('listInbox 默认全部 / unreadOnly；markRead 支持 ids 与 all', async () => {
+  it('listInbox 默认 user pending 未读；markUserInboxRead 只能用户标；markInboxRead 只标 main 本地记账', async () => {
     ticketId = (await service.read()).state.tickets[0]!.id
     await service.askUser(ticketId, '请决定 A 还是 B')
     expect(await service.listInbox()).toHaveLength(1)
     expect(await service.listInbox({ unreadOnly: true })).toHaveLength(1)
     const id = (await service.listInbox())[0]!.id
-    expect(await service.markInboxRead([id])).toEqual({ marked: 1 })
+    // main 不能代用户标已读。
+    expect(await service.markInboxRead([id])).toEqual({ marked: 0, rejected: 1, skipped: 0 })
+    expect(await service.listInbox({ unreadOnly: true })).toHaveLength(1)
+    // 用户渠道显式读：只改 read，不关闭事实。
+    expect(await service.markUserInboxRead([id])).toEqual({ marked: 1, rejected: 0 })
     expect(await service.listInbox({ unreadOnly: true })).toEqual([])
-    expect(await service.listInbox()).toHaveLength(1)
+    expect(await service.listInbox({ unreadOnly: false })).toHaveLength(1)
+    expect((await service.listInbox({ unreadOnly: false }))[0]).toMatchObject({ read: true, status: 'pending' })
     await service.askUser(ticketId, '再问一次')
     expect((await service.listInbox({ unreadOnly: true })).length).toBeGreaterThan(0)
+    // all 也只标 main；用户消息仍未读。
     await service.markInboxRead('all')
-    expect((await service.listInbox()).every((e) => e.read)).toBe(true)
+    expect((await service.listInbox({ unreadOnly: true })).every((e) => e.read === false)).toBe(true)
+    // main 队列本地记账：标 read 但仍是 pending，不会被隐藏。
+    const missing = await service.notifyResultMissing(ticketId, 'dev', 'dev-agent', { detail: '等待 main 处理' })
+    expect(await service.listMainQueue()).toHaveLength(1)
+    expect(await service.markInboxRead('all')).toMatchObject({ marked: 1 })
+    expect((await service.listMainQueue())[0]).toMatchObject({ id: missing!.id, read: true, status: 'pending' })
   })
 
-  it('任务迁移后，该票的未读提醒自动标记已读（agent 留言除外，M30 规则不变）', async () => {
+  it('任务迁移后，user.question 按条件关闭（status）但不改写 read；info 只留 log', async () => {
     ticketId = (await service.read()).state.tickets[0]!.id
     await service.askUser(ticketId, '请决定')
     await service.notifyUser(ticketId, { title: '进展', message: '还在做', kind: 'info' })
     await service.moveTicket({ ticketId, to: 'dev', actor: 'u' })
-    const events = await service.listInbox()
-    expect(events.find((e) => e.type === 'user_action_required')?.read).toBe(true)
-    expect(events.find((e) => e.type === 'agent_message')?.read).toBe(false)
+    const raw = (await service.read()).state.inbox ?? []
+    expect(raw.find((e) => e.messageType === 'user.question')).toMatchObject({ status: 'resolved', read: false })
+    expect(raw.find((e) => e.messageType === 'log.progress')).toMatchObject({ recipient: 'log', status: 'resolved', read: false })
+    expect(await service.listInbox()).toEqual([])
   })
 })
 
 describe('工具与 host 入口', () => {
-  it('alflow_list_inbox 开放，默认未读；移除远程验收后工具总数为 83', async () => {
+  it('alflow_list_inbox 开放，默认未读；移除远程验收后工具总数为 88（#130 新增 alflow_list_main_queue）', async () => {
     class FakeTools implements ToolRuntimeLike {
       registered = new Map<string, { name: string; execute(args: any, exec: any): Promise<any> }>()
       guardFn?: (e: any) => string | undefined
@@ -142,7 +162,8 @@ describe('工具与 host 入口', () => {
     const exec = { agent: { sessionId: 'x' }, signal: new AbortController().signal }
     const unread = await tools.registered.get('alflow_list_inbox')!.execute({}, exec)
     expect(unread.count).toBe(1)
-    await service.markInboxRead('all')
+    // #130：用户已读只能由用户渠道改变；main 的 markInboxRead 不再代用户标已读。
+    await service.markUserInboxRead('all')
     expect((await tools.registered.get('alflow_list_inbox')!.execute({}, exec)).count).toBe(0)
     expect((await tools.registered.get('alflow_list_inbox')!.execute({ unreadOnly: false }, exec)).count).toBe(1)
   })

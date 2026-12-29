@@ -23,6 +23,33 @@ import { createBareRemote, git, initGitRepository } from './helpers/git-fixture'
 
 const roots: string[] = []
 
+/**
+ * 被测 git 子进程会继承测试进程 cwd 的仓库 local 配置。本机仓库可能配了 http.proxy，
+ * 导致 127.0.0.1 上的本地 401/403 夹具被代理成 unreachable。用 Git 的 GIT_CONFIG_COUNT
+ * 临时追加 http.proxy= 覆盖，测试内隔离，不改任何全局/仓库 git 配置。
+ */
+async function withoutRepoGitProxy<T>(fn: () => Promise<T>): Promise<T> {
+  const count = Number(process.env.GIT_CONFIG_COUNT ?? 0)
+  const hadCount = process.env.GIT_CONFIG_COUNT !== undefined
+  const key = `GIT_CONFIG_KEY_${count}`
+  const value = `GIT_CONFIG_VALUE_${count}`
+  const prevKey = process.env[key]
+  const prevValue = process.env[value]
+  process.env.GIT_CONFIG_COUNT = String(count + 1)
+  process.env[key] = 'http.proxy'
+  process.env[value] = ''
+  try {
+    return await fn()
+  } finally {
+    if (hadCount) process.env.GIT_CONFIG_COUNT = String(count)
+    else delete process.env.GIT_CONFIG_COUNT
+    if (prevKey === undefined) delete process.env[key]
+    else process.env[key] = prevKey
+    if (prevValue === undefined) delete process.env[value]
+    else process.env[value] = prevValue
+  }
+}
+
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'alflow-project-repos-'))
   roots.push(root)
@@ -97,6 +124,42 @@ describe('项目 Git 配置自动发现与用户触发拉取', () => {
     const serialized = JSON.stringify(project)
     expect(serialized).not.toContain('repo-secret-token')
     expect(serialized).not.toContain('must-not-leak')
+  })
+
+  it('#118 SR-1：自动发现避开保留 id（嵌套目录 primary / __proto__ 改名），并丢弃项目里占用保留键的坏绑定', async () => {
+    const root = await tempRoot()
+    const primary = join(root, 'example-docs')
+    const reservedDir = join(primary, 'primary')
+    const protoDir = join(primary, '__proto__')
+    await initGitRepository(primary)
+    await initGitRepository(reservedDir)
+    await initGitRepository(protoDir)
+    await git(reservedDir, ['remote', 'add', 'origin', 'git@example.test:team/secondary-repo.git'])
+    await git(protoDir, ['remote', 'add', 'origin', 'git@example.test:team/proto-repo.git'])
+    const project: Project = {
+      id: 'p-reserved',
+      name: 'reserved ids',
+      repoPath: primary,
+      repositories: [
+        // 旧版本自动发现 / 同步带入的坏数据：关联仓占用了主仓键和原型保留键。
+        { id: 'primary', name: '坏绑定 primary', relativePath: 'legacy-a', repoPath: reservedDir },
+        { id: '__proto__', name: '坏绑定 proto', relativePath: 'legacy-b', repoPath: protoDir },
+        { id: 'constructor', name: '坏绑定 constructor', relativePath: 'legacy-c', repoPath: reservedDir },
+        { id: 'prototype', name: '坏绑定 prototype', relativePath: 'legacy-d', repoPath: reservedDir },
+      ],
+      createdAt: 1,
+      archived: false,
+    }
+
+    const discovered = await discoverProjectRepositories(project)
+    const repos = discovered.project.repositories ?? []
+    // 坏绑定全部丢弃；自动发现给嵌套仓生成避开保留命名空间的 id（primary → primary-2，__proto__ → __proto__-2）。
+    expect(repos.map((repo) => repo.id).sort()).toEqual(['__proto__-2', 'primary-2'])
+    expect(repos.some((repo) => ['primary', '__proto__', 'constructor', 'prototype'].includes(repo.id))).toBe(false)
+    expect(repos).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'primary-2', relativePath: 'primary', repoPath: await realpath(reservedDir) }),
+      expect.objectContaining({ id: '__proto__-2', relativePath: '__proto__', repoPath: await realpath(protoDir) }),
+    ]))
   })
 
   it('发现嵌套仓库时补全已有逻辑绑定，而不是生成重复仓库项', async () => {
@@ -322,8 +385,8 @@ esac
         createdAt: 1,
         archived: false,
       }
-      await expect(prepareProjectRepositories({ project, workspacePath: workspace }))
-        .rejects.toMatchObject({ code: 'git_auth_required' })
+      await withoutRepoGitProxy(() => expect(prepareProjectRepositories({ project, workspacePath: workspace }))
+        .rejects.toMatchObject({ code: 'git_auth_required' }))
       expect(await readdir(workspace)).toEqual([])
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -349,8 +412,8 @@ esac
           createdAt: 1,
           archived: false,
         }
-        await expect(prepareProjectRepositories({ project, workspacePath: workspace }))
-          .rejects.toMatchObject({ code: 'git_repository_access_denied', status: 422 })
+        await withoutRepoGitProxy(() => expect(prepareProjectRepositories({ project, workspacePath: workspace }))
+          .rejects.toMatchObject({ code: 'git_repository_access_denied', status: 422 }))
         expect(await readdir(workspace)).toEqual([])
       }
     } finally {
@@ -379,8 +442,8 @@ esac
         createdAt: 1,
         archived: false,
       }
-      await expect(prepareProjectRepositories({ project, workspacePath: workspace }))
-        .rejects.toMatchObject({ code: 'git_auth_required' })
+      await withoutRepoGitProxy(() => expect(prepareProjectRepositories({ project, workspacePath: workspace }))
+        .rejects.toMatchObject({ code: 'git_auth_required' }))
       expect(await git(workspace, ['branch', '--show-current'])).toBe('main')
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))

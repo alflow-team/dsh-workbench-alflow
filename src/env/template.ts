@@ -64,6 +64,20 @@ export function envTemplateNeedsWorktree(template?: EnvTemplate): boolean {
   return !!(template.services?.length || template.db || template.device?.apk || template.device?.appPath)
 }
 
+/**
+ * #42 A1：合并后的有效模板是否显式声明「无验收预览」——没有服务 / 库 / 设备 / 线上任何可申请资源。
+ *
+ * 任务级覆盖 `{ services: [], device: { kind: 'none' } }` 会以 `services: []` 覆盖项目模板的
+ * services（`envTemplateFor` 按顶层浅合并）；本函数判断合并结果，不区分声明来自项目还是任务。
+ * 没有模板（undefined）不算声明无预览——保持既有「没配模板」的行为。
+ */
+export function envTemplateIsNoPreview(template?: EnvTemplate): boolean {
+  if (!template) return false
+  const device = template.device
+  const hasDevice = !!device && device.kind !== 'none'
+  return !template.services?.length && !template.db && !hasDevice && !template.online
+}
+
 /** 库名：渲染后只留安全字符，截到 63（PostgreSQL 标识符上限）。 */
 export function dbNameFor(def: EnvDbDef | undefined, vars: TemplateVars): string {
   const pattern = def?.namePattern?.trim() || 'alflow_t${TICKET_NUMBER}'
@@ -149,7 +163,9 @@ export function parseEnvTemplate(raw: unknown): ParsedEnvTemplate {
           ...(s.healthTimeoutSec !== undefined ? { healthTimeoutSec: s.healthTimeoutSec as number } : {}),
         })
       }
-      if (services.length) template.services = services
+      // #42 A1：显式传入 `services: []` 要保留成空数组，合并时才能盖掉项目模板的 services
+      // （任务级覆盖按顶层字段浅合并）。全部条目都不合法时仍不写入空数组，交给 errors 拒绝。
+      if (services.length || o.services.length === 0) template.services = services
     }
   }
 

@@ -19,6 +19,8 @@ const DEFAULT_CHECK_INTERVAL_MS = 5 * 60_000
 const DEFAULT_RETRY_INTERVAL_MS = 5 * 60_000
 const DEFAULT_INITIAL_DELAY_MS = 20_000
 const DEFAULT_TICK_INTERVAL_MS = 5_000
+/** #133：waiting（等任务空闲再安装）最长等待，超过升级为需人工重启提醒。 */
+export const DEFAULT_RESTART_WAIT_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_UPDATED_DISPLAY_MS = 12_000
 const MANUAL_CHECK_GAP_MS = 60_000
 const NETWORK_TIMEOUT_MS = 30_000
@@ -90,6 +92,14 @@ export interface AutoUpdateStatus {
   summary?: string
   changes?: string[]
   waitingReason?: 'active_tasks'
+  /** #133：waiting 开始时刻（超时窗口起点）。 */
+  waitingSince?: number
+  /** #133：waiting 最长等待截止时刻。 */
+  waitingTimeoutAt?: number
+  /** #133：阻塞重启的任务摘要（`#编号 标题 · 节点`）。 */
+  blockingTasks?: string[]
+  /** #133：安装 / 启动对账带出的非致命警告（例如 profile 依赖钉未同步）。 */
+  warnings?: string[]
   error?: string
   restartRequired?: boolean
   /** Changes whenever the user or updater starts a new native DSH restart request. */
@@ -127,6 +137,12 @@ export interface AutoUpdateOptions {
   fetch?: typeof fetch
   now?: () => number
   hasActiveWork?: () => boolean | Promise<boolean>
+  /** #133：waiting 时列出阻塞任务（票 / 节点）；为空则只显示超时。 */
+  describeActiveWork?: () => string[] | Promise<string[]>
+  /** #133：waiting 最长等待（默认 30 分钟）。 */
+  waitTimeoutMs?: number
+  /** #133：超时升级为需人工重启时写收件箱提醒。 */
+  onRestartTimeout?: (info: { version: string; waitedMs: number; blockingTasks: string[] }) => void | Promise<void>
   checkIntervalMs?: number
   retryIntervalMs?: number
   initialDelayMs?: number
@@ -165,6 +181,7 @@ export function normalizeAutoUpdateStatus(status: AutoUpdateStatus): AutoUpdateS
     version: status.version,
     ...(status.summary ? { summary: status.summary } : {}),
     ...(status.changes?.length ? { changes: [...status.changes] } : {}),
+    ...(status.warnings?.length ? { warnings: [...status.warnings] } : {}),
     updatedAt: status.updatedAt,
   }
 }
@@ -296,6 +313,9 @@ export class AutoUpdateManager {
   private readonly fetchImpl: typeof fetch
   private readonly now: () => number
   private readonly hasActiveWork: () => boolean | Promise<boolean>
+  private readonly describeActiveWork: () => string[] | Promise<string[]>
+  private readonly waitTimeoutMs: number
+  private readonly onRestartTimeout: (info: { version: string; waitedMs: number; blockingTasks: string[] }) => void | Promise<void>
   private readonly checkIntervalMs: number
   private readonly retryIntervalMs: number
   private readonly initialDelayMs: number
@@ -319,6 +339,9 @@ export class AutoUpdateManager {
     this.fetchImpl = options.fetch ?? fetch
     this.now = options.now ?? (() => Date.now())
     this.hasActiveWork = options.hasActiveWork ?? (() => false)
+    this.describeActiveWork = options.describeActiveWork ?? (() => [])
+    this.waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_RESTART_WAIT_TIMEOUT_MS
+    this.onRestartTimeout = options.onRestartTimeout ?? (() => undefined)
     this.checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS
     this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS
     this.initialDelayMs = options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS
@@ -337,6 +360,8 @@ export class AutoUpdateManager {
     return {
       ...normalized,
       ...(normalized.changes ? { changes: [...normalized.changes] } : {}),
+      ...(normalized.warnings ? { warnings: [...normalized.warnings] } : {}),
+      ...(normalized.blockingTasks ? { blockingTasks: [...normalized.blockingTasks] } : {}),
     }
   }
 
@@ -428,6 +453,9 @@ export class AutoUpdateManager {
       this.staged = await this.options.hotUpdates.stage({
         tgzPath,
         expectedSha256: feed.sha256,
+        // 以正在运行的 Host 版本为基线：磁盘 node_modules 已被写成新版而内存
+        // 仍在跑旧版时，同一版本的包仍然可以恢复，不算降级。
+        runningVersion: this.options.currentVersion,
         now: this.now,
       })
     } catch (error) {
@@ -482,6 +510,8 @@ export class AutoUpdateManager {
       ...(this.statusValue.summary ? { summary: this.statusValue.summary } : {}),
       ...(this.statusValue.changes?.length ? { changes: this.statusValue.changes } : {}),
       waitingReason: 'active_tasks',
+      waitingSince: this.now(),
+      waitingTimeoutAt: this.now() + this.waitTimeoutMs,
     })
     await this.maybeInstall(false)
     return this.status()
@@ -529,26 +559,56 @@ export class AutoUpdateManager {
       return
     }
     if (!current) return
-    if (current.state === 'installed' && current.version === this.options.currentVersion) {
-      await this.options.hotUpdates.markApplied(current.version, { now: this.now }).catch(() => undefined)
-      this.setStatus({ phase: 'updated', version: current.version })
-      return
-    }
-    if (current.state === 'applied' && current.version === this.options.currentVersion) {
-      if (this.now() - current.updatedAt < APPLIED_DISPLAY_WINDOW_MS) {
-        this.setStatus({ phase: 'updated', version: current.version })
+    const manifestWarnings = current.warnings?.length ? { warnings: [...current.warnings] } : {}
+    if (
+      current.version === this.options.currentVersion
+      && (current.state === 'installed' || current.state === 'applied')
+    ) {
+      // Only report `updated` when the running host, on-disk package and profile
+      // pin all agree. markApplied returns the unchanged manifest otherwise.
+      if (current.state === 'installed') {
+        const applied = await this.options.hotUpdates.markApplied(current.version, {
+          now: this.now,
+          runningVersion: this.options.currentVersion,
+        }).catch(() => undefined)
+        if (applied?.state === 'applied') {
+          this.setStatus({ phase: 'updated', version: current.version, ...manifestWarnings })
+          return
+        }
+      } else {
+        const verified = await this.options.hotUpdates.verifyApplied(
+          current.version,
+          this.options.currentVersion,
+        ).catch(() => false)
+        if (verified) {
+          if (this.now() - current.updatedAt < APPLIED_DISPLAY_WINDOW_MS) {
+            this.setStatus({ phase: 'updated', version: current.version, ...manifestWarnings })
+          }
+          return
+        }
       }
+      this.setStatus({
+        phase: 'error',
+        version: current.version,
+        ...manifestWarnings,
+        error: '更新已写入，但磁盘版本或 profile 依赖与目标版本不一致，尚未生效。请重新执行一次工作台更新或整包重装。',
+      })
       return
     }
     if (
       (compareVersions(current.version, this.options.currentVersion) ?? 0) > 0
       && (current.state === 'installed' || current.state === 'applied')
     ) {
+      // #133：磁盘已装 X、宿主仍运行 Y。禁止再走下载/确认（phase=error 且
+      // restartRequired，checkNow / confirmUpdate 都会原地返回），只提示完整重启。
+      this.availableFeed = undefined
+      this.staged = undefined
       this.setStatus({
         phase: 'error',
         version: current.version,
         restartRequired: true,
-        error: '更新已经安装，但当前仍在运行旧版本。请手动重启 DSH。',
+        ...manifestWarnings,
+        error: `已安装 ${current.version}，但 DSH 仍在运行 ${this.options.currentVersion}，请完整退出并重新打开 DSH。`,
       })
     }
   }
@@ -689,32 +749,116 @@ export class AutoUpdateManager {
           busy = true
         }
         if (busy) {
+          const waitingSince = this.statusValue.phase === 'waiting' && this.statusValue.waitingSince !== undefined
+            ? this.statusValue.waitingSince
+            : this.now()
+          const blockingTasks = await this.collectBlockingTasks()
+          const waitedMs = Math.max(0, this.now() - waitingSince)
+          if (waitedMs >= this.waitTimeoutMs) {
+            // #133 B1：超时后不能只把仅 staged 的状态标成 restartRequired——客户端会显示
+            // 「已安装 · 请完整退出并重开 DSH」并只给 retry-restart，而暂存包从未写盘，
+            // 重启后仍是旧版本。这里按「立即重启」的语义先把暂存包安装到磁盘（写盘不会
+            // 打断运行中的任务），成功后才置 restartRequired，保证一次重启即生效；
+            // 安装失败则保留 staged，给出不带 restartRequired 的可重试 error。
+            const installed = await this.installStaged(staged, details)
+            if (!installed.ok) {
+              this.setStatus({
+                phase: 'error',
+                version: staged.version,
+                ...details,
+                ...(blockingTasks.length > 0 ? { blockingTasks } : {}),
+                error: installed.error,
+              })
+              this.log(`等待任务空闲超时后安装工作台更新失败：${installed.error}`)
+              return
+            }
+            const minutes = Math.max(1, Math.round(this.waitTimeoutMs / 60_000))
+            const taskText = blockingTasks.length > 0 ? blockingTasks.join('、') : '未知任务'
+            this.setStatus({
+              phase: 'error',
+              version: staged.version,
+              ...details,
+              ...(installed.warnings?.length ? { warnings: installed.warnings } : {}),
+              restartRequired: true,
+              ...(blockingTasks.length > 0 ? { blockingTasks } : {}),
+              error: `工作台更新 ${staged.version} 已安装到磁盘，但等待任务空闲超过 ${minutes} 分钟（运行中：${taskText}）。请完整退出并重新打开 DSH 使新版本生效；一次重启即可。`,
+            })
+            await this.notifyRestartTimeout(staged.version, waitedMs, blockingTasks)
+            return
+          }
           this.setStatus({
             phase: 'waiting',
             version: staged.version,
             ...details,
             waitingReason: 'active_tasks',
+            waitingSince,
+            waitingTimeoutAt: waitingSince + this.waitTimeoutMs,
+            ...(blockingTasks.length > 0 ? { blockingTasks } : {}),
           })
           return
         }
       }
-      this.setStatus({ phase: 'installing', version: staged.version, ...details })
-      const result = await this.options.hotUpdates.installForRestart(staged, { now: this.now })
-      if (!result.ok) {
+      const installed = await this.installStaged(staged, details)
+      if (!installed.ok) {
         this.setStatus({
           phase: 'error',
           version: staged.version,
           ...details,
-          error: result.error || '安装更新失败。',
+          error: installed.error,
         })
         return
       }
-      this.staged = undefined
-      void this.options.hotUpdates.cleanupStages(3).catch(() => undefined)
-      this.setStatus({ phase: 'restarting', version: staged.version, ...details, restartRequestId: randomUUID() })
+      // #133：profile 钉未同步等非致命警告必须出现在自动更新状态里，不能静默。
+      const warnings = installed.warnings?.length ? { warnings: installed.warnings } : {}
+      this.setStatus({ phase: 'restarting', version: staged.version, ...details, ...warnings, restartRequestId: randomUUID() })
     })().finally(() => {
       this.installPromise = undefined
     })
     return this.installPromise
+  }
+
+  /**
+   * #133：把暂存包写盘（只改 node_modules / profile 钉，不重启、不打断运行中的任务）。
+   * 失败时保留 `staged` 供用户重试；成功后清掉 `staged` 并返回非致命 warnings。
+   */
+  private async installStaged(
+    staged: HotUpdateManifest,
+    details: { summary?: string; changes?: string[] },
+  ): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }> {
+    this.setStatus({ phase: 'installing', version: staged.version, ...details })
+    const result = await this.options.hotUpdates.installForRestart(staged, { now: this.now })
+    if (!result.ok) {
+      return { ok: false, error: result.error || '安装更新失败。' }
+    }
+    this.staged = undefined
+    void this.options.hotUpdates.cleanupStages(3).catch(() => undefined)
+    return {
+      ok: true,
+      ...(result.warnings?.length ? { warnings: [...result.warnings] } : {}),
+    }
+  }
+
+  /** #133：读取阻塞任务摘要；回调缺失 / 抛错时退化为空列表，不影响状态机。 */
+  private async collectBlockingTasks(): Promise<string[]> {
+    try {
+      const tasks = await this.describeActiveWork()
+      if (!Array.isArray(tasks)) return []
+      return tasks
+        .filter((task): task is string => typeof task === 'string')
+        .map((task) => task.trim())
+        .filter(Boolean)
+        .slice(0, 10)
+    } catch {
+      return []
+    }
+  }
+
+  /** #133：waiting 超时后写收件箱提醒。 */
+  private async notifyRestartTimeout(version: string, waitedMs: number, blockingTasks: string[]): Promise<void> {
+    try {
+      await this.onRestartTimeout({ version, waitedMs, blockingTasks })
+    } catch (error) {
+      this.log(`写入工作台更新等待超时提醒失败：${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 }

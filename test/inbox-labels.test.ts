@@ -10,7 +10,6 @@ import {
   inboxSourceLabel,
   inboxTypeLabel,
 } from '../client/inbox-labels'
-import { notificationCandidates } from '../client/notify'
 import type { InboxEvent, InboxType } from '../src/domain/types'
 
 const event = (type: InboxType, over: Partial<InboxEvent> = {}): InboxEvent => ({
@@ -101,16 +100,5 @@ describe('详情横幅', () => {
     expect(truncated.endsWith('…')).toBe(true)
     // 其它类型（如 task_stuck 的 detail）不受 160 限制
     expect(inboxBannerDetail(event('task_stuck', { detail: '字'.repeat(300) }))).toHaveLength(300)
-  })
-})
-
-describe('系统通知：M31 起收件箱事件都不弹（停滞通道已删除）', () => {
-  it('agent_message 与历史 task_stuck 都不是通知候选', () => {
-    const items = notificationCandidates({
-      inbox: [message(), event('task_stuck'), event('task_timeout')],
-      activities: [],
-      tickets: [],
-    })
-    expect(items).toEqual([])
   })
 })

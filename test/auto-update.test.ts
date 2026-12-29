@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AutoUpdateManager,
+  DEFAULT_RESTART_WAIT_TIMEOUT_MS,
   bootHotUpdates,
   hasActiveRuntimeWork,
   normalizeAutoUpdateStatus,
@@ -46,10 +47,18 @@ async function fixture(version: string, marker: string): Promise<{ root: string;
   return { root, packageRoot }
 }
 
-async function candidate(version: string, marker: string): Promise<string> {
+async function candidate(
+  version: string,
+  marker: string,
+  dependencies?: Record<string, string>,
+): Promise<string> {
   const base = await temp('alflow-auto-candidate-')
   const packageDir = join(base, 'package')
-  await put(join(packageDir, 'package.json'), JSON.stringify({ name: 'dsh-workbench-alflow', version }))
+  await put(join(packageDir, 'package.json'), JSON.stringify({
+    name: 'dsh-workbench-alflow',
+    version,
+    ...(dependencies ? { dependencies } : {}),
+  }))
   await put(join(packageDir, 'dsh/server.js'), `export const marker = ${JSON.stringify(marker)}\n`)
   await put(join(packageDir, 'lib/client.js'), `window.marker = ${JSON.stringify(marker)}\n`)
   await put(join(packageDir, 'roles/default.json'), '{"marker":"new"}\n')
@@ -78,11 +87,16 @@ async function feedServer(input: {
         ...(input.changes ? { changes: input.changes } : {}),
         ...(input.notes ? { notes: input.notes } : {}),
       }
+      // 开源版只认 oss 字段：同一份清单里也提供 oss（值和顶层一致）。
+      ;(feed as unknown as Record<string, unknown>).oss = {
+        tgzUrl: `packages/oss/dsh-workbench-alflow-${input.version}.tgz`,
+        sha256: input.sha256 ?? '0'.repeat(64),
+      }
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify(feed))
       return
     }
-    if (request.url === '/workbench/packages/dsh-workbench-alflow.tgz') {
+    if (request.url === '/workbench/packages/dsh-workbench-alflow.tgz' || request.url === `/workbench/packages/oss/dsh-workbench-alflow-${input.version}.tgz`) {
       response.writeHead(200, {
         'content-type': 'application/octet-stream',
         'content-length': String(input.tgz.length),
@@ -166,7 +180,7 @@ describe('AutoUpdateManager', () => {
     const hotUpdates = new HotUpdateManager(root, packageRoot)
     const staged = await hotUpdates.stage({ tgzPath, now: () => 100 })
     await hotUpdates.installForRestart(staged, { now: () => 150 })
-    await hotUpdates.markApplied('1.1.0', { now: () => 160 })
+    await hotUpdates.markApplied('1.1.0', { now: () => 160, runningVersion: '1.1.0' })
     let now = 200
 
     const auto = new AutoUpdateManager({
@@ -242,6 +256,147 @@ describe('AutoUpdateManager', () => {
     expect(withOss).toEqual(withoutOss)
     expect(withOss.tgzUrl).toBe('https://alflow.cn/sync/workbench/packages/dsh-workbench-alflow-1.36.33.tgz')
     expect(JSON.stringify(withOss)).not.toContain('oss')
+  })
+
+  it('#133 磁盘已安装高于运行版本：提示明确 X/Y，且不再确认或重复下载', async () => {
+    const { root, packageRoot } = await fixture('1.0.0', 'old')
+    const tgzPath = await candidate('1.1.0', 'new')
+    const hotUpdates = new HotUpdateManager(root, packageRoot)
+    const staged = await hotUpdates.stage({ tgzPath, runningVersion: '1.0.0', now: () => 100 })
+    await writeFile(hotUpdates.currentPath, JSON.stringify({ ...staged, state: 'installed', updatedAt: 100 }, null, 2))
+    let fetched = 0
+    const auto = new AutoUpdateManager({
+      hotUpdates,
+      currentVersion: '1.0.0',
+      fetch: (async () => {
+        fetched += 1
+        throw new Error('不应触发检查 / 下载')
+      }) as unknown as typeof fetch,
+      initialDelayMs: 60_000,
+      tickIntervalMs: 10,
+      hasActiveWork: () => false,
+      log: () => undefined,
+    })
+    cleanups.push(async () => auto.dispose())
+    await auto.start()
+    expect(auto.status()).toMatchObject({
+      phase: 'error',
+      version: '1.1.0',
+      restartRequired: true,
+      error: '已安装 1.1.0，但 DSH 仍在运行 1.0.0，请完整退出并重新打开 DSH。',
+    })
+    const before = auto.status()
+    expect(await auto.confirmUpdate()).toEqual(before)
+    expect(await auto.checkNow({ force: true })).toEqual(before)
+    expect(fetched).toBe(0)
+    expect((await hotUpdates.current())?.state).toBe('installed')
+    expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+  })
+
+  it('#133 waiting 超时先把暂存包安装到磁盘，再置 restartRequired error（一次重启生效）', async () => {
+    const { root, packageRoot } = await fixture('1.0.0', 'old')
+    const tgzPath = await candidate('1.1.0', 'new')
+    const tgz = await readFile(tgzPath)
+    const feedUrl = await feedServer({ version: '1.1.0', tgz, sha256: await sha256File(tgzPath) })
+    const hotUpdates = new HotUpdateManager(root, packageRoot)
+    const blocking = ['#133 发版事故修复 · dev-backend', '#134 另一张票 · tester']
+    const timeouts: Array<{ version: string; waitedMs: number; blockingTasks: string[] }> = []
+    const auto = new AutoUpdateManager({
+      hotUpdates,
+      currentVersion: '1.0.0',
+      feedUrl,
+      hasActiveWork: () => true,
+      describeActiveWork: async () => blocking,
+      waitTimeoutMs: 120,
+      onRestartTimeout: async (info) => {
+        timeouts.push(info)
+      },
+      initialDelayMs: 60_000,
+      tickIntervalMs: 10,
+      checkIntervalMs: 60_000,
+      log: () => undefined,
+    })
+    cleanups.push(async () => auto.dispose())
+    await auto.start()
+    await auto.checkNow({ force: true })
+    await auto.confirmUpdate()
+    const waiting = await auto.chooseRestart('when_idle')
+    expect(waiting).toMatchObject({
+      phase: 'waiting',
+      version: '1.1.0',
+      waitingReason: 'active_tasks',
+      blockingTasks: blocking,
+    })
+    expect(waiting.waitingTimeoutAt! - waiting.waitingSince!).toBe(120)
+    await waitFor(() => auto.status().phase === 'error', 2_000)
+    const failed = auto.status()
+    expect(failed).toMatchObject({
+      phase: 'error',
+      version: '1.1.0',
+      restartRequired: true,
+      blockingTasks: blocking,
+    })
+    expect(failed.error).toContain('已安装到磁盘')
+    expect(failed.error).toContain('等待任务空闲超过')
+    expect(failed.error).toContain('#133 发版事故修复 · dev-backend')
+    expect(failed.error).not.toContain('结束运行中的任务后重试自动更新')
+    expect(timeouts).toHaveLength(1)
+    expect(timeouts[0]).toMatchObject({ version: '1.1.0', blockingTasks: blocking })
+    expect(timeouts[0]!.waitedMs).toBeGreaterThanOrEqual(120)
+    // #133 B1：超时后包已写盘（current.json=installed、文件为新版本），客户端「已安装 ·
+    // 请完整退出并重开 DSH」与事实一致，一次完整重启即可生效。
+    expect((await hotUpdates.current())?.state).toBe('installed')
+    expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('new')
+    // 超时后不再下载 / 确认，状态原地保持。
+    const before = auto.status()
+    expect(await auto.confirmUpdate()).toEqual(before)
+    expect(await auto.checkNow({ force: true })).toEqual(before)
+    // 「重试自动重启」此时只需触发原生重启桥，不会再要求先安装。
+    expect(auto.retryRestart()).toMatchObject({ phase: 'restarting', version: '1.1.0' })
+  })
+
+  it('#133 waiting 超时安装失败时保留 staged、置普通可重试 error（不显示「已安装」）', async () => {
+    const { root, packageRoot } = await fixture('1.0.0', 'old')
+    const tgzPath = await candidate('1.1.0', 'new', { 'left-pad': '1.3.0' })
+    const tgz = await readFile(tgzPath)
+    const feedUrl = await feedServer({ version: '1.1.0', tgz, sha256: await sha256File(tgzPath) })
+    const hotUpdates = new HotUpdateManager(root, packageRoot)
+    const timeouts: unknown[] = []
+    const auto = new AutoUpdateManager({
+      hotUpdates,
+      currentVersion: '1.0.0',
+      feedUrl,
+      hasActiveWork: () => true,
+      describeActiveWork: async () => ['#133 发版事故修复 · dev-backend'],
+      waitTimeoutMs: 80,
+      onRestartTimeout: async (info) => {
+        timeouts.push(info)
+      },
+      initialDelayMs: 60_000,
+      tickIntervalMs: 10,
+      checkIntervalMs: 60_000,
+      log: () => undefined,
+    })
+    cleanups.push(async () => auto.dispose())
+    await auto.start()
+    await auto.checkNow({ force: true })
+    await auto.confirmUpdate()
+    await auto.chooseRestart('when_idle')
+    await waitFor(() => auto.status().phase === 'error', 2_000)
+    const failed = auto.status()
+    expect(failed).toMatchObject({ phase: 'error', version: '1.1.0' })
+    // 不带 restartRequired：客户端显示「未完成 · 请重试」（confirmUpdate 可重试），
+    // 不会误报「已安装」让用户点一个不安装的 retry-restart。
+    expect(failed.restartRequired).toBeUndefined()
+    expect(failed.error).toContain('依赖')
+    expect(failed.blockingTasks).toEqual(['#133 发版事故修复 · dev-backend'])
+    // 安装失败没有写盘：仍是旧版本、暂存包保留，可再次确认更新。
+    expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+    expect((await hotUpdates.current())?.state).toBe('staged')
+    expect(timeouts).toHaveLength(0)
+    expect(auto.retryRestart()).toMatchObject({ phase: 'error' })
+    // 普通 error 不挡重试入口。
+    expect((await auto.confirmUpdate()).phase).not.toBe('error')
   })
 })
 

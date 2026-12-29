@@ -4,6 +4,7 @@ import { lstat, mkdir, readdir, realpath, rename, rm, stat } from 'node:fs/promi
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Project, ProjectRepositoryBinding } from '../domain/types'
+import { isReservedRepositoryId, RESERVED_REPOSITORY_IDS } from '../domain/preview-commits'
 import {
   cloneRemote,
   detectProvider,
@@ -303,7 +304,10 @@ export async function discoverProjectRepositories(project: Project): Promise<{
   changed: boolean
 }> {
   const next = JSON.parse(JSON.stringify(project)) as Project
-  const existing = next.repositories ?? []
+  // #118 SR-1：关联仓库 id 占用保留键（primary / 原型保留键）的历史 / 外部数据不能继续保留；
+  // 发现阶段直接丢弃这些坏绑定，并让自动生成的 id 避开整个保留命名空间。
+  const hadReservedId = (next.repositories ?? []).some((repo) => isReservedRepositoryId(repo.id))
+  const existing = (next.repositories ?? []).filter((repo) => !isReservedRepositoryId(repo.id))
 
   const roots = new Set<string>()
   let primaryRoot: string | undefined
@@ -345,7 +349,8 @@ export async function discoverProjectRepositories(project: Project): Promise<{
   const secondaryRoots = [...roots]
     .filter((path) => path !== primaryRoot)
     .sort((left, right) => left.localeCompare(right))
-  const usedIds = new Set(existing.map((repo) => repo.id))
+  // 主仓键与原型保留键永远不能被自动发现分配（否则 primary 会覆盖主仓 HEAD，__proto__ 会被静默丢键）。
+  const usedIds = new Set<string>([...RESERVED_REPOSITORY_IDS, ...existing.map((repo) => repo.id)])
   const usedPaths = new Set<string>()
   const updated: ProjectRepositoryBinding[] = []
 
@@ -414,6 +419,7 @@ export async function discoverProjectRepositories(project: Project): Promise<{
   }
 
   if (updated.length) next.repositories = updated
+  else if (hadReservedId) delete next.repositories
   const changed = JSON.stringify(project.gitRemoteUrl) !== JSON.stringify(next.gitRemoteUrl)
     || JSON.stringify(project.gitProvider) !== JSON.stringify(next.gitProvider)
     || JSON.stringify(project.baseBranch) !== JSON.stringify(next.baseBranch)

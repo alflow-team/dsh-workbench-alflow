@@ -28,6 +28,21 @@ function targetVersionIsRunning(status: AutoUpdateStatus): boolean {
   return true
 }
 
+/** #133：waiting 截止时间以本地 HH:mm 显示；无效时间不显示。 */
+function formatWaitDeadline(at: number | undefined): string | undefined {
+  if (at === undefined || !Number.isFinite(at)) return undefined
+  const date = new Date(at)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+/** #133：waiting 期阻塞任务摘要——主行最多 3 条 + 总数，完整列表放 hover / 详情。 */
+export function blockingTasksSummary(tasks: string[] | undefined): string | undefined {
+  const list = (tasks ?? []).map((task) => task.trim()).filter(Boolean)
+  if (list.length === 0) return undefined
+  const shown = list.slice(0, 3).join('、')
+  return `等待 ${list.length} 个任务：${shown}${list.length > 3 ? ` 等` : ''}`
+}
+
 /** Only an older running host may request the native restart bridge. */
 export function requiresNativeRestart(status: AutoUpdateStatus | undefined): status is AutoUpdateStatus {
   return status?.phase === 'restarting'
@@ -39,7 +54,8 @@ export function requiresNativeRestart(status: AutoUpdateStatus | undefined): sta
 export function autoUpdateNotice(status: AutoUpdateStatus | undefined): AutoUpdateNotice | undefined {
   if (!status || status.phase === 'idle' || status.phase === 'checking') return undefined
   const version = status.version ? ` ${status.version}` : ''
-  const title = [status.summary, status.error].filter(Boolean).join('\n') || undefined
+  const warnings = status.warnings ?? []
+  const title = [status.summary, status.error, ...warnings].filter(Boolean).join('\n') || undefined
   if (status.phase === 'available') {
     return {
       text: `发现新版本${version}${status.summary ? ` · ${status.summary}` : ''}`,
@@ -62,11 +78,20 @@ export function autoUpdateNotice(status: AutoUpdateStatus | undefined): AutoUpda
     }
   }
   if (status.phase === 'waiting') {
+    const blockingTasks = (status.blockingTasks ?? []).map((task) => task.trim()).filter(Boolean)
+    const deadline = formatWaitDeadline(status.waitingTimeoutAt)
+    const blocking = blockingTasksSummary(blockingTasks) ?? '当前任务结束后自动重启'
+    const waitingParts = [
+      status.summary,
+      blockingTasks.length > 0 ? `运行中：${blockingTasks.join('、')}` : '',
+      deadline ? `最长等待至 ${deadline}，超时后安装更新并提示重启` : '',
+      ...warnings,
+    ].filter(Boolean)
     return {
-      text: `新版本${version} 已就绪 · 当前任务结束后自动重启`,
+      text: `新版本${version} 已就绪 · ${blocking}${deadline ? ` · 截止 ${deadline}` : ''}`,
       tone: 'info',
       active: false,
-      title,
+      title: waitingParts.join('\n') || undefined,
       actions: ['details', 'restart-now'],
     }
   }
@@ -261,14 +286,19 @@ export async function restartDshHarnessWithTimeout(
       }
       return { ok: true }
     }
-    if (bridge) {
-      // Desktop 壳在、桥不在：这个 Harness 版本根本没有 restartHarness，重试也不会有。
-      return {
-        ok: false,
-        retryable: false,
-        error: '当前 DSH Desktop 版本未提供重启桥（restartHarness），无法自动重启；请用 ⌘Q（Windows 用退出菜单）完整退出 DSH 后重新打开，已安装的更新会在重启后生效。',
-      }
+    // #138：DSH Desktop 当前版本没有 restartHarness 桥——改由 Host 用系统命令退出并重新拉起（macOS）。
+    const viaShell = await withTimeout(command({ op: 'workbench.restartViaShell', input: {} }))
+    if (viaShell === timeout) {
+      return { ok: false, retryable: false, error: `Host 重启命令在 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒内没有响应。` }
     }
+    // command() 返回 { ok, result, error? } 包装：看包装层 ok 与 result.ok，两层任一失败都算失败。
+    const wrapped = viaShell as { ok?: boolean; result?: { ok?: boolean; error?: string }; error?: { message?: string } } | undefined
+    const shellResult = wrapped?.result
+    if (wrapped?.ok && shellResult?.ok) return { ok: true }
+    const shellError = shellResult && typeof shellResult.error === 'string'
+      ? shellResult.error
+      : wrapped?.error?.message
+    if (shellError) return { ok: false, retryable: false, error: shellError }
     return { ok: false, retryable: false, error: '当前 DSH 不支持自动重启，请完整退出后重新打开。' }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -502,6 +532,8 @@ export function UpdateStatusBar(props: {
       : 'var(--af-accent)'
   const summary = props.status?.summary
   const changes = props.status?.changes ?? []
+  const blockingTasks = props.status?.blockingTasks ?? []
+  const warnings = props.status?.warnings ?? []
   return (
     <div
       data-auto-update-root={props.status?.phase}
@@ -561,6 +593,23 @@ export function UpdateStatusBar(props: {
           </span>
         )}
       </div>
+      {warnings.length > 0 && (
+        <div
+          data-auto-update-warnings=""
+          title={warnings.join('\n')}
+          style={{
+            padding: '0 2px 4px 15px',
+            color: 'var(--af-text-2)',
+            fontSize: 11,
+            lineHeight: 1.55,
+            overflowWrap: 'anywhere',
+          }}
+        >
+          {warnings.map((warning, index) => (
+            <div key={index} style={{ color: 'var(--af-warn)' }}>{warning}</div>
+          ))}
+        </div>
+      )}
       {detailsOpen && (
         <div style={{ padding: '0 2px 8px 15px', color: 'var(--af-text-2)', fontSize: 12, lineHeight: 1.6 }}>
           <div style={{ fontWeight: 650, color: 'var(--af-text)', marginBottom: 3 }}>
@@ -570,6 +619,14 @@ export function UpdateStatusBar(props: {
           {props.status?.error && (
             <div style={{ marginBottom: changes.length ? 4 : 0, color: 'var(--af-warn)' }}>
               {props.status.error}
+            </div>
+          )}
+          {blockingTasks.length > 0 && (
+            <div style={{ marginBottom: changes.length ? 4 : 0 }}>
+              <div>正在运行，等待其结束：</div>
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                {blockingTasks.map((task, index) => <li key={index}>{task}</li>)}
+              </ul>
             </div>
           )}
           {changes.length > 0 ? (

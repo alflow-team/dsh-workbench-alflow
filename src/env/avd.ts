@@ -18,9 +18,27 @@ export async function freeAvdPort(rt: EnvRuntime, from = 5554, count = 16): Prom
   throw new Error(`没有空闲的 AVD 端口（${from}–${from + (count - 1) * 2}）。`)
 }
 
+/** AVD 名称只允许字母 / 数字 / . _ -：它是设备登记里来的字符串，不允许 shell 元字符。 */
+const AVD_NAME_RE = /^[A-Za-z0-9_.-]+$/
+
+/** 单参数 POSIX shell 单引号转义（仅在 runtime 没有 spawnExec 的测试替身上兜底使用）。 */
+function posixQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
 export async function avdStart(rt: EnvRuntime, emulator: string, avdName: string, port: number, logFile: string, readOnly = false): Promise<number> {
+  if (!AVD_NAME_RE.test(avdName)) {
+    throw new Error(`AVD 名称不合法（只允许字母、数字、. _ -）：${avdName}`)
+  }
   const args = ['-avd', avdName, '-port', String(port), '-no-snapshot-save', ...(readOnly ? ['-read-only'] : [])]
-  const { pid } = await rt.spawnShell(`${emulator} ${args.join(' ')}`, { logFile })
+  // 安全审查：AVD 名称来自设备登记配置，不能拼进 shell 命令。真实 runtime 走 argv 直传（spawnExec，不经过 shell）；
+  // 测试替身没有 spawnExec 时，退回把每个参数做单引号转义后的 spawnShell。
+  if (rt.spawnExec) {
+    const { pid } = await rt.spawnExec(emulator, args, { logFile })
+    return pid
+  }
+  const command = [emulator, ...args].map(posixQuote).join(' ')
+  const { pid } = await rt.spawnShell(command, { logFile })
   return pid
 }
 

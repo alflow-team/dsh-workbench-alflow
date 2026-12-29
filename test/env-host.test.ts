@@ -68,6 +68,8 @@ describe('env 工具', () => {
     service.setEnvRuntime(rt)
     await service.importWorkflow(flow)
     projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-env-host' })).id
+    // #105：工具层按票所属项目校验调用方；本文件用 main-1 作为项目 main 调用 env 工具。
+    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     ticketId = (await service.createTicket({ projectId, title: 'A' })).id
     otherId = (await service.createTicket({ projectId, title: 'B' })).id
     // 模板里的命令相对 worktree 执行，工具测试先给两张票挂上 worktree。

@@ -1,10 +1,16 @@
 import { execFile } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { HotUpdateManager, renameWithRetry, sha256File, type HotUpdateHmr } from '../src/runtime/hot-update'
+import {
+  HotUpdateManager,
+  renameWithRetry,
+  sha256File,
+  type HotUpdateHmr,
+  type HotUpdateProfileSync,
+} from '../src/runtime/hot-update'
 
 const execFileAsync = promisify(execFile)
 const roots: string[] = []
@@ -69,6 +75,136 @@ function fakeHmr(): HotUpdateHmr & { calls: string[] } {
   }
 }
 
+function lockfileFor(tgzPath: string, version: string): string {
+  return [
+    "lockfileVersion: '9.0'",
+    '',
+    'importers:',
+    '',
+    '  .:',
+    '    dependencies:',
+    '      dsh-workbench-alflow:',
+    `        specifier: file:${tgzPath}`,
+    `        version: file:${tgzPath}`,
+    '',
+    'packages:',
+    '',
+    `  dsh-workbench-alflow@file:${tgzPath}:`,
+    `    version: ${version}`,
+    '',
+  ].join('\n')
+}
+
+async function extractPackageTo(tgzPath: string, destination: string): Promise<void> {
+  const base = await temp('alflow-hot-extract-')
+  await execFileAsync('tar', ['-xzf', tgzPath, '-C', base])
+  await rm(destination, { recursive: true, force: true })
+  await mkdir(dirname(destination), { recursive: true })
+  await cp(join(base, 'package'), destination, { recursive: true })
+}
+
+/**
+ * 模拟一个真实 DSH profile：package.json / pnpm-lock.yaml 固定本地 tgz，
+ * node_modules 里是旧版工作台。install 桩模拟 pnpm add：同时改写
+ * package.json 与 pnpm-lock.yaml，并记录调用。
+ */
+async function profileFixture(version = '1.0.0', marker = 'old'): Promise<{
+  root: string
+  profileDir: string
+  importsDir: string
+  packageRoot: string
+  profile: HotUpdateProfileSync
+  state: {
+    failNext: boolean
+    skipLock: boolean
+    throwAfterWrite: boolean
+    corruptInstalledVersion?: string
+    verifyCalls: number
+    verifyHeldLock: boolean
+    installs: Array<{ tgzPath: string; version: string }>
+  }
+}> {
+  const root = await temp(`alflow-hot-profile-${version}-`)
+  const profileDir = join(root, 'profile')
+  const importsDir = join(root, 'imports')
+  const packageRoot = join(profileDir, 'node_modules', 'dsh-workbench-alflow')
+  const source = join(root, 'old-source')
+  const tgz = await packCandidate(source, version, marker)
+  const importedTgz = join(importsDir, `dsh-workbench-alflow-${version}.tgz`)
+  await mkdir(importsDir, { recursive: true })
+  await cp(tgz, importedTgz)
+  await extractPackageTo(importedTgz, packageRoot)
+  await put(join(profileDir, 'package.json'), `${JSON.stringify({
+    name: 'dsh-profile-test',
+    private: true,
+    dependencies: { 'dsh-workbench-alflow': `file:${importedTgz}` },
+  }, null, 2)}\n`)
+  await put(join(profileDir, 'pnpm-lock.yaml'), lockfileFor(importedTgz, version))
+  const state = {
+    failNext: false,
+    skipLock: false,
+    throwAfterWrite: false,
+    corruptInstalledVersion: undefined as string | undefined,
+    verifyCalls: 0,
+    verifyHeldLock: false,
+    installs: [] as Array<{ tgzPath: string; version: string }>,
+  }
+  const profile: HotUpdateProfileSync = {
+    profileDir,
+    importsDir,
+    async install(input) {
+      state.installs.push({ tgzPath: input.tgzPath, version: input.version })
+      if (state.failNext) return { ok: false, error: 'disk full' }
+      const manifestPath = join(profileDir, 'package.json')
+      const lockPath = join(profileDir, 'pnpm-lock.yaml')
+      // 模拟真实安装器：在写锁内快照，校验失败也在同一把锁内恢复。
+      const manifestBefore = await readFile(manifestPath, 'utf8')
+      let lockBefore: string | undefined
+      try {
+        lockBefore = await readFile(lockPath, 'utf8')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      const lockHeld = true
+      try {
+        const manifest = JSON.parse(manifestBefore) as { dependencies: Record<string, string> }
+        manifest.dependencies['dsh-workbench-alflow'] = `file:${input.tgzPath}`
+        await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+        // 真实 pnpm add 会同时更新 importer 与 packages/snapshots 里的本地 tgz 记录。
+        if (!state.skipLock) await writeFile(lockPath, lockfileFor(input.tgzPath, input.version), 'utf8')
+        if (state.corruptInstalledVersion !== undefined) {
+          await writeFile(join(packageRoot, 'package.json'), `${JSON.stringify({
+            name: 'dsh-workbench-alflow',
+            version: state.corruptInstalledVersion,
+          }, null, 2)}\n`, 'utf8')
+        }
+        if (state.throwAfterWrite) throw new Error('installer crashed after writing profile files')
+        state.verifyCalls += 1
+        await input.verify()
+        state.verifyHeldLock = lockHeld
+        return { ok: true }
+      } catch (error) {
+        await writeFile(manifestPath, manifestBefore, 'utf8')
+        if (lockBefore === undefined) await rm(lockPath, { force: true })
+        else await writeFile(lockPath, lockBefore, 'utf8')
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    },
+  }
+  return { root, profileDir, importsDir, packageRoot, profile, state }
+}
+
+/** 模拟下一次 pnpm install / 安装别的插件：按 profile 清单重新装工作台。 */
+async function installWorkbenchFromProfile(profileDir: string, packageRoot: string): Promise<void> {
+  const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8')) as {
+    dependencies: Record<string, string>
+  }
+  const spec = manifest.dependencies['dsh-workbench-alflow'] ?? ''
+  expect(spec.startsWith('file:')).toBe(true)
+  await extractPackageTo(spec.slice('file:'.length), packageRoot)
+  await rm(join(profileDir, 'node_modules', '.modules.yaml'), { force: true })
+}
+
 describe('HotUpdateManager', () => {
   it('Windows 原子替换遇到短暂 EPERM 会退避重试，第三次成功后不丢更新', async () => {
     let attempts = 0
@@ -126,7 +262,21 @@ describe('HotUpdateManager', () => {
     }
     expect(await manager.current()).toMatchObject({ state: 'installed', restartReason: 'runtime-change', installed: result.installed })
     // 重启后：运行版本 = 清单版本 → applied（带 appliedAt）
-    expect(await manager.markApplied('1.1.0', { now: () => 140 })).toMatchObject({ state: 'applied', appliedAt: 140 })
+    expect(await manager.markApplied('1.1.0', { now: () => 140, runningVersion: '1.1.0' })).toMatchObject({ state: 'applied', appliedAt: 140 })
+  })
+
+  it('#133 profile 未注入时安装不静默：结果 / 清单都带 warning，profileSynced=false', async () => {
+    const { root, packageRoot } = await fixture('1.0.0', 'old')
+    const source = await temp('alflow-hot-source-')
+    const tgz = await packCandidate(source, '1.1.0', 'new')
+    const manager = new HotUpdateManager(root, packageRoot)
+    const result = await manager.installFromPackage({ tgzPath: tgz })
+    expect(result.ok).toBe(true)
+    expect(result.warnings.join('\n')).toContain('profile 上下文未注入')
+    const current = await manager.current()
+    expect(current).toMatchObject({ state: 'installed', profileSynced: false })
+    expect(current?.profileTgz).toBeUndefined()
+    expect(current?.warnings?.join('\n')).toContain('profile 上下文未注入')
   })
 
   it('只有浏览器客户端变化时可以原地应用，不覆盖仍在运行的 Host', async () => {
@@ -221,7 +371,7 @@ describe('HotUpdateManager', () => {
     })
     expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('new')
     expect((await manager.current())?.state).toBe('installed')
-    expect((await manager.markApplied('1.1.0', { now: () => 140 }))?.state).toBe('applied')
+    expect((await manager.markApplied('1.1.0', { now: () => 140, runningVersion: '1.1.0' }))?.state).toBe('applied')
     expect((await manager.current())?.state).toBe('applied')
   })
 
@@ -405,6 +555,390 @@ describe('HotUpdateManager', () => {
       expect(report.notice).toMatchObject({ code: 'update_install_failed', actionRequired: true })
       expect(report.notice?.message).toContain('disk full')
       expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+  })
+
+  describe('profile 依赖同步（自更新不降级）', () => {
+    it('安装时同时固定 package.json / pnpm-lock.yaml / imports；之后安装别的插件再 pnpm install 仍是新版本', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      expect(result).toMatchObject({ ok: true, application: 'restart-required', version: '1.1.0' })
+      const newTgz = join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz')
+      expect(state.installs).toEqual([{ tgzPath: newTgz, version: '1.1.0' }])
+      expect(state.verifyCalls).toBe(1)
+      expect(state.verifyHeldLock).toBe(true)
+      const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8')) as {
+        dependencies: Record<string, string>
+      }
+      expect(manifest.dependencies['dsh-workbench-alflow']).toBe(`file:${newTgz}`)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toContain('dsh-workbench-alflow-1.1.0.tgz')
+      expect(await readFile(newTgz)).toEqual(await readFile(tgz))
+      expect(await manager.current()).toMatchObject({
+        state: 'installed',
+        profileSynced: true,
+        profileTgz: newTgz,
+      })
+      // 模拟“安装另一个插件”触发 profile pnpm install：清单已固定 1.1.0，不会回退到旧版。
+      const manifestPath = join(profileDir, 'package.json')
+      const withOther = JSON.parse(await readFile(manifestPath, 'utf8')) as { dependencies: Record<string, string> }
+      withOther.dependencies['dsh-dutybot'] = 'file:/tmp/dsh-dutybot-0.1.1.tgz'
+      await writeFile(manifestPath, `${JSON.stringify(withOther, null, 2)}\n`, 'utf8')
+      await installWorkbenchFromProfile(profileDir, packageRoot)
+      expect(JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))).toMatchObject({ version: '1.1.0' })
+      expect((await manager.reconcileOnStartup({ runningVersion: '1.1.0', now: () => 200 })).action).toBe('applied')
+      expect((await manager.current())?.state).toBe('applied')
+    })
+
+    it('profile 安装失败：回滚 package.json / pnpm-lock.yaml / imports 与插件文件，并标记 failed', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const manifestBefore = await readFile(join(profileDir, 'package.json'), 'utf8')
+      const lockBefore = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+      state.failNext = true
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('profile 依赖更新失败')
+      expect(await readFile(join(profileDir, 'package.json'), 'utf8')).toBe(manifestBefore)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toBe(lockBefore)
+      await expect(readFile(join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz'))).rejects.toThrow()
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+      expect(await readFile(join(packageRoot, 'package.json'), 'utf8')).toContain('1.0.0')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('安装器只改清单没改 lockfile 也不能算成功：校验失败同样回滚', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const manifestBefore = await readFile(join(profileDir, 'package.json'), 'utf8')
+      const lockBefore = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+      state.skipLock = true
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('pnpm-lock.yaml')
+      expect(state.installs).toHaveLength(1)
+      expect(await readFile(join(profileDir, 'package.json'), 'utf8')).toBe(manifestBefore)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toBe(lockBefore)
+      await expect(readFile(join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz'))).rejects.toThrow()
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('reconcile：applied 且磁盘已是新版，但 profile 仍固定旧 tgz → 修复 pin 并撤销 applied', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const staged = await manager.stage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      // 复现事故：node_modules 被原地写成新版、current.json 写了 applied，但 profile 清单还是旧 tgz。
+      await extractPackageTo(tgz, packageRoot)
+      await writeFile(manager.currentPath, JSON.stringify({
+        ...staged,
+        state: 'applied',
+        appliedAt: 100,
+        updatedAt: 100,
+      }, null, 2))
+      const report = await manager.reconcileOnStartup({ runningVersion: '1.0.0', now: () => 200 })
+      expect(report).toMatchObject({
+        action: 'restart-required',
+        version: '1.1.0',
+        notice: { code: 'update_restart_again', actionRequired: true },
+      })
+      const newTgz = join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz')
+      expect(state.installs).toEqual([{ tgzPath: newTgz, version: '1.1.0' }])
+      const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8')) as {
+        dependencies: Record<string, string>
+      }
+      expect(manifest.dependencies['dsh-workbench-alflow']).toBe(`file:${newTgz}`)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toContain('dsh-workbench-alflow-1.1.0.tgz')
+      expect((await manager.current())?.state).toBe('installed')
+      expect((await manager.current())?.state).not.toBe('applied')
+      // 之后任何一次 profile install 都从新清单重装，不会再降级。
+      await installWorkbenchFromProfile(profileDir, packageRoot)
+      expect(JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))).toMatchObject({ version: '1.1.0' })
+      // 真正重启到新版本之后才 applied。
+      const done = await manager.reconcileOnStartup({ runningVersion: '1.1.0', now: () => 300 })
+      expect(done.action).toBe('applied')
+      expect((await manager.current())?.state).toBe('applied')
+    })
+
+    it('reconcile：profile 修复失败时报告明确错误，绝不保持 applied', async () => {
+      const { root, profileDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const staged = await manager.stage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      await extractPackageTo(tgz, packageRoot)
+      await writeFile(manager.currentPath, JSON.stringify({ ...staged, state: 'applied', appliedAt: 100 }, null, 2))
+      const lockBefore = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+      state.failNext = true
+      const report = await manager.reconcileOnStartup({ runningVersion: '1.0.0', now: () => 200 })
+      expect(report.action).toBe('failed')
+      expect(report.notice).toMatchObject({ code: 'update_install_failed', severity: 'error', actionRequired: true })
+      expect(report.notice?.message).toContain('profile')
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toBe(lockBefore)
+      expect((await manager.current())?.state).toBe('failed')
+      expect((await manager.current())?.state).not.toBe('applied')
+    })
+
+    it('自愈复用 imports tgz 前核对 SHA-256：被篡改的本地包不会被使用', async () => {
+      const { root, importsDir, packageRoot, profile } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const staged = await manager.stage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      await extractPackageTo(tgz, packageRoot)
+      const newTgz = join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz')
+      await cp(tgz, newTgz)
+      await writeFile(newTgz, Buffer.concat([await readFile(newTgz), Buffer.from('tampered')]))
+      await rm(join(staged.stageDir, 'package'), { recursive: true, force: true })
+      await writeFile(manager.currentPath, JSON.stringify({
+        ...staged,
+        state: 'applied',
+        packagePath: join(root, 'missing.tgz'),
+        appliedAt: 100,
+      }, null, 2))
+      const report = await manager.reconcileOnStartup({ runningVersion: '1.0.0', now: () => 200 })
+      expect(report.action).toBe('failed')
+      expect(report.notice?.code).toBe('update_install_failed')
+      expect(report.notice?.message).toContain('1.1.0')
+      expect((await manager.current())?.state).toBe('failed')
+      expect((await manager.current())?.state).not.toBe('applied')
+    })
+
+    it('stage 允许磁盘已是候选版本、运行版本更旧；仍拒绝真实降级和同版本运行', async () => {
+      const { root, packageRoot, profile } = await profileFixture('1.1.0', 'disk-new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const same = await packCandidate(await temp('alflow-hot-source-'), '1.1.0', 'recover')
+      const staged = await manager.stage({ tgzPath: same, runningVersion: '1.0.0', now: () => 100 })
+      expect(staged).toMatchObject({ version: '1.1.0', state: 'staged' })
+      const recovered = await manager.installFromPackage({
+        tgzPath: same,
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      expect(recovered).toMatchObject({ ok: true, application: 'restart-required', version: '1.1.0' })
+      const older = await packCandidate(await temp('alflow-hot-source-'), '1.0.5', 'older')
+      await expect(manager.stage({ tgzPath: older, runningVersion: '1.0.0' }))
+        .rejects.toThrow(/不得低于已安装版本/)
+      const runningSame = await packCandidate(await temp('alflow-hot-source-'), '1.1.0', 'same')
+      await expect(manager.stage({ tgzPath: runningSame, runningVersion: '1.1.0' }))
+        .rejects.toThrow(/必须高于当前运行版本/)
+    })
+
+    it('只有客户端变化的原地 HMR 更新也会同步 profile 依赖', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new-client', {}, 'old')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const hmr = fakeHmr()
+      const result = await manager.installFromPackage({
+        tgzPath: tgz,
+        runningVersion: '1.0.0',
+        hmr,
+        now: () => 100,
+      })
+      expect(result).toMatchObject({ ok: true, application: 'applied', version: '1.1.0' })
+      // profile 依赖同步走的不是 installBundle / HMR：只有最初那次客户端热替换，
+      // 不应再额外 reconcile / reload。
+      expect(hmr.calls).toEqual(['exclusive', 'reconcile'])
+      expect(state.installs).toHaveLength(1)
+      const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8')) as {
+        dependencies: Record<string, string>
+      }
+      expect(manifest.dependencies['dsh-workbench-alflow']).toBe(`file:${join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz')}`)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toContain('dsh-workbench-alflow-1.1.0.tgz')
+      expect(await manager.current()).toMatchObject({
+        state: 'applied',
+        profileSynced: true,
+        profileTgz: join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz'),
+      })
+    })
+
+    it('profile 依赖是 link: 等非 file:*.tgz 安装时明确失败，不改写 profile 也不静默成功', async () => {
+      const { root, profileDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const manifestPath = join(profileDir, 'package.json')
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { dependencies: Record<string, string> }
+      manifest.dependencies['dsh-workbench-alflow'] = 'link:../../dev/dsh-workbench-alflow'
+      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+      const manifestBefore = await readFile(manifestPath, 'utf8')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('file:*.tgz')
+      expect(state.installs).toHaveLength(0)
+      expect(await readFile(manifestPath, 'utf8')).toBe(manifestBefore)
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('profile 缺失工作台依赖时同样明确失败（不猜测安装方式）', async () => {
+      const { root, profileDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const manifestPath = join(profileDir, 'package.json')
+      await writeFile(manifestPath, `${JSON.stringify({ name: 'dsh-profile-test', private: true, dependencies: {} }, null, 2)}\n`)
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('没有声明')
+      expect(state.installs).toHaveLength(0)
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('缺少 pnpm-lock.yaml 时拒绝把安装标为成功', async () => {
+      const { root, profileDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      await rm(join(profileDir, 'pnpm-lock.yaml'))
+      state.skipLock = true
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('pnpm-lock.yaml')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('lockfile 只在无关位置出现目标 tgz 不算锁定：根 importer 的 specifier / version 必须指向目标', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const oldTgz = join(importsDir, 'dsh-workbench-alflow-1.0.0.tgz')
+      const newTgz = join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz')
+      state.skipLock = true
+      await writeFile(join(profileDir, 'pnpm-lock.yaml'), [
+        `# mentions ${newTgz} so a substring check would be fooled`,
+        "lockfileVersion: '9.0'",
+        'importers:',
+        '  .:',
+        '    dependencies:',
+        '      dsh-workbench-alflow:',
+        `        specifier: file:${oldTgz}`,
+        `        version: file:${oldTgz}`,
+        'packages:',
+        `  dsh-workbench-alflow@file:${newTgz}:`,
+        '    version: 1.1.0',
+        '',
+      ].join('\n'), 'utf8')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('根 importer')
+      expect(result.error).toContain('specifier')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('安装器声称成功但 node_modules 版本不对：拒绝成功并回滚', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      state.corruptInstalledVersion = '0.0.0'
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('node_modules')
+      expect(JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))).toMatchObject({ version: '1.0.0' })
+      await expect(readFile(join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz'))).rejects.toThrow()
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('安装器写入后抛错：package.json / pnpm-lock.yaml / imports tgz 与插件文件全部回滚', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      state.throwAfterWrite = true
+      const manifestBefore = await readFile(join(profileDir, 'package.json'), 'utf8')
+      const lockBefore = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('installer crashed')
+      expect(await readFile(join(profileDir, 'package.json'), 'utf8')).toBe(manifestBefore)
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toBe(lockBefore)
+      await expect(readFile(join(importsDir, 'dsh-workbench-alflow-1.1.0.tgz'))).rejects.toThrow()
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('校验失败时锁内回滚只恢复本次安装：其它已安装插件的 manifest / lockfile 条目保留', async () => {
+      const { root, profileDir, packageRoot, profile, state } = await profileFixture('1.0.0', 'old')
+      const manifestPath = join(profileDir, 'package.json')
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { dependencies: Record<string, string> }
+      manifest.dependencies['dsh-dutybot'] = 'file:/tmp/dsh-dutybot-0.1.1.tgz'
+      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+      const manifestBefore = await readFile(manifestPath, 'utf8')
+      const lockBefore = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+      state.corruptInstalledVersion = '0.0.0'
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({ tgzPath: tgz, runningVersion: '1.0.0', now: () => 100 })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(state.verifyCalls).toBeGreaterThan(0)
+      expect(await readFile(manifestPath, 'utf8')).toBe(manifestBefore)
+      expect(JSON.parse(await readFile(manifestPath, 'utf8')).dependencies['dsh-dutybot']).toBe('file:/tmp/dsh-dutybot-0.1.1.tgz')
+      expect(await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')).toBe(lockBefore)
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('markApplied 必须同时满足 running = 目标、磁盘版本 = 目标、profile pin 一致', async () => {
+      const { root, profileDir, importsDir, packageRoot, profile } = await profileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      await manager.installFromPackage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      // 运行版本不符：不标 applied。
+      expect((await manager.markApplied('1.1.0', { now: () => 110, runningVersion: '1.0.0' }))?.state).toBe('installed')
+      // 磁盘版本不符：不标 applied。
+      const diskManifest = await readFile(join(packageRoot, 'package.json'), 'utf8')
+      await writeFile(join(packageRoot, 'package.json'), `${JSON.stringify({ name: 'dsh-workbench-alflow', version: '1.0.0' })}\n`)
+      expect((await manager.markApplied('1.1.0', { now: () => 120, runningVersion: '1.1.0' }))?.state).toBe('installed')
+      await writeFile(join(packageRoot, 'package.json'), diskManifest)
+      // profile pin 不符（旧 tgz）：不标 applied。
+      const profileManifestPath = join(profileDir, 'package.json')
+      const profileManifest = await readFile(profileManifestPath, 'utf8')
+      const oldProfileManifest = JSON.parse(profileManifest) as { dependencies: Record<string, string> }
+      oldProfileManifest.dependencies['dsh-workbench-alflow'] = `file:${join(importsDir, 'dsh-workbench-alflow-1.0.0.tgz')}`
+      await writeFile(profileManifestPath, `${JSON.stringify(oldProfileManifest, null, 2)}\n`)
+      expect((await manager.markApplied('1.1.0', { now: () => 130, runningVersion: '1.1.0' }))?.state).toBe('installed')
+      await writeFile(profileManifestPath, profileManifest)
+      expect(await manager.verifyApplied('1.1.0', '1.0.0')).toBe(false)
+      expect(await manager.verifyApplied('1.1.0', '1.1.0')).toBe(true)
+      expect((await manager.markApplied('1.1.0', { now: () => 140, runningVersion: '1.1.0' }))?.state).toBe('applied')
+      expect(await manager.verifyApplied('1.1.0', '1.1.0')).toBe(true)
     })
   })
 })

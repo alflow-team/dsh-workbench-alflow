@@ -39,9 +39,9 @@ export interface TransitionRequest {
    * 用户验收专用。只由 WorkbenchService.decideUserAcceptance 写入；
    * 普通 ticket.move / Agent 工具没有这个入口。
    */
-  userDecision?: { note?: string }
+  userDecision?: { note?: string; overrideReason?: string }
   /** 正式发布审批专用；只由 decideReleaseApproval 写入。 */
-  releaseDecision?: { note?: string }
+  releaseDecision?: { note?: string; overrideReason?: string }
   /**
    * #70 C2：main 代表用户在对话里批准发布时，必须逐字引用用户原话（≤500 字）。
    * 只在离开 approvalBy=user 的 release-approval 节点时使用；缺了 → user_quote_required。

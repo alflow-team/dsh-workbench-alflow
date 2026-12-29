@@ -6,10 +6,13 @@
  * Desktop 不会替你构建，客户端必须是已构建好的单文件。
  */
 import { build } from 'esbuild'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+// #133：版本由 package.json 在构建时内联成字面量，check-package / verify-release-tgz
+// 据此校验产物版本；禁止复用未重新 build 的 server.js（旧版本内嵌会永远触发更新）。
+const pkg = JSON.parse(await readFile(`${root}/package.json`, 'utf8'))
 
 await build({
   entryPoints: [`${root}/dsh/server.ts`],
@@ -19,6 +22,7 @@ await build({
   format: 'esm',
   target: 'es2022',
   external: ['@deepseek-ai/schemastery'],
+  define: { __WORKBENCH_VERSION__: JSON.stringify(pkg.version) },
   sourcemap: false,
   logLevel: 'info',
 })

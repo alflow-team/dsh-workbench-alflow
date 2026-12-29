@@ -232,7 +232,7 @@ describe('#70 v3.2 M2-A：moveTicket 跨审批边界', () => {
     expect(cancelled.ticket.release?.approval).toBeUndefined()
   })
 
-  it('C3 重放：已有匹配当前 plan 的 approved approval → 非租约 / 无 quote 也放行，不新增 release 活动、不覆盖 approval', async () => {
+  it('C3 重放：已有匹配当前 plan 的 approved approval → 非租约 / 无 quote 也放行，不新增 release 活动、不覆盖 approval（#86 S13 只收口「离开 release-approval」门禁的重放）', async () => {
     await hostClaim('main-A', 'device-A')
     const ticketId = await seedReleaseTicket({ approval: 'approved' })
     const approvalBefore = JSON.stringify((await ticketOf(ticketId)).release?.approval)

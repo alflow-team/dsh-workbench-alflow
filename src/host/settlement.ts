@@ -177,6 +177,7 @@ export function createSettlementWatcher(deps: SettlementDeps) {
       outcome.goalPhase ? `goal=${outcome.goalPhase}` : '',
       outcome.turnEndReason ? `turnEnd=${outcome.turnEndReason}` : '',
       outcome.error ? `error=${outcome.error}` : '',
+      outcome.rateLimit ? '结构化429（已计入连续限流计数）' : '',
       outcome.conflict ? 'sentinel与goal冲突' : '',
     ]
       .filter(Boolean)
@@ -240,7 +241,10 @@ export function createSettlementWatcher(deps: SettlementDeps) {
       const step = ticket?.workflowSteps.find((s) => stepIdOf(s) === nodeId)
       const gateMissingVerdict = step?.gate === true && outcome.status === 'completed' && !outcome.verdict
       // 运行时中断不是 agent 的 failed 结果：标 interrupted，保留轮次给续跑接管，不写 finishedAt / summary 当 gate 判定。
-      if (outcome.runtimeInterrupted && !ref.interruptedAt) {
+      // #80 审查 r2 M1：若本轮带结构化 429 信号（会话释放 / inactive context 也可能是限流打死的），
+      // 不能先标 interrupted 就立即 auto-resume 重派——走下面的 autoSettle → recordResult(rateLimit)，
+      // 按同票同节点连续计数 + 1/2/4/8 分钟独立退避，第 3 次熔断。
+      if (outcome.runtimeInterrupted && !outcome.rateLimit && !ref.interruptedAt) {
         const reason = sessionFinished(events) ? 'no_result' : 'mid_turn'
         const marked = await deps.service.markNodeInterrupted(ticketId, nodeId, {
           reason,
@@ -262,16 +266,45 @@ export function createSettlementWatcher(deps: SettlementDeps) {
           continue
         }
       }
-      const autoStatus = outcome.status === 'completed' || outcome.status === 'failed' ? outcome.status : undefined
-      const autoSettle = !!autoStatus && !outcome.conflict && !gateMissingVerdict
+      // #80 审查 r4/r5 B1：结构化 429 打死的轮次（goal blocked / goal active + turn completed / unknown 等）
+      // 由 round-outcome 归一为 failed+rateLimit。下面统一按「限流失败」自动结算（不写缺结果提醒 / user_action_required）。
+      // hasSentinel 的 blocked / conflict 保留 sentinel 结果走人工确认（不吞掉 agent 自己写的结论），
+      // 但会先记一次限流 strike（同轮幂等）→ 后续 recover 带退避，不立即重派。
+      const rateLimitAutoFailed = outcome.rateLimit === true && !outcome.hasSentinel && !gateMissingVerdict
+      const autoStatus = rateLimitAutoFailed
+        ? 'failed'
+        : outcome.status === 'completed' || outcome.status === 'failed'
+          ? outcome.status
+          : undefined
+      const autoSettle = !!autoStatus && !gateMissingVerdict && (rateLimitAutoFailed || !outcome.conflict)
+      if (!autoSettle && outcome.rateLimit === true && !gateMissingVerdict) {
+        const struck = await deps.service.recordRateLimitStrike(ticketId, nodeId, {
+          now: now(),
+          detail: outcome.summary,
+          round: ref.round,
+        })
+        log(
+          `结算 ${nodeId}(${ref.agentName})：${outcome.status}${outcome.conflict ? '/conflict' : ''} + 结构化 429；` +
+            `保留 sentinel 人工确认，但先记第 ${struck.strikes} 次限流 strike（后续 recover 按独立退避）`,
+        )
+        if (struck.blocked) {
+          // 第 3 次已熔断：票转 blocked(waiting_host)，不再写 user_action_required / 缺结果提醒。
+          await deps.service.markNodeEndedNoResult(ticketId, nodeId, {
+            round: ref.round,
+            reason: outcome.status,
+          })
+          continue
+        }
+      }
       if (autoSettle) {
         log(
-          `结算 ${nodeId}(${ref.agentName})：${outcome.source} 兜底回写 status=${outcome.status}${outcome.verdict ? ` verdict=${outcome.verdict}` : ''}`,
+          `结算 ${nodeId}(${ref.agentName})：${outcome.source} 兜底回写 status=${autoStatus}${outcome.verdict ? ` verdict=${outcome.verdict}` : ''}`,
         )
         await deps.service.recordResult(
           {
             ticketId,
             nodeId,
+            round: ref.round,
             status: autoStatus,
             summary: outcome.summary,
             ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
@@ -279,9 +312,12 @@ export function createSettlementWatcher(deps: SettlementDeps) {
             ...(outcome.questions ? { questions: outcome.questions } : {}),
             ...(usage ? { usage } : {}),
           },
-          { source: 'fallback' },
+          // #80：结构化 429 信号交给 service → 同票同节点连续计数、1/2/4/8 分钟独立退避、≥3 次熔断。
+          { source: 'fallback', ...(outcome.rateLimit ? { rateLimit: true } : {}) },
         )
-        if (outcome.status === 'failed') {
+        if (outcome.rateLimit) {
+          log(`结算 ${nodeId}(${ref.agentName})：429 限流，按独立退避表重排（不写缺结果提醒）`)
+        } else if (outcome.status === 'failed') {
           // 自动回写只解决状态，不解决「下一步怎么办」：transport / 429 / context overflow 必须让 main 知道。
           const key = `${ticketId}:${nodeId}:${ref.round}:auto:${outcome.status}:${outcome.source}`
           if (!notifiedMissing.has(key)) {
@@ -333,9 +369,11 @@ export function createSettlementWatcher(deps: SettlementDeps) {
       const detail = gateMissingVerdict
         ? `子代理「${ref.agentName ?? nodeId}」目标已完成，但这是 gate 节点且没有 verdict；请 alflow_record_node_result 补 verdict 后再流转。`
         : outcome.conflict
-          ? `子代理「${ref.agentName ?? nodeId}」的 ALFLOW_RESULT 与 goal 终态冲突（${outcome.status}/${outcome.source}），请人工确认后回写。`
+          ? `子代理「${ref.agentName ?? nodeId}」的 ALFLOW_RESULT 与 goal 终态冲突（${outcome.status}/${outcome.source}）` +
+            `${outcome.rateLimit ? '；本轮带结构化 429 信号（已计入连续限流计数）' : ''}，请人工确认后回写。`
           : outcome.status === 'blocked'
-            ? `子代理「${ref.agentName ?? nodeId}」已结束，但目标还没有完成；请决定续跑、回写或中断。`
+            ? `子代理「${ref.agentName ?? nodeId}」已结束，但目标还没有完成` +
+              `${outcome.rateLimit ? '；本轮带结构化 429 信号（已计入连续限流计数）' : ''}；请决定续跑、回写或中断。`
             : undefined
       const created = await deps.service.notifyResultMissing(ticketId, nodeId, ref.agentName, {
         round: ref.round,

@@ -56,7 +56,7 @@ afterEach(async () => {
 })
 
 describe('recordUserReply（会话回复回写）', () => {
-  it('清掉等待态、openQuestions 标记已回复、未读留言标已读', async () => {
+  it('清掉等待态、openQuestions 标记已回复、问题消息按条件关闭且不改 read', async () => {
     await service.askUser(ticketId, '回调地址用什么？')
     await service.recordNodeSession(ticketId, 'dev', {
       agentName: 't-1-dev-1',
@@ -75,7 +75,10 @@ describe('recordUserReply（会话回复回写）', () => {
     expect(ticket.openQuestions![0]).toMatchObject({ repliedAt: expect.any(Number), answer: '用 https://example.com/cb' })
     expect(ticket.nodeSessions!.dev!.userRepliedAt).toEqual(expect.any(Number))
     const state = (await service.read()).state
-    expect(state.inbox!.filter((e) => e.ticketId === ticketId && !e.read)).toEqual([])
+    const question = state.inbox!.find((e) => e.ticketId === ticketId && e.messageType === 'user.question')!
+    // #130：回复关闭事实（status=resolved），用户消息的 read 不由 host 自动改写。
+    expect(question).toMatchObject({ status: 'resolved', read: false })
+    expect(await service.listInbox({ ticketId })).toEqual([])
     expect(state.activities!.at(-1)).toMatchObject({ type: 'reply', actor: 'user' })
 
     // 回写后 stop-status 不再把它判成「待用户反馈」。

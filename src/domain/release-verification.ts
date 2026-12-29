@@ -39,6 +39,27 @@ export function normalizeReleaseVerification(value: unknown): TicketReleaseVerif
   return Object.keys(out).length ? out : undefined
 }
 
+/**
+ * #114 B2：两次对账的「结论」是否相同 —— 除 checkedAt 外全部字段一致。
+ * 相同就不要再写票面 / 刷新 checkedAt（否则 updatedAt 变 → 同步 outbox 增长 → 永动写入）。
+ */
+export function sameReleaseVerificationOutcome(
+  before: TicketReleaseVerification | undefined,
+  next: TicketReleaseVerification,
+): boolean {
+  if (!before) return false
+  return before.mismatch === next.mismatch
+    && before.expectedVersion === next.expectedVersion
+    && before.observedVersion === next.observedVersion
+    && before.observedSha === next.observedSha
+    && before.matchedAt === next.matchedAt
+    && before.source === next.source
+    && before.detail === next.detail
+    && before.docsOnly === next.docsOnly
+    && before.autoRecordedAt === next.autoRecordedAt
+    && before.autoRecordError === next.autoRecordError
+}
+
 export function cleanVersion(value: string | undefined | null): string | undefined {
   const trimmed = text(value, 120)
   if (!trimmed) return undefined
@@ -56,13 +77,23 @@ function versionFromText(value: string | undefined, preferLabelled = false): str
   if (!value) return undefined
   // #70 M1：版本号可带站点等前缀（site-1.0.0），需整段捕获以定位 docs/releases/<version>.md；也允许前导 v。
   const token = '((?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*[-_])?v?\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?)'
+  const all = () => [...value.matchAll(new RegExp(token, 'g'))].map((m) => m[1] as string)
   // 描述：「版本号：1.36.44」或「**1.36.43**」
   const labelled = value.match(new RegExp('版本号?\\s*[：:]\\s*' + token))
   // 标题：「发版 1.36.44：…」「发版 1.36.43（hotfix #81）…」
   const titled = value.match(new RegExp('(?:^|[\\s（(：:])' + token))
   // #102 审查 L1：描述里可能先提到别的版本（「基于 1.36.42 修复，版本号：1.36.43」）——描述优先取标注「版本号」的。
   if (preferLabelled) return labelled?.[1] ?? titled?.[1]
-  return titled?.[1] ?? labelled?.[1]
+  // #86 R6-2：标题派生优先级 ——
+  // ① 「发版 <版本>」/「发版：<版本>」（允许 v 前缀）直接取它；
+  const releasePrefixed = value.match(new RegExp('发版\\s*[：:]?\\s*' + token))
+  if (releasePrefixed) return releasePrefixed[1]
+  // ② 否则若同时存在「无字母前缀的纯数字版本」与「带前缀版本」，优先纯数字；
+  const versions = all()
+  const plain = versions.find((item) => /^[vV]?\d/.test(item))
+  if (plain) return plain
+  // ③ 否则取第一个（含 labelled 兜底）。
+  return versions[0] ?? titled?.[1] ?? labelled?.[1]
 }
 
 /** 发版票的期望版本：完成方式 / 发布记录优先，其次标题 / 描述里的版本号。 */

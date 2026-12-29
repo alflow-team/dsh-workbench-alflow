@@ -151,6 +151,9 @@ const refOf = async (ticketId: string, nodeId: string) => {
 }
 
 const unread = async () => (await service.listInbox({ unreadOnly: true }))
+// #130：自动续跑留痕走 log（逐条 resolved）、阻断提醒走 main 队列；默认收件箱只给 user pending。
+const logs = async () => service.listInbox({ recipient: 'log', scope: 'all' })
+const mainQueue = async () => service.listMainQueue()
 
 /** 取清单里某个 ticketId 那一行，避免整段文本里固定字样的假断言。 */
 const lineOf = (text: string, ticketId: string) => text.split('\n').find((line) => line.includes(`ticketId=${ticketId}`)) ?? ''
@@ -465,12 +468,13 @@ describe('续跑指令（buildAutoResumeDirective，AC76）', () => {
 })
 
 describe('自动续跑留痕（AC73/AC76）', () => {
-  it('host agent_message 不占 5 条 agent 留言额度；同轮幂等；活动流有 comment', async () => {
+  it('host 自动续跑只留 log.auto_resume，不占用户未读额度；同轮幂等；活动流有 comment', async () => {
     const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
     for (const title of ['留言 A', '留言 B', '留言 C']) {
       await service.notifyUser(ticket.id, { title, message: '正文', kind: 'info' })
     }
-    expect((await unread()).filter((e) => e.type === 'agent_message')).toHaveLength(3)
+    expect(await unread()).toEqual([])
+    expect((await logs()).filter((e) => e.messageType === 'log.progress')).toHaveLength(3)
     const first = await service.notifyAutoResume({
       ticketId: ticket.id,
       nodeId: 'dev-backend',
@@ -480,8 +484,12 @@ describe('自动续跑留痕（AC73/AC76）', () => {
       detail: '已请求编排会话续跑第 1 次',
     })
     expect(first.created).toBe(true)
-    expect(first.inbox).toMatchObject({ type: 'agent_message', actor: 'host', kind: 'info', nodeId: 'dev-backend', title: '已自动续跑第 1 次 · 后端开发' })
-    expect((await unread()).filter((e) => e.type === 'agent_message')).toHaveLength(4)
+    expect(first.inbox).toMatchObject({
+      type: 'agent_message', messageType: 'log.auto_resume', recipient: 'log', status: 'resolved',
+      actor: 'host', kind: 'info', nodeId: 'dev-backend', title: '已自动续跑第 1 次 · 后端开发',
+    })
+    expect((await logs()).filter((e) => e.messageType === 'log.auto_resume')).toHaveLength(1)
+    expect(await unread()).toEqual([])
     expect((first.activity?.text ?? '')).toContain('🔁 host 自动续跑')
     const second = await service.notifyAutoResume({
       ticketId: ticket.id,
@@ -492,16 +500,18 @@ describe('自动续跑留痕（AC73/AC76）', () => {
       detail: '已请求编排会话续跑第 1 次',
     })
     expect(second.created).toBe(false)
-    expect((await unread()).filter((e) => e.type === 'agent_message')).toHaveLength(4)
+    expect((await logs()).filter((e) => e.messageType === 'log.auto_resume')).toHaveLength(1)
   })
 
-  it('notifyResumeBlocked 同票未读去重', async () => {
+  it('notifyResumeBlocked 同票同节点 main 队列去重（不再打扰用户）', async () => {
     const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
     const first = await service.notifyResumeBlocked(ticket.id, 'dev-backend', '门禁节点不自动')
-    expect(first).toMatchObject({ type: 'user_action_required', actor: 'host' })
+    expect(first).toMatchObject({ messageType: 'main.resume_blocked', recipient: 'main', status: 'pending', actor: 'host' })
     expect((first?.detail ?? '')).toContain('门禁节点不自动')
-    expect(await service.notifyResumeBlocked(ticket.id, 'dev-backend', '另一个原因')).toBeUndefined()
-    expect((await unread()).filter((e) => e.type === 'user_action_required')).toHaveLength(1)
+    const again = await service.notifyResumeBlocked(ticket.id, 'dev-backend', '另一个原因')
+    expect(again?.id).toBe(first!.id)
+    expect(await unread()).toEqual([])
+    expect((await mainQueue()).filter((e) => e.messageType === 'main.resume_blocked')).toHaveLength(1)
   })
 })
 
@@ -526,9 +536,9 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     const ref = await refOf(ticket.id, 'dev-backend')
     expect(ref.interruptedAt).toBe(clock)
     expect(ref.autoResume).toMatchObject({ count: 1, status: 'requested', reason: 'gone' })
-    const messages = (await unread()).filter((e) => e.type === 'agent_message')
+    const messages = (await logs()).filter((e) => e.messageType === 'log.auto_resume')
     expect(messages).toHaveLength(1)
-    expect(messages[0]).toMatchObject({ actor: 'host', kind: 'info', nodeId: 'dev-backend', title: '已自动续跑第 1 次 · 后端开发' })
+    expect(messages[0]).toMatchObject({ actor: 'host', kind: 'info', nodeId: 'dev-backend', title: '已自动续跑第 1 次 · 后端开发', recipient: 'log', status: 'resolved' })
     expect(messages[0]!.detail).toContain('会话已消失')
     const comments = (await service.read()).state.activities.filter((a) => a.ticketId === ticket.id && a.type === 'comment')
     expect(comments.some((a) => a.text.includes('host 自动续跑'))).toBe(true)
@@ -537,7 +547,7 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     const second = await watcher.runOnce()
     expect(prompts).toHaveLength(1)
     expect(second.outcomes).toEqual([{ ticketId: ticket.id, nodeId: 'dev-backend', round: 1, action: 'blocked', reason: 'exhausted' }])
-    expect((await unread()).some((e) => e.type === 'user_action_required' && e.detail.includes('已自动续跑 1 次仍未完成'))).toBe(true)
+    expect((await mainQueue()).some((e) => e.messageType === 'main.resume_blocked' && e.ticketId === ticket.id && e.detail.includes('已自动续跑 1 次仍未完成'))).toBe(true)
     watcher.dispose()
   })
 
@@ -608,16 +618,17 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
       interruptedAt: clock,
       autoResume: { count: 1, status: 'requested' },
     })
-    const actionNeeded = await unread()
-    expect(actionNeeded.filter((e) => e.type === 'user_action_required')).toHaveLength(2)
-    expect(actionNeeded.filter((e) => e.type === 'agent_message' && (e.title ?? '').includes('已自动续跑'))).toHaveLength(2)
-    expect(actionNeeded.some((e) => e.detail.includes('启动恢复清单'))).toBe(false)
+    const actionNeeded = (await mainQueue()).filter((e) => e.messageType === 'main.resume_blocked')
+    expect(actionNeeded).toHaveLength(2)
+    expect((await logs()).filter((e) => e.messageType === 'log.auto_resume')).toHaveLength(2)
+    expect(await unread()).toEqual([])
+    expect((await service.read()).state.inbox!.some((e) => e.messageType === 'log.startup_recovery')).toBe(false)
     expect(actionNeeded.map((e) => e.detail).join('\n')).toMatch(/合并 \/ 建 PR|合并/)
     expect(actionNeeded.map((e) => e.detail).join('\n')).toMatch(/部署节点/)
     watcher.dispose()
   })
 
-  it('M32：门禁节点这一轮已经有 verdict 时不续跑，写 user_action_required', async () => {
+  it('M32：门禁节点这一轮已经有 verdict 时不续跑，写 main.resume_blocked', async () => {
     const ticket = await ticketAt('code-review', { startedAt: clock - 120_000 })
     await store.update((state: any) => {
       const ref = state.tickets.find((t: any) => t.id === ticket.id)!.nodeSessions['code-review']
@@ -629,8 +640,9 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     expect(prompts).toEqual([])
     expect(result.outcomes).toEqual([{ ticketId: ticket.id, nodeId: 'code-review', round: 1, action: 'blocked', reason: 'gate_or_side_effect' }])
     expect((await refOf(ticket.id, 'code-review')).autoResume).toBeUndefined()
-    const action = (await unread()).find((e) => e.type === 'user_action_required')
+    const action = (await mainQueue()).find((e) => e.messageType === 'main.resume_blocked')
     expect(action?.detail).toContain('已经有判定')
+    expect(await unread()).toEqual([])
     watcher.dispose()
   })
 
@@ -676,15 +688,18 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     expect(result.outcomes.map((o) => o.reason).sort()).toEqual(['no_worktree', 'setup_failed'])
     expect((await refOf(noWorktree.id, 'dev-backend')).autoResume).toBeUndefined()
     expect((await refOf(failedSetup.id, 'dev-backend')).autoResume).toBeUndefined()
-    expect((await unread()).filter((e) => e.type === 'user_action_required')).toHaveLength(2)
+    expect((await mainQueue()).filter((e) => e.messageType === 'main.resume_blocked')).toHaveLength(2)
+    expect(await unread()).toEqual([])
     watcher.dispose()
   })
 
-  it('没有编排会话：跳过注入、写 user_action_required、不消耗次数', async () => {
+  it('没有编排会话：跳过注入、写 main.resume_blocked、不消耗次数', async () => {
     const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
     await store.update((state: any) => {
       const target = state.tickets.find((t: any) => t.id === ticket.id)!
       delete target.sessionId
+      // #55：项目 main 也算编排会话候选（隐式继承）；要构造「没有编排会话」必须把项目 main 一起去掉。
+      delete state.projects.find((p: any) => p.id === projectId)!.mainSessionId
     })
     const { deps, prompts } = fakeDeps()
     const watcher = createAutoResumeWatcher(deps)
@@ -692,11 +707,26 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     expect(prompts).toEqual([])
     expect(result.outcomes).toEqual([{ ticketId: ticket.id, nodeId: 'dev-backend', round: 1, action: 'blocked', reason: 'no_main_session' }])
     expect((await refOf(ticket.id, 'dev-backend')).autoResume).toBeUndefined()
-    expect((await unread()).some((e) => e.type === 'user_action_required')).toBe(true)
+    expect((await mainQueue()).some((e) => e.messageType === 'main.resume_blocked' && e.ticketId === ticket.id)).toBe(true)
     watcher.dispose()
   })
 
-  it('sessionController 缺失 / 抛错 / accepted=false：status=failed + user_action_required，不重试', async () => {
+  it('审查 r1 P2：票无 sessionId 但项目有 main → 自动续跑用项目 main（不再 blocked no_main_session）', async () => {
+    const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
+    await store.update((state: any) => {
+      delete state.tickets.find((t: any) => t.id === ticket.id)!.sessionId
+      state.projects.find((p: any) => p.id === projectId)!.mainSessionId = 'main-1'
+    })
+    const { deps, prompts } = fakeDeps()
+    const watcher = createAutoResumeWatcher(deps)
+    const result = await watcher.runOnce()
+    watcher.dispose()
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]!.sessionId).toBe('main-1')
+    expect(result.outcomes.find((o) => o.ticketId === ticket.id)?.action).toBe('resumed')
+  })
+
+  it('sessionController 缺失 / 抛错 / accepted=false：status=failed + main.resume_blocked，不重试', async () => {
     const cases: Array<Partial<AutoResumeDeps>> = [
       { getSessionController: () => undefined },
       {
@@ -723,7 +753,7 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
       const second = await watcher.runOnce()
       expect(prompts).toEqual([])
       expect(second.outcomes.find((o) => o.ticketId === ticket.id)?.reason).toBe('exhausted')
-      expect((await unread()).some((e) => e.type === 'user_action_required')).toBe(true)
+      expect((await mainQueue()).some((e) => e.messageType === 'main.resume_blocked' && e.ticketId === ticket.id)).toBe(true)
       watcher.dispose()
       await service.markInboxRead('all')
     }
@@ -794,7 +824,7 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     watcher.dispose()
   })
 
-  it('watchdog：注入后 10 分钟没有新轮次 → user_action_required，不再次注入（fake timers）', async () => {
+  it('watchdog：注入后 10 分钟没有新轮次 → main.resume_blocked，不再次注入（fake timers）', async () => {
     vi.useFakeTimers()
     const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
     const { deps, prompts } = fakeDeps({ watchdogMs: 30 })
@@ -802,7 +832,7 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     await watcher.runOnce()
     expect(prompts).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(60)
-    const action = (await unread()).find((e) => e.type === 'user_action_required')
+    const action = (await mainQueue()).find((e) => e.messageType === 'main.resume_blocked')
     expect(action?.detail).toContain('自动续跑没有生效')
     expect(prompts).toHaveLength(1)
     expect((await refOf(ticket.id, 'dev-backend')).autoResume?.count).toBe(1)
@@ -818,14 +848,14 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     expect(prompts).toHaveLength(1)
     await service.finishNodeRound(ticket.id, 'dev-backend', '用户手动标记结束')
     await vi.advanceTimersByTimeAsync(60)
-    expect((await unread()).filter((e) => e.detail.includes('自动续跑没有生效'))).toEqual([])
+    expect((await mainQueue()).filter((e) => e.detail.includes('自动续跑没有生效'))).toEqual([])
     expect(prompts).toHaveLength(1)
     watcher.dispose()
   })
 })
 
 describe('M32 启动恢复清单（启动扫描第二通道）', () => {
-  it('包含「待回写」与「待推进」两类，按票断言行内分类，并写 1 条 host agent_message', async () => {
+  it('包含「待回写」与「待推进」两类，按票断言行内分类，并写 1 条 log.startup_recovery', async () => {
     const writeback = await ticketEnteredThenDispatched('dev-backend', { title: '待回写票', markFinishedAgoMs: 60_000 })
     const advance = await stalledAt('code-review', { title: '没有派发的票', updatedAt: clock - 200_000 })
     // 先把 agent 的 5 条未读额度占满：host 清单是系统通知，不受这个额度限制。
@@ -846,10 +876,11 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
     expect(suggestionOf(text, writeback.id)).toContain('alflow_record_result 回写')
     expect(result.recovery).toEqual({ injected: true, listed: 2, total: 2 })
 
-    const messages = (await unread()).filter((e) => e.type === 'agent_message')
-    expect(messages).toHaveLength(4)
+    const messages = (await logs()).filter((e) => e.messageType === 'log.startup_recovery')
+    expect(messages).toHaveLength(1)
     const listMessage = messages.find((e) => (e.title ?? '').startsWith('启动恢复清单'))
-    expect(listMessage).toMatchObject({ actor: 'host', kind: 'info', ticketNumber: writeback.number })
+    expect(listMessage).toMatchObject({ actor: 'host', kind: 'info', ticketNumber: writeback.number, recipient: 'log', status: 'resolved' })
+    expect(await unread()).toEqual([])
     expect((await service.read()).state.activities.some((a) => a.ticketId === writeback.id && a.text.includes('启动恢复清单'))).toBe(true)
     watcher.dispose()
   })
@@ -908,7 +939,7 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
     expect(prompts).toHaveLength(1)
     // P2-3：同进程签名命中，第二次不重复注入；total 仍报扫描到的票数便于观测。
     expect(second.recovery).toEqual({ injected: false, listed: 0, total: 1 })
-    expect((await unread()).filter((e) => e.type === 'agent_message' && (e.title ?? '').startsWith('启动恢复清单'))).toHaveLength(1)
+    expect((await logs()).filter((e) => e.messageType === 'log.startup_recovery' && (e.title ?? '').startsWith('启动恢复清单'))).toHaveLength(1)
     watcher.dispose()
   })
 
@@ -936,6 +967,10 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
       noSession.push(await stalledAt('dev-backend', { sessionId: null, title: `无会话 ${i}`, updatedAt: clock + i }))
     }
     const withSession = await stalledAt('dev-backend', { title: '有会话', updatedAt: clock - 1 })
+    await store.update((state: any) => {
+      // #55：项目 main 也算编排会话候选（隐式继承）；去掉后这三张才是真的「没有编排会话」。
+      delete state.projects.find((p: any) => p.id === projectId)!.mainSessionId
+    })
     const { deps, prompts } = fakeDeps()
     const watcher = createAutoResumeWatcher(deps)
     const result = await watcher.runOnce()
@@ -994,14 +1029,15 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
     watcher.dispose()
   })
 
-  it('每次注入都留痕：同一内容连续通知写两条 host agent_message', async () => {
+  it('每次注入都留痕：同一内容连续通知写两条 log.startup_recovery', async () => {
     const ticket = await stalledAt('dev-backend', { title: '留痕票' })
     const input = { ticketId: ticket.id, title: '启动恢复清单 · 1 张待处理', detail: '同一份清单', listed: 1 }
     const first = await service.notifyStartupRecovery(input)
     const second = await service.notifyStartupRecovery(input)
     expect(first.created).toBe(true)
     expect(second.created).toBe(true)
-    expect((await unread()).filter((e) => e.type === 'agent_message' && e.actor === 'host')).toHaveLength(2)
+    expect((await logs()).filter((e) => e.messageType === 'log.startup_recovery' && e.actor === 'host')).toHaveLength(2)
+    expect(await unread()).toEqual([])
   })
 
   it('两个 watcher 实例共用进程签名：同一清单只注入一次', async () => {
@@ -1013,7 +1049,7 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
     await first.runOnce()
     await second.runOnce()
     expect(a.prompts.length + b.prompts.length).toBe(1)
-    expect((await unread()).filter((e) => e.type === 'agent_message' && (e.title ?? '').startsWith('启动恢复清单'))).toHaveLength(1)
+    expect((await logs()).filter((e) => e.messageType === 'log.startup_recovery' && (e.title ?? '').startsWith('启动恢复清单'))).toHaveLength(1)
     first.dispose()
     second.dispose()
   })

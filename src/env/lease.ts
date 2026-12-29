@@ -1,10 +1,25 @@
 // M13 租约的结构收敛：磁盘 / 导入文档里的坏数据变成合法租约，绝不带着坏数据落盘。
 import type { EnvDeviceLease, EnvLease, EnvLeaseStatus, EnvQueueEntry, EnvServiceLease, EnvStep } from '../domain/types'
+import { isUnsafeRepositoryKey } from '../domain/preview-commits'
 
 const STATUSES: EnvLeaseStatus[] = ['waiting', 'provisioning', 'active', 'releasing', 'failed', 'released']
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const text = (v: unknown, max = 500): string | undefined => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined)
 const int = (v: unknown): number | undefined => (Number.isSafeInteger(v) ? (v as number) : undefined)
+
+/** #42 C1：env.preview 的按仓库 commit 快照（repositoryId → sha）；坏数据直接丢，不让它落盘。 */
+function normalizeRepositoryCommits(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>).slice(0, 20)) {
+    const id = text(key, 120)
+    const sha = text(value, 80)
+    // #118 SR-1：__proto__ / constructor / prototype 不能作为 map 键（普通对象上赋值会丢键 / 污染原型），
+    // 这类坏键直接丢弃；主仓键 primary 正常保留（见 preview-commits 的保留命名空间说明）。
+    if (id && sha && !isUnsafeRepositoryKey(id)) out[id] = sha
+  }
+  return Object.keys(out).length ? out : undefined
+}
 
 export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
@@ -38,6 +53,7 @@ export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
         runId,
         branch,
         commit,
+        ...(normalizeRepositoryCommits(p.commits) ? { commits: normalizeRepositoryCommits(p.commits) } : {}),
         startedAt,
         ...(text(p.artifactHash, 128) ? { artifactHash: text(p.artifactHash, 128) } : {}),
         ...(num(p.readyAt) !== undefined ? { readyAt: num(p.readyAt) } : {}),

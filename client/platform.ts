@@ -36,6 +36,47 @@ export interface WorkbenchService {
 /** 由 host 注册的 DSH runtime skill；客户端只投递原生的 skill 调用动作。 */
 export const MAIN_INTAKE_SKILL = 'alflow-role-main'
 
+/** #114：面板显示的会话短 id（去掉 DSH 的 `session-` 前缀再取 8 位）。 */
+export function shortSessionIdForUi(sessionId: string | undefined): string {
+  return sessionId ? sessionId.replace(/^session-/, '').slice(0, 8) : '无'
+}
+
+/**
+ * #114：用户显式把「当前会话」设为项目 main。只由菜单 / 弹层里的显式动作调用，
+ * 面板切换会话不再自动调用（main 只能由「新会话」流程或用户显式操作登记）。
+ */
+export async function claimMainForSession(
+  project: Pick<Project, 'id'>,
+  sessionId: string,
+  options: { force?: boolean } = {},
+): Promise<{ ok: boolean; error?: { code?: string; message?: string } }> {
+  if (!sessionId) return { ok: false, error: { code: 'no_session', message: '当前没有打开的会话。' } }
+  const r = await command<{ ok: boolean; lease?: unknown }>({
+    op: 'session.claimMain',
+    input: { projectId: project.id, sessionId, ...(options.force ? { force: true } : {}) },
+  }).catch((error) => ({
+    ok: false as const,
+    error: { message: error instanceof Error ? error.message : String(error) },
+  }))
+  if (!r.ok) return { ok: false, ...(r.error ? { error: r.error } : {}) }
+  if (r.result && r.result.ok === false) {
+    return { ok: false, error: { code: 'claim_failed', message: '登记 main 失败：会话已结束或 main 租约被占用。' } }
+  }
+  return { ok: true }
+}
+
+/**
+ * #114：面板打开 / 切换会话时的「同一对话 id 对齐」。宿主只在当前会话与现有 main 是同一段对话
+ * （恢复 / rewind 后的新旧 id）时更新 main；切到别的会话是 no-op，绝不改 main。
+ */
+export async function reconcileMainIdentity(projectId: string, sessionId: string): Promise<boolean> {
+  const r = await command<{ ok: boolean; changed?: boolean }>({
+    op: 'session.reconcileMain',
+    input: { projectId, sessionId },
+  }).catch(() => undefined)
+  return !!r?.ok && r.result?.changed === true
+}
+
 export function newTaskSeedText(projectName: string): string {
   return `/${MAIN_INTAKE_SKILL}\n\n开始一个新的 AlFlow 会话：项目「${projectName}」。`
 }
@@ -47,6 +88,7 @@ export function newTaskSeedText(projectName: string): string {
  */
 export interface StartTaskSessionResult {
   sessionId: string
+  claimResult?: { ok: boolean; error?: string }
   modelResult?: { ok: boolean; error?: string }
   titleResult?: { ok: boolean; title?: string; error?: string }
   seedResult?: { ok: boolean; error?: string }
@@ -87,7 +129,10 @@ export async function startTaskSession(
   const target =
     project ?? (await fetchState()).state?.projects.find((p) => !p.archived && p.workspaceId === workspaceId)
   if (target) {
-    await command({ op: 'session.claimMain', input: { projectId: target.id, sessionId } }).catch(() => undefined)
+    // 「新会话 = 新任务」是用户显式动作：由它登记新会话为 main。已有 main 租约时这是显式接管，
+    // 需要 force 才能越过现有 main 租约（与旧版没有任何租约闸门时的行为一致）；失败要如实告知。
+    const claimed = await claimMainForSession(target, sessionId, { force: true })
+    const claimResult = claimed.ok ? { ok: true } : { ok: false, error: claimed.error?.message ?? '登记 main 失败' }
     const seeded = await command<{ ok: boolean }>({
       op: 'platform.promptSession',
       input: { sessionId, text: newTaskSeedText(target.name) },
@@ -98,6 +143,7 @@ export async function startTaskSession(
     if (!seeded.ok || !seeded.result?.ok) {
       return {
         sessionId,
+        claimResult,
         ...(titleResult ? { titleResult } : {}),
         ...(modelResult ? { modelResult } : {}),
         seedResult: {
@@ -108,6 +154,7 @@ export async function startTaskSession(
     }
     return {
       sessionId,
+      claimResult,
       ...(titleResult ? { titleResult } : {}),
       ...(modelResult ? { modelResult } : {}),
       seedResult: { ok: true },

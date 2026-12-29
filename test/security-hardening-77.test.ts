@@ -110,11 +110,14 @@ async function createRouteHarness() {
     return body.state
   }
 
+  // #130：宿主 state API 只给 user pending；main/log 留痕与 main 队列需读原始 store。
+  const rawState = async (): Promise<Store> => (await createStore(root).read()).state
+
   const close = async (): Promise<void> => {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 
-  return { root, routes, agents, addAgent, boot, post, state, close }
+  return { root, routes, agents, addAgent, boot, post, state, rawState, close }
 }
 
 const mainActivities = (state: Store, projectId: string): Activity[] =>
@@ -296,9 +299,10 @@ describe('#77 R1：command 路由目标会话校验', () => {
     expect(activities).toHaveLength(2)
     expect(activities[1]!.text).toContain('main-fir')
     expect(activities[1]!.text).toContain('main-sec')
-    const inbox = mainChangedEvents(state, projectId)
+    const inbox = mainChangedEvents(await h.rawState(), projectId)
     expect(inbox).toHaveLength(1)
-    expect(inbox[0]).toMatchObject({ projectId, read: false, actor: 'host' })
+    // #130：main_changed 只留 log（不再进用户收件箱），宿主 state API 不返回。
+    expect(inbox[0]).toMatchObject({ projectId, actor: 'host', messageType: 'log.main_changed', recipient: 'log', status: 'resolved' })
     expect(inbox[0]!.ticketId).toBeUndefined()
     expect(inbox[0]!.detail).toContain('main-fir')
     expect(inbox[0]!.detail).toContain('main-sec')
@@ -308,7 +312,7 @@ describe('#77 R1：command 路由目标会话校验', () => {
     expect(again.body.ok).toBe(true)
     state = await h.state()
     expect(mainActivities(state, projectId)).toHaveLength(2)
-    expect(mainChangedEvents(state, projectId)).toHaveLength(1)
+    expect(mainChangedEvents(await h.rawState(), projectId)).toHaveLength(1)
   })
 
   it('AC-9 session.bind：跨项目仍 403；宿主改绑可越过原绑定并写 1 条任务级 main 活动，不写收件箱', async () => {
@@ -423,23 +427,23 @@ describe('#77 R2：服务层留痕 / 30 分钟去重 / sanitize 往返', () => {
     expect(cleanEvent!.detail).toContain('如果不是你的操作')
   })
 
-  it('AC-8 30 分钟窗口内不新增：detail 更新为最新变更、置回未读、createdAt 不变；窗口外新增', async () => {
+  it('AC-8 30 分钟窗口内不新增 log.main_changed：detail 更新为最新变更、createdAt 不变；窗口外新增', async () => {
     await service.setMainSession(projectId, 'main-a77', { hostAuthorized: true })
     clock += 60_000
     await service.setMainSession(projectId, 'main-b77', { hostAuthorized: true })
     let state = (await service.read()).state
     const first = mainChangedEvents(state, projectId)[0]!
     expect(first.createdAt).toBe(clock)
-    await service.markInboxRead('all')
+    // #130：main_changed 是 log，main 本地已读（markInboxRead）不作用于它。
+    expect(await service.markInboxRead('all')).toEqual({ marked: 0, rejected: 0, skipped: 0 })
     state = (await service.read()).state
-    expect(mainChangedEvents(state, projectId)[0]!.read).toBe(true)
+    expect(mainChangedEvents(state, projectId)[0]).toMatchObject({ read: false, messageType: 'log.main_changed', recipient: 'log' })
 
     clock += 10 * 60_000
     await service.setMainSession(projectId, 'main-c77', { hostAuthorized: true })
     state = (await service.read()).state
     let events = mainChangedEvents(state, projectId)
     expect(events).toHaveLength(1)
-    expect(events[0]!.read).toBe(false)
     expect(events[0]!.createdAt).toBe(first.createdAt)
     expect(events[0]!.detail).toContain('main-b77'.slice(0, 8))
     expect(events[0]!.detail).toContain('main-c77'.slice(0, 8))

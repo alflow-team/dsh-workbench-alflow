@@ -3,22 +3,27 @@
 //   主列 = 标题描述 +「任务轨迹」时间流（所有角色、main 和用户互动混排）；侧列 = 流转 + 环境 + 合并。
 // 节点轮次来自 ticket.nodeRounds：历史轮次 + 最新一轮，老票缺的轮次由 host 第一次打开时按活动流找回。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Activity, ExecutionRecord, InboxEvent, NodeRoundView, Project, RuntimeView, StopStatus, StopStatusKind, Ticket, TicketExecutionKind, TicketExecutionStatus, Transcript, TranscriptItem, WorkflowDef } from './api'
+import type { Activity, ExecutionRecord, NodeRoundView, Project, RuntimeView, StopStatus, StopStatusKind, Ticket, TicketExecutionKind, TicketExecutionStatus, Transcript, TranscriptItem, WorkflowDef } from './api'
 import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LABEL, SYSTEM_LABEL, childDeliveryLabel, childProgress, columnLabel, command, conversationToolLabel, executionDeviceLabel, gateTargets, isGateStep, isUserGateTicket, keyOutputItems, legalTargets, newestFirst, processStepItems, processStepSummary, remainingSteps, roundStatusColor, waitReasonOf } from './api'
 import { sortSubtasks, subtaskNodeLabel, subtaskRunBadge } from './subtask-list'
 import { EXEC_BADGE_STYLE } from './status-badge'
 import { SkipRemainingDialog } from './skip-dialog'
-import { pendingReplyHoverTitle, pendingReplyItems, sendPendingReply, type PendingReplyItem } from './pending-replies'
 import { EffectConfirmationPanel } from './runtime-banner'
-import { INBOX_BANNER_CLAMP, inboxBannerDetail, inboxBannerHeadline } from './inbox-labels'
+import { confirmFactKey, messageTypeLabel, pendingUserQuestions, runConfirmReply, todoTime, userTodoBadgeForTicket, userTodosFrom, type UserMessageRecord } from './user-inbox'
 import { TicketEnvSection } from './env'
 import { RichText } from './rich-text'
 import { DeliverySection, SubtaskDelivery } from './delivery'
+import { CompletionTag } from './completion-tag'
 import { localPathForFile, openDocHref, setDocNotice as installDocNoticeSink, setDocTarget, type DocNotice, type OpenDocOutcome } from './open'
 import { clearReplyDraft, isEmptyReplyDraft, loadReplyDraft, saveReplyDraft } from './reply-draft'
 import { buildTaskTimeline, buildTaskTrace } from './task-trace'
+import { TRANSCRIPT_CONCURRENCY, createTranscriptScheduler, isReadableRound, visibleTranscriptSignature, type TranscriptScheduler } from './transcript-queue'
+import { TRACE_PAGE_SIZE, traceLimitForIndex, tracePage } from './trace-paging'
 import { sessionBridgePolicy } from '../src/domain/session-bridge'
+import { envTemplateIsNoPreview } from '../src/env/template'
+import { repositoryDisplayName } from '../src/domain/preview-commits'
 import { navigateFromUi, showTicketSessionGuarded } from './navigation'
+import { useEnterSubmit } from './enter-submit'
 
 interface MergeCheckView {
   ok: boolean
@@ -59,7 +64,6 @@ const usageLine = (u?: NodeRoundView['usage']) =>
   ]
     .filter(Boolean)
     .join(' · ')
-const AGENT_KIND_LABEL: Record<string, string> = { review: '请验收', feedback: '请确认', info: '进展' }
 const STOP_STYLE: Record<StopStatusKind, { color: string; bg: string; border: string }> = {
   waiting_feedback: { color: 'var(--af-warn)', bg: 'var(--af-warn-soft)', border: 'var(--af-warn)' },
   waiting_env: { color: 'var(--af-accent)', bg: 'var(--af-accent-soft)', border: 'var(--af-accent)' },
@@ -196,175 +200,6 @@ export function SubtaskList(props: {
   )
 }
 
-/** #106 父任务「待你回复」卡片：可点击的 #N + 标题，沿用 onOpenTicket 打开子任务。 */
-export function PendingReplyOpenLink(props: { child: Ticket; onOpenTicket?: (id: string) => void }) {
-  const { child, onOpenTicket } = props
-  return (
-    <button
-      type="button"
-      data-pending-reply-open={child.id}
-      disabled={!onOpenTicket}
-      onClick={onOpenTicket ? () => onOpenTicket(child.id) : undefined}
-      title={`打开子任务 #${child.number}`}
-      style={{
-        display: 'inline-flex',
-        alignItems: 'baseline',
-        flexWrap: 'wrap',
-        gap: '2px 6px',
-        minWidth: 0,
-        maxWidth: '100%',
-        padding: 0,
-        border: 0,
-        background: 'transparent',
-        color: 'inherit',
-        font: 'inherit',
-        textAlign: 'left',
-        cursor: onOpenTicket ? 'pointer' : 'default',
-      }}
-    >
-      <span style={{ color: 'var(--af-accent)', fontWeight: 600, whiteSpace: 'nowrap' }}>#{child.number}</span>
-      <span style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{child.title}</span>
-      <span style={{ color: 'var(--af-accent)', fontSize: 12, whiteSpace: 'nowrap' }}>查看子任务 →</span>
-    </button>
-  )
-}
-
-/** #106 父任务详情里单个子任务的待回复卡片：输入 / busy / error / notice 全按子任务 id 本地隔离。 */
-export function PendingReplyCard(props: {
-  item: PendingReplyItem
-  onOpenTicket?: (id: string) => void
-  onChanged: () => Promise<void>
-  deviceNames?: Record<string, string>
-}) {
-  const { item, onOpenTicket, onChanged, deviceNames } = props
-  const { child, messages } = item
-  const [text, setText] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const busyRef = useRef(false)
-  const send = async () => {
-    const value = text.trim()
-    if (!value || busyRef.current) return
-    busyRef.current = true
-    setBusy(true)
-    setError('')
-    setNotice('')
-    try {
-      const outcome = await sendPendingReply({
-        child,
-        text: value,
-        replyTo: item.replyTo,
-        send: (payload) => command(payload),
-        deviceNames,
-      })
-      if (!outcome.ok) {
-        setError(outcome.error)
-        return
-      }
-      setText('')
-      setNotice(outcome.notice)
-      await onChanged()
-    } finally {
-      busyRef.current = false
-      setBusy(false)
-    }
-  }
-  return (
-    <div
-      data-pending-reply-card={child.id}
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-        minWidth: 0,
-        padding: '8px 10px',
-        border: '1px solid var(--af-border-soft)',
-        borderRadius: 8,
-        background: 'var(--af-surface-2)',
-      }}
-    >
-      <PendingReplyOpenLink child={child} onOpenTicket={onOpenTicket} />
-      <div data-pending-reply-messages={child.id} style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-        {messages.map((message, index) => {
-          const muted = message.source === 'gate' || message.source === 'fallback'
-          return (
-            <div
-              key={`${message.source}-${index}`}
-              data-pending-reply-message={message.source}
-              style={{ fontSize: 13, lineHeight: 1.55, minWidth: 0, color: muted ? 'var(--af-text-2)' : undefined }}
-            >
-              {message.title && <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{message.title}</div>}
-              <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{message.text}</div>
-            </div>
-          )
-        })}
-      </div>
-      <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end', minWidth: 0 }}>
-        <textarea
-          data-pending-reply-input={child.id}
-          aria-label={`回复子任务 #${child.number}`}
-          placeholder={`回复子任务 #${child.number}…`}
-          value={text}
-          rows={1}
-          disabled={busy}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-            event.preventDefault()
-            void send()
-          }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            boxSizing: 'border-box',
-            padding: '5px 8px',
-            fontSize: 13,
-            lineHeight: '20px',
-            minHeight: 32,
-            resize: 'vertical',
-            border: '1px solid var(--af-border-soft)',
-            borderRadius: 8,
-            background: 'var(--af-surface)',
-            color: 'var(--af-text)',
-            fontFamily: 'inherit',
-            outline: 'none',
-          }}
-        />
-        <button
-          type="button"
-          data-pending-reply-send={child.id}
-          aria-label={`发送回复到子任务 #${child.number}`}
-          title="发送（Enter 发送，Shift+Enter 换行）"
-          disabled={busy || !text.trim()}
-          onClick={() => void send()}
-          style={{
-            ...btn,
-            flexShrink: 0,
-            background: 'var(--af-accent)',
-            border: '1px solid var(--af-accent)',
-            color: '#fff',
-            fontWeight: 600,
-            opacity: busy || !text.trim() ? 0.45 : 1,
-          }}
-        >
-          {busy ? '发送中…' : '发送'}
-        </button>
-      </div>
-      {error && (
-        <div role="alert" data-pending-reply-error={child.id} style={{ fontSize: 12, color: 'var(--af-danger)', overflowWrap: 'anywhere' }}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div role="status" data-pending-reply-notice={child.id} style={{ fontSize: 12, color: 'var(--af-text-2)', overflowWrap: 'anywhere' }}>
-          {notice}
-        </div>
-      )}
-    </div>
-  )
-}
-
 function LoadingSpinner({ label, size = 11 }: { label?: string; size?: number }) {
   return (
     <span
@@ -388,91 +223,6 @@ function LoadingSpinner({ label, size = 11 }: { label?: string; size?: number })
       />
       {label && <span>{label}</span>}
     </span>
-  )
-}
-
-function AgentMessageCard(props: {
-  message: InboxEvent
-  onReply: (message: InboxEvent) => void
-  onMarkRead: (ids: string[]) => void
-}) {
-  const { message: m, onReply, onMarkRead } = props
-  const [isOpen, setIsOpen] = useState(!m.read)
-  const kind = m.kind ? AGENT_KIND_LABEL[m.kind] ?? m.kind : undefined
-  return (
-    <div
-      style={{
-        border: '1px solid var(--af-border-soft)',
-        borderLeft: `3px solid ${m.read ? 'var(--af-border)' : 'var(--af-accent)'}`,
-        borderRadius: 10,
-        padding: '8px 10px',
-        background: m.read ? 'var(--af-surface-2)' : 'var(--af-accent-soft)',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        <span
-          title={m.actor}
-          style={{
-            width: 20,
-            height: 20,
-            borderRadius: '50%',
-            flexShrink: 0,
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: 11,
-            fontWeight: 700,
-            color: '#fff',
-            background: m.actor === 'host' ? 'var(--af-text-2)' : 'var(--af-accent)',
-          }}
-        >
-          {(m.actor || 'A').slice(0, 1).toUpperCase()}
-        </span>
-        <strong style={{ fontSize: 13, minWidth: 0 }}>{m.title || '留言'}</strong>
-        {kind && (
-          <span style={{ fontSize: 10, padding: '0 6px', borderRadius: 999, background: 'rgba(127,127,127,0.12)', color: 'var(--af-text-2)' }}>{kind}</span>
-        )}
-        <span style={{ fontSize: 11, opacity: 0.5 }}>{new Date(m.createdAt).toLocaleString('zh-CN', { hour12: false })}</span>
-        {!m.read && <span title="未读" style={{ width: 7, height: 7, borderRadius: 4, background: 'var(--af-warn)', flexShrink: 0 }} />}
-        <span style={{ flex: 1 }} />
-        <button type="button" style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }} onClick={() => onReply(m)}>
-          回复
-        </button>
-        {!m.read && (
-          <button type="button" style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }} onClick={() => onMarkRead([m.id])}>
-            标为已读
-          </button>
-        )}
-      </div>
-      <div style={{ marginTop: 5, opacity: 0.92, maxHeight: isOpen ? undefined : 72, overflow: 'hidden', position: 'relative' }}>
-        <RichText text={m.detail} ticketId={m.ticketId ?? ''} style={{ fontSize: 13 }} />
-        {!isOpen && <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 28, background: 'linear-gradient(transparent, var(--af-surface, transparent))' }} />}
-      </div>
-      <button
-        type="button"
-        style={{ ...btn, padding: '1px 6px', fontSize: 11, background: 'transparent', color: 'var(--af-accent)', marginTop: 2 }}
-        onClick={() => setIsOpen((value) => !value)}
-      >
-        {isOpen ? '收起' : '展开全文'}
-      </button>
-    </div>
-  )
-}
-
-function UnreadMessageActions(props: { messages: InboxEvent[]; onMarkRead: (ids: string[]) => void }) {
-  const unread = props.messages.filter((message) => !message.read)
-  if (!unread.length) return null
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '4px 0' }}>
-      <span style={{ fontSize: 11, color: 'var(--af-warn)', fontWeight: 600 }}>{unread.length} 条未读互动</span>
-      <button
-        type="button"
-        style={{ ...btn, padding: '2px 8px', fontSize: 11, background: 'transparent' }}
-        onClick={() => props.onMarkRead(unread.map((message) => message.id))}
-      >
-        全部已读
-      </button>
-    </div>
   )
 }
 
@@ -708,7 +458,8 @@ export function Detail(props: {
   project?: Project
   workflows?: WorkflowDef[]
   roleLabel?: Record<string, string>
-  unreadInbox?: InboxEvent[]
+  /** #131：服务端已过滤的 canonical 用户待办（本轮 pending）；详情徽标 / 父任务发现只读这里。 */
+  userTodos?: UserMessageRecord[]
   activities: Activity[]
   service?: ServiceLike
   onChanged: () => Promise<void>
@@ -716,22 +467,22 @@ export function Detail(props: {
   onError: (msg: string) => void
   /** M20：同项目的任务，用来找父任务 / 子任务。 */
   relatedTickets?: Ticket[]
-  /** #106：当前项目全量 inbox（含已读）；用于透传子任务的待回复消息。缺省 []。 */
-  relatedInbox?: InboxEvent[]
   /** M20：点父任务 / 子任务时打开对应详情。 */
   onOpenTicket?: (id: string) => void
-  /** 这张票的 agent 留言（含已读），详情里按时间展示并支持逐条回复。 */
-  ticketInbox?: InboxEvent[]
+  /** #131：父任务“去收件箱处理”入口：切到收件箱并落到「待你回复」筛选。 */
+  onOpenPendingReplies?: () => void
   deviceNames?: Record<string, string>
   localDeviceId?: string
   /** #16 open_round：展开并滚到该轮卡片（seq 变化即触发；ticketId 防止换票后误滚同名轮次）。 */
   roundFocus?: { ticketId?: string; node: string; round: number; seq: number } | null
+  /** #131：收件箱主操作直达处理区（data-focus 锚点；高亮 1.6s）。 */
+  focusRequest?: { ticketId: string; focus: string; seq: number } | null
   /** #49：运行账本快照；详情页据此展示该票待手动确认的 unknown 副作用（原顶部横幅迁入）。 */
   runtime?: RuntimeView | null
   /** 副作用确认成功后刷新运行账本与任务状态。 */
   onRuntimeChanged?: () => void
 }) {
-  const { ticket, project, workflows = [], roleLabel = {}, unreadInbox = [], ticketInbox = [], relatedInbox = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, deviceNames = {}, localDeviceId, roundFocus, runtime = null, onRuntimeChanged } = props
+  const { ticket, project, workflows = [], roleLabel = {}, userTodos = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, onOpenPendingReplies, deviceNames = {}, localDeviceId, roundFocus, focusRequest = null, runtime = null, onRuntimeChanged } = props
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState(ticket.title)
   const [description, setDescription] = useState(ticket.description)
@@ -740,13 +491,14 @@ export function Detail(props: {
   const [executionRecords, setExecutionRecords] = useState<Ticket['executionRecords']>([])
   const [ticketActivities, setTicketActivities] = useState<Activity[]>([])
   const shownActivities = ticketActivities.length ? ticketActivities : activities
+  // #131 过程记录只读：历史 = 全量活动 + 执行记录；不重放 inbox 留言正文（用户消息只作为当前待办 / 处理区摘要）。
   const traceTree = useMemo(() => buildTaskTrace({
     ticket,
     executionRecords: executionRecords ?? [],
     rounds,
-    messages: ticketInbox,
+    messages: [],
     activities: shownActivities,
-  }), [ticket, executionRecords, rounds, ticketInbox, shownActivities])
+  }), [ticket, executionRecords, rounds, shownActivities])
   const [roundsLoaded, setRoundsLoaded] = useState(false)
   const [stopStatus, setStopStatus] = useState<StopStatus | null>(null)
   const [executionStatus, setExecutionStatus] = useState<TicketExecutionStatus | null>(null)
@@ -758,6 +510,8 @@ export function Detail(props: {
   const [continueBusy, setContinueBusy] = useState(false)
   const [continueNotice, setContinueNotice] = useState('')
   const [transcripts, setTranscripts] = useState<Record<string, Transcript>>({})
+  // 会话读取失败冷却（60s）到期后用它触发一次可见轮次重试，不依赖别的刷新顺带重试。
+  const [transcriptRetryVersion, setTranscriptRetryVersion] = useState(0)
   const traceTimeline = useMemo(() => {
     const roundActivityAt: Record<string, number> = {}
     for (const [key, transcript] of Object.entries(transcripts)) {
@@ -773,6 +527,28 @@ export function Detail(props: {
       roundActivityAt,
     })
   }, [traceTree, rounds, executionRecords, transcripts])
+
+  // 长票的执行记录 / 轮次可能有几百条：默认只渲染最近一页，更早的按需加载。
+  const [traceLimit, setTraceLimit] = useState(TRACE_PAGE_SIZE)
+  const focusedTraceIndex = roundFocus && (!roundFocus.ticketId || roundFocus.ticketId === ticket.id)
+    ? traceTimeline.findIndex((row) => (
+        row.kind === 'round' && row.round.nodeId === roundFocus.node && row.round.round === roundFocus.round
+      ))
+    : -1
+  const tracePageView = useMemo(
+    () => tracePage(traceTimeline, traceLimitForIndex(focusedTraceIndex, traceLimit)),
+    [traceTimeline, focusedTraceIndex, traceLimit],
+  )
+  const visibleTraceTimeline = tracePageView.visible
+  const visibleRoundViews = useMemo(
+    () => visibleTraceTimeline.flatMap((row) => (row.kind === 'round' ? [row.round] : [])),
+    [visibleTraceTimeline],
+  )
+  // 稳定签名：transcript 加载回来只改 transcripts，不改可见轮次集合，effect 不会反复重跑。
+  const visibleTranscriptKey = useMemo(
+    () => visibleTranscriptSignature(visibleRoundViews),
+    [visibleRoundViews],
+  )
   const traceMessages = useMemo(
     () => traceTimeline.flatMap((item) => item.kind === 'message' ? [item.message] : []),
     [traceTimeline],
@@ -812,6 +588,9 @@ export function Detail(props: {
     return () => cancelAnimationFrame(frame)
   }, [roundFocus?.seq, rounds])
   const loadedRef = useRef<Set<string>>(new Set())
+  // 会话读取调度器跨 effect 重跑共享：排队中 / 在途去重 + 全局最多 3 并发（#115 D-1）。
+  const transcriptSchedulerRef = useRef<TranscriptScheduler<NodeRoundView> | null>(null)
+  const loadTranscriptRef = useRef<(view: NodeRoundView) => Promise<void>>(async () => {})
   // 读取失败的轮次 60 秒内不自动重试。否则详情每 2 秒轮询会把已删除/远端会话
   // 反复打成本机 not found，既刷满问题账本，也持续占用宿主日志读取。
   const transcriptRetryRef = useRef<Map<string, number>>(new Map())
@@ -839,6 +618,50 @@ export function Detail(props: {
   const [replyError, setReplyError] = useState('')
   const [replyNotice, setReplyNotice] = useState('')
   const replyRef = useRef<HTMLTextAreaElement>(null)
+  // #131：focus 锚点高亮（1.6s，尊重 reduced-motion）。
+  const appliedFocusSeqRef = useRef(-1)
+  const highlightAnchor = (node: HTMLElement) => {
+    node.setAttribute('data-focus-highlight', '1')
+    setTimeout(() => node.removeAttribute('data-focus-highlight'), 1600)
+  }
+  /** 状态条“去处理”：直达当前用户待办对应的处理区（无锚点时退回回复框）。 */
+  const gotoFocus = (focus: string | undefined) => {
+    if (!focus || focus === 'reply') {
+      replyRef.current?.focus()
+      return
+    }
+    const node = document.querySelector<HTMLElement>(`[data-focus="${focus.replace(/[^a-zA-Z0-9_-]/g, '')}"]`)
+    if (!node) {
+      replyRef.current?.focus()
+      return
+    }
+    node.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    node.focus?.({ preventScroll: true })
+    highlightAnchor(node)
+  }
+  useEffect(() => {
+    if (!focusRequest || focusRequest.ticketId !== ticket.id) return
+    if (appliedFocusSeqRef.current === focusRequest.seq) return
+    const focus = focusRequest.focus.replace(/[^a-zA-Z0-9_-]/g, '')
+    let raf = 0
+    // 等详情正文渲染出锚点（从收件箱进入时详情可能刚打开）。
+    let tries = 0
+    const find = (): HTMLElement | null => document.querySelector<HTMLElement>(`[data-focus="${focus}"]`)
+    const apply = () => {
+      const node = find()
+      if (!node) {
+        if (++tries < 30) raf = requestAnimationFrame(apply)
+        return
+      }
+      appliedFocusSeqRef.current = focusRequest.seq
+      node.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      node.focus?.({ preventScroll: true })
+      if (focus === 'reply' && replyRef.current) replyRef.current.focus({ preventScroll: true })
+      highlightAnchor(node)
+    }
+    raf = requestAnimationFrame(apply)
+    return () => cancelAnimationFrame(raf)
+  }, [focusRequest?.seq, focusRequest?.ticketId, focusRequest?.focus, ticket.id])
   /** 正在回复某条 agent 留言。 */
   const [replyQuote, setReplyQuote] = useState<{ id: string; title: string } | null>(initialReplyDraft?.quote ?? null)
   /** 回复直投目标：留言来自仍在运行的节点子代理时直投它，否则回退 main。 */
@@ -914,6 +737,12 @@ export function Detail(props: {
   const mergeActionAvailable = ticket.status === 'done' || mergeCurrentStep
   const recoveryKind = currentStep?.recoveryKind
   const previewStep = currentStep?.requiresPreview === true
+  // #42 A6：有效模板声明无验收预览 → 不显示「部署当前分支预览」这个失败 / 重试入口。
+  const noPreviewDeclared = envTemplateIsNoPreview(
+    project?.envTemplate || ticket.envOverride
+      ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) }
+      : undefined,
+  )
   const [verdict, setVerdict] = useState<'pass' | 'fail'>('pass')
   const [acceptanceNote, setAcceptanceNote] = useState('')
   const [recoveryAction, setRecoveryAction] = useState<'merge-revert' | 'release-rollback' | null>(null)
@@ -970,6 +799,8 @@ export function Detail(props: {
     if (!r.ok) {
       setReadErrors((m) => ({ ...m, [key]: r.error?.message ?? '读取失败' }))
       transcriptRetryRef.current.set(key, Date.now() + 60_000)
+      // 冷却结束后由懒加载 effect 重试这一轮（N1）。
+      setTranscriptRetryVersion((v) => v + 1)
       return
     }
     transcriptRetryRef.current.delete(key)
@@ -983,6 +814,53 @@ export function Detail(props: {
     setTranscripts((m) => ({ ...m, [key]: r.result!.transcript }))
     setSessionIds((m) => ({ ...m, [key]: r.result!.sessionId }))
   }
+  // 调度器的 run 通过 ref 取最新渲染的 loadTranscript（它闭包了当前 ticket / command）。
+  loadTranscriptRef.current = loadTranscript
+  if (!transcriptSchedulerRef.current) {
+    transcriptSchedulerRef.current = createTranscriptScheduler<NodeRoundView>({
+      concurrency: TRANSCRIPT_CONCURRENCY,
+      run: (view) => loadTranscriptRef.current(view),
+    })
+  }
+
+  // 换票：丢弃上一张票尚未开始的读取（在途请求在 loadTranscript 里按 ticketRef 丢弃结果，
+  // 仍计入并发直到结算）；组件卸载时同样清空队列。
+  useEffect(() => {
+    const scheduler = transcriptSchedulerRef.current
+    return () => {
+      scheduler?.clearQueue()
+    }
+  }, [ticket.id])
+
+  // 只预读当前可见（已渲染）轮次的会话；更早的轮次点「加载更早」后才读。
+  // 依赖稳定签名（而不是 visibleRoundViews 数组引用）：transcript 更新导致的重渲染不会重跑；
+  // 队列与并发由共享调度器持有，所以重复入队 / 翻页 / 运行中刷新合计也不会超过 3 并发。
+  useEffect(() => {
+    // 换票那一刻 rounds 还是上一张票的；等换票 effect 复位后再读，避免串票。
+    if (roundsOwnerRef.current !== ticket.id) return
+    const scheduler = transcriptSchedulerRef.current
+    if (!scheduler) return
+    const now = Date.now()
+    let retryAt = 0
+    const jobs: Array<{ key: string; view: NodeRoundView }> = []
+    for (const view of visibleRoundViews) {
+      if (!isReadableRound(view)) continue
+      const key = roundKey(view.nodeId, view.round)
+      if (loadedRef.current.has(key)) continue
+      const wait = transcriptRetryRef.current.get(key) ?? 0
+      if (wait > now) {
+        retryAt = retryAt ? Math.min(retryAt, wait) : wait
+        continue
+      }
+      jobs.push({ key: `${ticket.id}:${key}`, view })
+    }
+    scheduler.enqueue(jobs)
+    if (!retryAt) return
+    // 60s 冷却到期后重试一次，瞬时失败的可见轮次不必等别的刷新或重新打开。
+    const timer = setTimeout(() => setTranscriptRetryVersion((v) => v + 1), Math.max(0, retryAt - now) + 50)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ticket.id, visibleTranscriptKey, transcriptRetryVersion])
 
   const interrupt = async (nodeId: string) => {
     const r = await command({ op: 'ticket.interruptNode', input: { ticketId: ticket.id, nodeId } })
@@ -1201,20 +1079,6 @@ export function Detail(props: {
     }
   }
 
-  const replyToMessage = (m: InboxEvent) => {
-    const ref = m.nodeId ? ticket.nodeSessions?.[m.nodeId] : undefined
-    const direct = !!ref?.sessionId && !ref.finishedAt && !ref.interruptedAt && !ref.supersededAt
-    setReplyQuote({ id: m.id, title: m.title || '留言' })
-    setReplyNode(direct && m.nodeId ? { nodeId: m.nodeId, round: ref?.round ?? 0 } : null)
-    replyRef.current?.focus()
-  }
-
-  const markMessagesRead = async (ids: string[]) => {
-    if (!ids.length) return
-    const r = await command({ op: 'inbox.markRead', input: { ids } })
-    if (r.ok) await onChanged()
-  }
-
   const sendNodeReply = async () => {
     if (!nodeReply) return
     const text = nodeReplyText.trim()
@@ -1238,6 +1102,9 @@ export function Detail(props: {
       setNodeReplyBusy(false)
     }
   }
+  // #116：底部回复框 / 节点轮次回复框统一走 IME 保护；Shift+Enter 仍换行。
+  const replyEnter = useEnterSubmit(() => void sendReply(), { allowShiftNewline: true, enabled: !replyBusy })
+  const nodeReplyEnter = useEnterSubmit(() => void sendNodeReply(), { allowShiftNewline: true, enabled: !nodeReplyBusy })
 
   // 回复框：默认一行高，内容多了向下长（最多 ~6 行），发送后回到一行。
   const fitReply = (el: HTMLTextAreaElement) => {
@@ -1249,12 +1116,20 @@ export function Detail(props: {
     if (replyRef.current) fitReply(replyRef.current)
   }, [replyText])
 
-  // 打开详情 / 任务有更新（新一轮派发、回写）时重拉轮次列表；新出现且「已完成」或「会话已经没了」的轮次补读一次输出
-  // （停止的那轮也有值得看的输出，不能停在「读取输出…」）。还有没结束的轮次时每 5s 重拉一次：
-  // 子代理会不会突然没了（Harness 重启 / 一次性跑完）只有宿主知道。
+  // 打开详情 / 任务有更新（新一轮派发、回写）时重拉轮次列表；
+  // 有未结束轮次时每 2s 拉一次，空闲时降到 10s，避免长期轮询几百条执行记录。
+  // 会话内容由可见轮次按需读取（见上面的可见轮次 effect），不再给每个历史轮次并发打 readNodeSession。
+  const roundsRef = useRef(rounds)
+  roundsRef.current = rounds
+  // rounds 这份数据当前属于哪张票：换票瞬间旧 rounds 还在 state 里，
+  // 新票的懒加载 / 运行中轮次读取必须等它被复位后再生效，避免把旧轮次读成新票的数据。
+  const roundsOwnerRef = useRef(ticket.id)
+  const roundsLoadedRef = useRef(roundsLoaded)
+  roundsLoadedRef.current = roundsLoaded
   useEffect(() => {
     let alive = true
     let busy = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const run = async () => {
       if (busy || document.hidden) return
       busy = true
@@ -1270,6 +1145,7 @@ export function Detail(props: {
           input: { ticketId: ticket.id, snapshotRequest: !snapshotRequestedRef.current },
         })
         if (!alive || !r.ok || !r.result) return
+        roundsOwnerRef.current = ticket.id
         snapshotRequestedRef.current = true
         const list = r.result.rounds
         setRounds((previous) => JSON.stringify(previous) === JSON.stringify(list) ? previous : list)
@@ -1295,21 +1171,29 @@ export function Detail(props: {
             ? previous
             : r.result!.executionStatus ?? null
         ))
+        roundsRef.current = list
+        roundsLoadedRef.current = true
         setRoundsLoaded(true)
-        await Promise.all(
-          list
-            .filter((x) => x.sessionId && !x.remote && (x.finishedAt || x.live === false) && !loadedRef.current.has(roundKey(x.nodeId, x.round)))
-            .map((x) => loadTranscript(x)),
-        )
+      } catch {
+        // 轮询期间的瞬时断开保持旧内容，下一轮继续；首次进入会由下一次轮询补齐。
       } finally {
         busy = false
       }
     }
-    void run()
-    const timer = setInterval(() => void run(), 2000)
+    // 每轮结束后再决定下一次间隔：有未结束轮次 2s，空闲 10s。
+    const schedule = () => {
+      if (!alive) return
+      const open = !roundsLoadedRef.current || roundsRef.current.some((r) => (
+        !r.finishedAt && !r.supersededAt && !r.interruptedAt && !r.remote && r.live !== false
+      ))
+      timer = setTimeout(() => {
+        void run().finally(schedule)
+      }, open ? 2000 : 10000)
+    }
+    void run().finally(schedule)
     return () => {
       alive = false
-      clearInterval(timer)
+      if (timer) clearTimeout(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ticket.id, ticket.updatedAt])
@@ -1328,31 +1212,35 @@ export function Detail(props: {
     setNodeReply(null)
     setNodeReplyText('')
     setNodeReplyError('')
+    setTraceLimit(TRACE_PAGE_SIZE)
+    // 新票第一次 nodeRounds 失败 / 未返回时按运行中的 2s 间隔重试，而不是沿用上一张票的 10s（N2）。
+    setRoundsLoaded(false)
+    roundsLoadedRef.current = false
+    roundsRef.current = []
+    roundsOwnerRef.current = ticket.id
     loadedRef.current = new Set()
     transcriptRetryRef.current = new Map()
     snapshotRequestedRef.current = false
   }, [ticket.id])
 
   // 运行中的轮次：每 2.5s 读一次输出并滚到底；已完成的轮次不打断用户往上翻。
-  const roundsRef = useRef(rounds)
-  roundsRef.current = rounds
+  // 读取同样走共享调度器：与可见轮次懒加载合计不超过 3 并发，在途轮次不会重复发起。
   useEffect(() => {
     if (!runningKey) return
-    let busy = false
-    const tick = async () => {
-      if (busy || document.hidden) return
-      busy = true
-      try {
-        const keys = new Set(runningKey.split(','))
-        await Promise.all(
-          roundsRef.current.filter((x) => keys.has(roundKey(x.nodeId, x.round))).map((x) => loadTranscript(x).catch(() => undefined)),
-        )
-      } finally {
-        busy = false
-      }
+    const tick = () => {
+      if (document.hidden) return
+      if (roundsOwnerRef.current !== ticket.id) return
+      const scheduler = transcriptSchedulerRef.current
+      if (!scheduler) return
+      const keys = new Set(runningKey.split(','))
+      scheduler.enqueue(
+        roundsRef.current
+          .filter((x) => keys.has(roundKey(x.nodeId, x.round)))
+          .map((x) => ({ key: `${ticket.id}:${roundKey(x.nodeId, x.round)}`, view: x })),
+      )
     }
-    void tick()
-    const timer = setInterval(() => void tick(), 2500)
+    tick()
+    const timer = setInterval(tick, 2500)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ticket.id, runningKey])
@@ -1460,7 +1348,56 @@ export function Detail(props: {
   // #85：全部未归档子任务（不受列表页搜索词过滤），与状态标签 hover 共用同一排序。
   const childTickets = sortSubtasks(relatedTickets, ticket.id)
   // #106：子任务待用户回复的消息（并集判定）——父任务详情直接展示正文 + 就地回复。
-  const pendingReplies = useMemo(() => pendingReplyItems(ticket, childTickets, relatedInbox), [ticket, childTickets, relatedInbox])
+  // #131：详情入口再 fail-closed 一次（main/log / 非 pending / 缺字段不进徽标与父任务入口）。
+  const safeUserTodos = useMemo(() => userTodosFrom(userTodos), [userTodos])
+  const ticketUserTodos = useMemo(() => safeUserTodos.filter((t) => t.ticketId === ticket.id).sort((a, b) => (todoTime(b) - todoTime(a))), [safeUserTodos, ticket.id])
+  const [ackBusyId, setAckBusyId] = useState<string | null>(null)
+  // #131 UI §6.3：user.confirm 处理区——确认 / 需要调整（原因必填）；沿用既有 ticket.reply 投递给任务 main。
+  const [confirmAdjustId, setConfirmAdjustId] = useState<string | null>(null)
+  const [confirmReason, setConfirmReason] = useState('')
+  const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null)
+  // #131 审查 r2 N9：已确认 / 报错都绑定「事实 id + 消息 revision」（confirmFactKey），重开（revision+1）后旧状态不残留。
+  const [confirmError, setConfirmError] = useState<{ key: string; text: string } | null>(null)
+  const [confirmDone, setConfirmDone] = useState<Record<string, 'confirmed' | 'adjusted'>>({})
+  /** #131 DG-2：发布结果必须由用户显式 ack → #130 用户渠道接口关闭；不做本地乐观删除，失败保留并提示。 */
+  const acknowledgeRelease = async (todoId: string) => {
+    if (ackBusyId) return
+    setAckBusyId(todoId)
+    try {
+      const r = await command({ op: 'inbox.ack', input: { id: todoId } })
+      if (!r.ok) return onError(r.error?.message ?? '确认失败，事项仍待你处理')
+      await onChanged()
+    } finally {
+      setAckBusyId(null)
+    }
+  }
+  // #131：确认 / 需要调整走既有 ticket.reply（replyTo=事实 id 仅标已读）；不做本地关闭，成功后显示结果态。
+  const sendConfirmReply = async (todoId: string, revision: number | undefined, kind: 'confirm' | 'adjust') => {
+    if (confirmBusyId) return
+    const key = confirmFactKey(todoId, revision)
+    setConfirmBusyId(todoId)
+    setConfirmError(null)
+    try {
+      // #131 审查 r2 N8：!ok 与抛异常都在 runConfirmReply 内转为就地报错；失败时 confirmReason / 展开态保持不变。
+      const outcome = await runConfirmReply(kind, confirmReason, (text) =>
+        command({ op: 'ticket.reply', input: { ticketId: ticket.id, text, target: 'ticket', replyTo: todoId } }))
+      if (!outcome.ok) {
+        setConfirmError({ key, text: outcome.text })
+        return
+      }
+      setConfirmDone((m) => ({ ...m, [key]: kind === 'confirm' ? 'confirmed' : 'adjusted' }))
+      setConfirmAdjustId(null)
+      setConfirmReason('')
+      await onChanged()
+    } catch (e) {
+      // 提交已成功但刷新失败：明确告知，不把已提交误报成未提交。
+      setConfirmError({ key, text: `已提交，但刷新任务状态失败：${e instanceof Error && e.message ? e.message : String(e)}` })
+    } finally {
+      setConfirmBusyId(null)
+    }
+  }
+  // #131：父任务“待你回复”单条入口只数子任务的 user pending user.question（事实 id 去重），不再展示正文/内嵌回复框。
+  const pendingReplyCount = useMemo(() => pendingUserQuestions(ticket.id, relatedTickets, safeUserTodos).length, [ticket.id, relatedTickets, safeUserTodos])
   const doneChildren = childTickets.filter((t) => t.status === 'done' || t.status === 'cancelled').length
   // #30：父任务子任务进度摘要（x/y 完成 · 分桶）与集成状态。
   const childrenProgress = childTickets.length ? childProgress(childTickets) : undefined
@@ -1553,7 +1490,20 @@ export function Detail(props: {
   const waitingCount = open.filter((r) => r.bindPending || !r.sessionId).length
   const stoppedCount = open.filter((r) => r.live === false).length
   const openChildren = childTickets.filter((c) => c.status !== 'done' && c.status !== 'cancelled')
-  const exec = executionStatus
+  // #131：徽标只由用户待办事实推导；main-only 消息 / result 活动 / 子代理 questions 不再产生“待用户反馈”。
+  const userBadge = userTodoBadgeForTicket(safeUserTodos, ticket.id)
+  const userBadgeColor = userBadge
+    ? (() => {
+        const tone = userBadge.todo.messageType
+        if (tone === 'user.acceptance' || tone === 'user.release_approval') return 'var(--af-warn)'
+        if (tone === 'user.release_result') return 'var(--af-ok)'
+        if (tone === 'user.main_permission_lost') return 'var(--af-danger)'
+        return 'var(--af-accent)'
+      })()
+    : undefined
+  const exec = userBadge
+    ? { text: userBadge.label, color: userBadgeColor! }
+    : executionStatus
     ? {
         text: `${executionStatus.label}${executionStatus.deviceName ? ` · ${executionStatus.deviceName}` : ''}`,
         color: EXEC_STYLE[executionStatus.kind].color,
@@ -1591,15 +1541,14 @@ export function Detail(props: {
         : exec.text === '等待流转'
           ? '这一轮已完成，任务还停在当前节点；可以由 main 流转，也可以在详情里手动操作'
           : '当前没有子代理在运行'
-  const pendingReplyTitle = pendingReplyHoverTitle(pendingReplies)
-
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', containerType: 'inline-size' }}>
       <style>{`@container (max-width: 880px){.af-detail-grid{grid-template-columns:minmax(0,1fr) !important}.af-detail-side{order:-1}}`}</style>
       <style>{`
         @keyframes af-rec-spin { to { transform: rotate(360deg) } }
         .af-rec-spinner { animation: af-rec-spin .75s linear infinite; box-sizing: border-box }
-        @media (prefers-reduced-motion: reduce) { .af-rec-spinner { animation: none } }
+        [data-focus-highlight] { outline: 2px solid var(--af-accent) !important; outline-offset: 2px; border-radius: 8px; }
+        @media (prefers-reduced-motion: reduce) { .af-rec-spinner { animation: none } [data-focus-highlight] { outline-offset: 0 } }
       `}</style>
 
       {/* 顶栏 */}
@@ -1612,6 +1561,8 @@ export function Detail(props: {
         <span style={{ fontSize: 13, opacity: 0.82, whiteSpace: 'nowrap' }}>
           节点：{SYSTEM_LABEL[ticket.status] ?? columnLabel(ticket.workflowSteps, ticket.status)} · {roleText}
         </span>
+        {/* #120：done 票的完成方式 / 上线版本号紧凑标签（老票没有完成方式数据时不显示）。 */}
+        <CompletionTag ticket={ticket} workflows={workflows} />
         <span
           style={{ fontSize: 12, opacity: nonDefaultWorkflow ? 0.9 : 0.55, color: nonDefaultWorkflow ? 'var(--af-warn)' : undefined, whiteSpace: 'nowrap' }}
           title={
@@ -1625,7 +1576,7 @@ export function Detail(props: {
         {roundsLoaded && (
           <span
             style={{ fontSize: 11, color: exec.color, border: '1px solid currentColor', borderRadius: 6, padding: '1px 7px', whiteSpace: 'nowrap' }}
-            title={pendingReplyTitle ? `${execTitle}\n\n${pendingReplyTitle}` : execTitle}
+            title={execTitle}
           >
             {exec.text}
           </span>
@@ -1717,15 +1668,17 @@ export function Detail(props: {
 
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', paddingRight: 4 }}>
         {/* #49：未委派 / 委派失败的 unknown 副作用在这里手动确认（面板顶部横幅已移除）。 */}
-        <EffectConfirmationPanel
-          runtime={runtime}
-          ticketId={ticket.id}
-          onChanged={() => {
-            void onChanged()
-            onRuntimeChanged?.()
-          }}
-          onError={onError}
-        />
+        <div data-focus="effect-confirm" id="focus-effect-confirm" tabIndex={-1} style={{ outline: 'none' }}>
+          <EffectConfirmationPanel
+            runtime={runtime}
+            ticketId={ticket.id}
+            onChanged={() => {
+              void onChanged()
+              onRuntimeChanged?.()
+            }}
+            onError={onError}
+          />
+        </div>
         {stopStatus && (
           <div
             data-stop-status={stopStatus.kind}
@@ -1761,13 +1714,13 @@ export function Detail(props: {
                   type="button"
                   style={{ ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600 }}
                   onClick={() => {
-                    if (stopStatus.feedbackInboxId) {
+                    if (stopStatus.feedbackInboxId && (!stopStatus.feedbackFocus || stopStatus.feedbackFocus === 'reply')) {
                       setReplyQuote({ id: stopStatus.feedbackInboxId, title: stopStatus.feedbackTitle || '留言' })
                     }
-                    replyRef.current?.focus()
+                    gotoFocus(stopStatus.feedbackFocus)
                   }}
                 >
-                  去回复
+                  {stopStatus.feedbackFocus && stopStatus.feedbackFocus !== 'reply' ? '去处理' : '去回复'}
                 </button>
               )}
               {stopStatus.canContinue && !sessionBridge.readOnly && (
@@ -1803,31 +1756,6 @@ export function Detail(props: {
             }}
           >
             {continueNotice}
-          </div>
-        )}
-        {unreadInbox.length > 0 && (
-          <div
-            style={{
-              background: 'var(--af-warn-soft)',
-              color: 'var(--af-warn)',
-              borderRadius: 10,
-              padding: '8px 12px',
-              fontSize: 13,
-              marginTop: 8,
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 10,
-            }}
-          >
-            <span style={INBOX_BANNER_CLAMP}>
-              {/* M30：共享标签映射（Record<InboxType, string>），不再把非超时事件一律显示成「停滞」；正文最多 2 行。 */}
-              {unreadInbox.map(inboxBannerHeadline).join(' / ')} 提醒 ·{' '}
-              {unreadInbox[0] ? inboxBannerDetail(unreadInbox[0]) : ''}
-            </span>
-            <button type="button" style={btn} onClick={() => void command({ op: 'inbox.markRead', input: { ids: unreadInbox.map((e) => e.id) } }).then(onChanged)}>
-              知道了
-            </button>
           </div>
         )}
         {(executionStatus?.kind === 'waiting_dispatch' || executionStatus?.kind === 'not_started') && (
@@ -1930,21 +1858,153 @@ export function Detail(props: {
             </div>
           )}
         </div>
-        {/* #106 子任务待回复透传：位于标题 / 描述之后、「子任务」小节之前；无待回复时不渲染任何 DOM。 */}
-        {pendingReplies.length > 0 && (
-          <Section title={`待你回复（${pendingReplies.length}）`} titleStyle={{ color: 'var(--af-warn)' }}>
-            <div data-pending-replies style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
-              {pendingReplies.map((item) => (
-                <PendingReplyCard
-                  key={item.child.id}
-                  item={item}
-                  onOpenTicket={onOpenTicket}
-                  onChanged={onChanged}
-                  deviceNames={deviceNames}
-                />
-              ))}
-            </div>
-          </Section>
+        {/* #131：本票的用户待办摘要（canonical whatUserMustDo / detail 各展示一次）；操作仍落在下方既有处理控件。 */}
+        {ticketUserTodos.length > 0 && (
+          <div data-testid="user-todo-summary" style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+            {ticketUserTodos.map((todo) => {
+              const meta = messageTypeLabel(todo.messageType)
+              const focus = todo.action.target.surface === 'ticket' ? todo.action.target.focus : undefined
+              const confirmKey = confirmFactKey(todo.id, todo.revision)
+              return (
+                <div
+                  key={todo.id}
+                  data-user-todo={todo.id}
+                  data-message-type={todo.messageType}
+                  data-focus={todo.messageType === 'user.confirm' ? 'confirm' : undefined}
+                  id={todo.messageType === 'user.confirm' ? 'focus-confirm' : undefined}
+                  tabIndex={todo.messageType === 'user.confirm' ? -1 : undefined}
+                  style={{ border: '1px solid var(--af-border-soft)', borderRadius: 10, padding: '9px 12px', background: 'var(--af-surface-2)', display: 'flex', flexDirection: 'column', gap: 6, outline: 'none' }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: meta.tone === 'warn' ? 'var(--af-warn)' : meta.tone === 'ok' ? 'var(--af-ok)' : meta.tone === 'danger' ? 'var(--af-danger)' : 'var(--af-accent)' }}>{meta.label}</span>
+                    <span style={{ fontSize: 13, fontWeight: 600, overflowWrap: 'anywhere' }}>{todo.title}</span>
+                    {!todo.read && <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--af-accent)' }} aria-label="未读" />}
+                  </div>
+                  <div style={{ fontSize: 13, lineHeight: '19px', overflowWrap: 'anywhere' }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--af-accent)', marginRight: 6 }}>需要你</span>
+                    {todo.whatUserMustDo}
+                  </div>
+                  {todo.detail && <div style={{ fontSize: 12, lineHeight: '18px', opacity: 0.8, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{todo.detail}</div>}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {focus && todo.messageType !== 'user.confirm' && (
+                      <button type="button" style={{ ...btn, fontSize: 11, padding: '2px 8px' }} onClick={() => gotoFocus(focus)}>
+                        {todo.action.label}
+                      </button>
+                    )}
+                    {todo.messageType === 'user.confirm' && (confirmDone[confirmKey] ? (
+                      <span role="status" style={{ fontSize: 12, color: 'var(--af-ok)', fontWeight: 600 }}>
+                        {confirmDone[confirmKey] === 'confirmed' ? '已确认' : '已说明需要调整'}
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="confirm-accept"
+                          disabled={confirmBusyId === todo.id}
+                          style={{ ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600, fontSize: 11, padding: '2px 8px' }}
+                          onClick={() => void sendConfirmReply(todo.id, todo.revision, 'confirm')}
+                        >
+                          {confirmBusyId === todo.id ? '提交中…' : '确认'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="confirm-adjust"
+                          disabled={confirmBusyId === todo.id}
+                          style={{ ...btn, fontSize: 11, padding: '2px 8px' }}
+                          onClick={() => {
+                            setConfirmError(null)
+                            setConfirmAdjustId((cur) => (cur === confirmKey ? null : confirmKey))
+                            setConfirmReason('')
+                          }}
+                        >
+                          需要调整
+                        </button>
+                      </>
+                    ))}
+                    {todo.messageType === 'user.release_result' && (
+                      <button
+                        type="button"
+                        data-testid="release-result-ack"
+                        disabled={ackBusyId === todo.id}
+                        style={{ ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600, fontSize: 11, padding: '2px 8px' }}
+                        onClick={() => void acknowledgeRelease(todo.id)}
+                      >
+                        {ackBusyId === todo.id ? '确认中…' : '知道了'}
+                      </button>
+                    )}
+                  </div>
+                  {todo.messageType === 'user.confirm' && confirmAdjustId === confirmKey && !confirmDone[confirmKey] && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <textarea
+                        value={confirmReason}
+                        onChange={(e) => setConfirmReason(e.target.value)}
+                        placeholder="请写明需要调整什么"
+                        aria-label="需要调整什么"
+                        rows={2}
+                        style={{ padding: '6px 8px', fontSize: 12 }}
+                      />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button
+                          type="button"
+                          data-testid="confirm-adjust-submit"
+                          disabled={confirmBusyId === todo.id}
+                          style={{ ...btn, fontSize: 11, padding: '2px 8px' }}
+                          onClick={() => void sendConfirmReply(todo.id, todo.revision, 'adjust')}
+                        >
+                          {confirmBusyId === todo.id ? '提交中…' : '提交调整'}
+                        </button>
+                        <button
+                          type="button"
+                          style={{ ...btn, fontSize: 11, padding: '2px 8px', background: 'transparent' }}
+                          onClick={() => {
+                            setConfirmAdjustId(null)
+                            setConfirmReason('')
+                            setConfirmError(null)
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {confirmError?.key === confirmKey && (
+                    <div role="alert" style={{ fontSize: 12, color: 'var(--af-danger)' }}>{confirmError.text}</div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* #131：父任务只保留单条入口（#106 发现能力保留）；正文与回复框统一在收件箱/子任务处理区，不重复展示。 */}
+        {pendingReplyCount > 0 && (
+          <div
+            data-pending-replies
+            data-pending-replies-count={pendingReplyCount}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              marginTop: 10,
+              padding: '8px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--af-border-soft)',
+              background: 'var(--af-surface-2)',
+              fontSize: 13,
+            }}
+          >
+            <span>子任务有 {pendingReplyCount} 项待你回复</span>
+            <button
+              type="button"
+              data-testid="open-pending-replies"
+              onClick={() => onOpenPendingReplies?.()}
+              style={{ ...btn, border: 0, background: 'transparent', color: 'var(--af-accent)', fontWeight: 600, padding: '2px 4px' }}
+            >
+              去收件箱处理 →
+            </button>
+          </div>
         )}
         {childTickets.length > 0 && (
           <Section
@@ -1970,11 +2030,13 @@ export function Detail(props: {
         <div className="af-detail-grid" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 0, alignItems: 'start' }}>
           {/* 主列 */}
           <div style={{ minWidth: 0 }}>
-            {ticket.parentId ? (
-              <SubtaskDelivery ticket={ticket} parent={parentTicket} onOpenParent={parentTicket ? () => onOpenTicket?.(parentTicket.id) : undefined} />
-            ) : (
-              <DeliverySection ticket={ticket} project={project} deviceNames={deviceNames} onChanged={onChanged} onError={onError} />
-            )}
+            <div data-focus="deliverable" id="focus-deliverable" tabIndex={-1} style={{ outline: 'none' }}>
+              {ticket.parentId ? (
+                <SubtaskDelivery ticket={ticket} parent={parentTicket} onOpenParent={parentTicket ? () => onOpenTicket?.(parentTicket.id) : undefined} />
+              ) : (
+                <DeliverySection ticket={ticket} project={project} deviceNames={deviceNames} onChanged={onChanged} onError={onError} />
+              )}
+            </div>
 
             <section style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 12 }}>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 10 }}>
@@ -2000,9 +2062,8 @@ export function Detail(props: {
                   {shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text ? ` · ${shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text}` : ''}
                 </div>
               )}
-              <UnreadMessageActions messages={traceMessages} onMarkRead={(ids) => void markMessagesRead(ids)} />
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {traceTimeline.map((row) => {
+              {visibleTraceTimeline.map((row) => {
                 const rolePill = (label: string) => (
                   <span style={{ fontSize: 10, opacity: 0.65, border: '1px solid var(--af-border-soft)', borderRadius: 999, padding: '1px 6px', whiteSpace: 'nowrap' }}>
                     {label}
@@ -2020,19 +2081,8 @@ export function Detail(props: {
                   )
                 }
                 if (row.kind === 'message') {
-                  const role = row.message.nodeId ? nodeLabel(row.message.nodeId) : 'main'
-                  return (
-                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
-                      {rolePill(role)}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <AgentMessageCard
-                          message={row.message}
-                          onReply={replyToMessage}
-                          onMarkRead={(ids) => void markMessagesRead(ids)}
-                        />
-                      </div>
-                    </div>
-                  )
+                  // #131：过程记录只从活动 + 执行记录构建（buildTaskTrace messages=[]），不对用户重放 inbox 留言。
+                  return null
                 }
                 if (row.kind === 'interaction' || row.kind === 'event') {
                   const role = row.nodeId
@@ -2320,11 +2370,7 @@ export function Detail(props: {
                           rows={2}
                           placeholder={`回复「${nodeLabel(r.nodeId)}」第 ${r.round} 轮…`}
                           onChange={(e) => setNodeReplyText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return
-                            e.preventDefault()
-                            void sendNodeReply()
-                          }}
+                          {...nodeReplyEnter}
                           style={{ flex: 1, fontSize: 14, lineHeight: 1.55, padding: '8px 10px', borderRadius: 10, boxSizing: 'border-box', resize: 'vertical', minHeight: 48 }}
                         />
                         <button type="button" style={{ ...btn, alignSelf: 'flex-end' }} disabled={nodeReplyBusy || !nodeReplyText.trim()} onClick={() => void sendNodeReply()}>
@@ -2338,6 +2384,18 @@ export function Detail(props: {
                   </div>
                 )
               })}
+              {tracePageView.hidden > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'center', padding: '2px 0' }}>
+                  <button
+                    type="button"
+                    style={btn}
+                    title={`默认只渲染最近 ${TRACE_PAGE_SIZE} 条；更早的执行记录和轮次按需加载。`}
+                    onClick={() => setTraceLimit(tracePageView.nextLimit)}
+                  >
+                    加载更早的 {Math.min(TRACE_PAGE_SIZE, tracePageView.hidden)} 条（还剩 {tracePageView.hidden} 条）
+                  </button>
+                </div>
+              )}
               </div>
               </div>
             </section>
@@ -2382,8 +2440,13 @@ export function Detail(props: {
             </Section>
 
             <Section title="流转" collapsible>
-              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', fontSize: 12 }}>
-                {previewStep && (
+              <div
+                data-focus={userApproval ? (releaseApproval ? 'release-approval' : 'acceptance') : undefined}
+                id={userApproval ? (releaseApproval ? 'focus-release-approval' : 'focus-acceptance') : undefined}
+                tabIndex={userApproval ? -1 : undefined}
+                style={{ display: 'flex', gap: 4, flexWrap: 'wrap', fontSize: 12, outline: 'none' }}
+              >
+                {previewStep && !noPreviewDeclared && (
                   <button type="button" style={moveBtn} onClick={() => void deployPreview()}>
                     部署当前分支预览
                   </button>
@@ -2529,7 +2592,7 @@ export function Detail(props: {
                 </div>
               )}
               {ticket.release?.plan && (
-                <div style={{ marginTop: 8, padding: 8, border: '1px solid var(--af-border-soft)', borderRadius: 8, fontSize: 11, lineHeight: 1.6 }}>
+                <div data-focus="release-record" id="focus-release-record" tabIndex={-1} style={{ marginTop: 8, padding: 8, border: '1px solid var(--af-border-soft)', borderRadius: 8, fontSize: 11, lineHeight: 1.6, outline: 'none' }}>
                   <div style={{ fontWeight: 600 }}>
                     正式发布计划 · {ticket.release.plan.commit.slice(0, 12)}
                     {ticket.release.approval && ` · ${ticket.release.approval.decision === 'approved' ? '用户已批准' : '用户已拒绝'}`}
@@ -2604,7 +2667,16 @@ export function Detail(props: {
               )}
               {(ticket.env?.preview || ticket.functionalTest || ticket.acceptance) && (
                 <div style={{ marginTop: 6, fontSize: 11, opacity: 0.75, lineHeight: 1.55 }}>
-                  {ticket.env?.preview && <div>当前预览：{ticket.env.preview.branch} @ {ticket.env.preview.commit.slice(0, 12)}</div>}
+                  {ticket.env?.preview && (
+                    <div>
+                      当前预览：{ticket.env.preview.branch} @{' '}
+                      {ticket.env.preview.commits
+                        ? Object.entries(ticket.env.preview.commits).map(([id, sha], index) => (
+                            <span key={id}>{index > 0 ? ' · ' : ''}{repositoryDisplayName(id, project?.repositories)} {sha.slice(0, 12)}</span>
+                          ))
+                        : ticket.env.preview.commit.slice(0, 12)}
+                    </div>
+                  )}
                   {ticket.functionalTest && (
                     <div>
                       功能测试：{ticket.functionalTest.verdict === 'pass' ? '通过' : '不通过'} @ {ticket.functionalTest.commit.slice(0, 12)}
@@ -2678,7 +2750,7 @@ export function Detail(props: {
             </Section>
 
             <Section title="测试环境" collapsible>
-              <TicketEnvSection ticket={ticket} project={project} onChanged={onChanged} />
+              <TicketEnvSection ticket={ticket} project={project} onChanged={onChanged} activities={shownActivities} />
             </Section>
 
             <Section title="合并到主仓" collapsible>
@@ -2780,7 +2852,11 @@ export function Detail(props: {
       {/* 吸底回复框：DSH 同款圆角卡片（28px 圆角 / 14px 字号 / 发丝边），统一发给创建这张票的 main。 */}
       <div style={{ flexShrink: 0, background: 'transparent', padding: '10px 2px 4px' }}>
         <div
+          data-focus="reply"
+          id="focus-reply"
+          tabIndex={-1}
           style={{
+            outline: 'none',
             borderRadius: 'var(--af-radius-panel, 28px)',
             background: 'var(--af-surface-2)',
             border: '1px solid var(--af-border-soft)',
@@ -2913,11 +2989,7 @@ export function Detail(props: {
               setReplyText(e.target.value)
               fitReply(e.target)
             }}
-            onKeyDown={(e) => {
-              if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return
-              e.preventDefault()
-              void sendReply()
-            }}
+            {...replyEnter}
             style={{ flex: 1, padding: '4px 0', fontSize: 14, lineHeight: '24px', minHeight: 32, boxSizing: 'border-box', resize: 'none', overflow: 'auto', border: 0, borderRadius: 0, outline: 0, background: 'transparent', color: 'var(--af-text)' }}
           />
           <button

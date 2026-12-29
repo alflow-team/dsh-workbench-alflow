@@ -29,7 +29,7 @@ AlFlow 工作台插件的开源版：在 [DeepSeek Harness](https://www.deepseek
 - 诊断上报
 - 收件箱上云
 
-界面里没有任何账号或跨设备入口；插件不要求登录、不收集遥测、不上报诊断。
+界面里没有账号登录或跨设备功能入口（只有「完整版」官网的说明链接，见第 3 节）；插件不要求登录、不收集遥测、不上报诊断。
 
 ## 3. 完整版与官网
 
@@ -80,6 +80,14 @@ npm ci
 npm run verify        # build + tsc --noEmit + vitest + 包自检
 npm pack              # 产出 dsh-workbench-alflow-<version>.tgz
 ```
+
+仓库里已提交构建产物 `dsh/server.js` 与 `lib/client.js`（与源码同 commit、版本一致），所以也可以直接从 Git 安装：
+
+```bash
+dsh plugin add https://github.com/alflow-team/dsh-workbench-alflow
+```
+
+改源码后请重新 `npm run build` 再提交产物。
 
 安装到 DSH：在 DSH 会话里调用 `install_local_workbench`，传入 tgz 的**绝对路径**；覆盖同包名的已装版本时传 `replace=true`。
 

@@ -188,7 +188,8 @@ describe('换流程迁移：成功路径', () => {
     expect(ticket.workflowId).toBe('req-flow')
     expect(ticket.workflowVersion).toBe('2')
     expect(ticket.workflowSteps).toEqual(reqFlow.steps)
-    expect(ticket.workflowEdges).toEqual(reqFlow.edges)
+    // #112：票的路线会重新收敛到新快照的边上（selected 是路线标记，不是模板字段）。
+    expect(ticket.workflowEdges.map(({ selected: _selected, ...edge }) => edge)).toEqual(reqFlow.edges)
     expect(ticket.workflowCompletionModes).toEqual([{ id: 'released', name: '已上线', requiresVersion: true }])
     expect(ticket.status).toBe('code-review')
     expect(ticket.needsMapping).toBe(false)
@@ -674,7 +675,8 @@ describe('换流程迁移：终态票（allowFinal）', () => {
     expect(ticket.workflowId).toBe('req-flow')
     expect(ticket.workflowVersion).toBe('2')
     expect(ticket.workflowSteps).toEqual(reqFlow.steps)
-    expect(ticket.workflowEdges).toEqual(reqFlow.edges)
+    // #112：票的路线会重新收敛到新快照的边上（selected 是路线标记，不是模板字段）。
+    expect(ticket.workflowEdges.map(({ selected: _selected, ...edge }) => edge)).toEqual(reqFlow.edges)
     expect(ticket.workflowCompletionModes).toEqual(reqFlow.completionModes)
     expect(ticket.needsMapping).toBe(false)
     expect(ticket.version).toBe(before.version + 1)

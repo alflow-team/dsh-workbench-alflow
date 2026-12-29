@@ -3,7 +3,7 @@
 // 搬自 AlFlow src/workflow-engine.ts（v7.0），去掉 drizzle/db 依赖。
 // validateWorkflow 是新写的：导入模板时强制校验入口与可达性。
 
-import type { CompletionModeDef, WorkflowDef, WorkflowEdge, WorkflowStepDef } from './types'
+import type { CompletionModeDef, Ticket, WorkflowDef, WorkflowEdge, WorkflowStepDef } from './types'
 import { KEEP_CURRENT, isSystemState } from './system-states'
 import { normalizeCompletionModes, validateCompletionModes } from './completion'
 
@@ -38,6 +38,23 @@ export function incomingEdges(nodeId: string, edges: WorkflowEdge[] | undefined)
 
 export function findStep(steps: WorkflowStepDef[] | undefined, nodeId: string): WorkflowStepDef | null {
   return (steps || []).find((s) => stepIdOf(s) === nodeId) ?? null
+}
+
+/**
+ * #106（QA r1 P2-1）：能代表节点子代理写上线记录（alflow_record_deploy）的发版节点。
+ * 只有 release-flow 的 production-deploy 和 recoveryKind === 'release-rollback' 的回滚节点；
+ * 备货 / 发布准备节点虽可调 record_merge / side_effect，但不能写 deployedAt / deployedRev。
+ * 其它流程即使有同名节点 / recoveryKind=release-rollback 也不算。
+ */
+export function isReleaseDeployNode(
+  ticket: (Pick<Ticket, 'workflowSteps'> & { workflowId?: Ticket['workflowId'] }) | undefined,
+  nodeId: string | undefined,
+): boolean {
+  if (!ticket || !nodeId || ticket.workflowId !== 'release-flow') return false
+  const step = (ticket.workflowSteps ?? []).find((s) => s.id === nodeId || s.name === nodeId || s.title === nodeId)
+  if (step?.recoveryKind === 'release-rollback') return true
+  if (step === undefined) return nodeId === 'production-deploy' || nodeId === 'release-rollback'
+  return stepIdOf(step) === 'production-deploy'
 }
 
 /** 从入口出发可达的节点集合。 */

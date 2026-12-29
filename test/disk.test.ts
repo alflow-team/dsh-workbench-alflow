@@ -89,7 +89,7 @@ describe('settings.update / scanDisk', () => {
     expect(r.totalBytes).toBeGreaterThanOrEqual(110 * 1024 * 1024)
   })
 
-  it('超阈值：每个项目一条 disk_usage；未读去重；标已读后可再提醒；调高阈值后不再生成', async () => {
+  it('超阈值：每个项目一条 main.disk_usage（pending 去重，读不隐藏）；阈值调高后条件关闭、再调低重开', async () => {
     await service.updateSettings({ diskWarnBytes: MIN_DISK_WARN_BYTES })
     const t = await newTicket('占空间的票')
     // 稀疏文件：逻辑大小 110 MiB，不真的写盘
@@ -103,24 +103,39 @@ describe('settings.update / scanDisk', () => {
     expect(first.totalBytes).toBeGreaterThanOrEqual(110 * 1024 * 1024)
     expect(first.projects).toEqual([{ projectId, bytes: first.totalBytes }])
     expect(first.created).toHaveLength(1)
-    expect(first.created[0]).toMatchObject({ type: 'disk_usage', projectId, actor: 'host', read: false })
+    expect(first.created[0]).toMatchObject({
+      type: 'disk_usage', messageType: 'main.disk_usage', recipient: 'main', status: 'pending',
+      projectId, actor: 'host', read: false,
+    })
     expect(first.created[0]!.ticketId).toBeUndefined()
     expect(first.created[0]!.detail).toMatch(/超过阈值/)
-    expect(await service.listInbox({ unreadOnly: true })).toHaveLength(1)
+    // #130：磁盘告警归 main 队列，不再进用户收件箱。
+    expect(await service.listInbox()).toEqual([])
+    expect(await service.listMainQueue()).toHaveLength(1)
 
-    // 同项目已有未读 → 不重复
+    // 同项目已有 pending → 不重复
     expect((await service.scanDisk()).created).toEqual([])
-    expect(await service.listInbox({ unreadOnly: true })).toHaveLength(1)
+    expect(await service.listMainQueue()).toHaveLength(1)
 
-    // 处理（标已读）后仍超阈值 → 再提醒一次
-    await service.markInboxRead([first.created[0]!.id])
-    expect((await service.scanDisk()).created).toHaveLength(1)
-    expect(await service.listInbox()).toHaveLength(2)
+    // main 本地记已读不隐藏 pending，也不会重复生成新提醒。
+    expect(await service.markInboxRead([first.created[0]!.id])).toMatchObject({ marked: 1 })
+    expect((await service.scanDisk()).created).toEqual([])
+    expect(await service.listMainQueue()).toHaveLength(1)
 
-    // 阈值调到 1 GiB → 不再生成
-    await service.markInboxRead('all')
+    // 阈值调到 1 GiB → 不再生成，并按条件关闭已有告警。
     await service.updateSettings({ diskWarnBytes: 1024 ** 3 })
     expect((await service.scanDisk()).created).toEqual([])
+    expect(await service.listMainQueue()).toEqual([])
+    const closed = (await service.listInbox({ recipient: 'main', scope: 'all' })).find((e) => e.id === first.created[0]!.id)
+    expect(closed).toMatchObject({ status: 'resolved', read: true })
+
+    // 再调低阈值 → 同一 fact 重开（新周期未读），不新增第二条。
+    await service.updateSettings({ diskWarnBytes: MIN_DISK_WARN_BYTES })
+    const again = await service.scanDisk()
+    expect(again.created).toHaveLength(1)
+    expect(again.created[0]!.id).toBe(first.created[0]!.id)
+    expect(again.created[0]).toMatchObject({ status: 'pending', read: false })
+    expect((await service.listMainQueue())).toHaveLength(1)
   })
 
   it('未超阈值不生成事件', async () => {

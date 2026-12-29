@@ -9,6 +9,7 @@
 // - 状态字段与看板 / 详情同源：deriveExecutionStatus / deriveRemoteExecutionStatus
 //   + roundsWithLiveness / mergeExecutionRecordRounds / collectDocLinks。
 import { randomUUID } from 'node:crypto'
+import { isUserPendingMessage } from '../domain/message-lifecycle'
 
 import type {
   ActivityType,
@@ -165,6 +166,22 @@ export interface TicketStatusInput {
   limit?: number
 }
 
+/**
+ * #90 QA r1：只读项目信息。dutybot adapter 用它读取项目已登记的 main 会话，
+ * 从而把 `main-session` item 指向项目已有的 main 会话本身（而不是新会话）。
+ * 纯读 snapshot，没有任何写入。
+ */
+export interface ProjectInfo {
+  id: string
+  name: string
+  mainSessionId: string | null
+  archived: boolean
+}
+
+export type ProjectInfoResult =
+  | { ok: true; project: ProjectInfo }
+  | { ok: false; error: NavigateError }
+
 export interface NavigateView {
   tab: 'board' | 'inbox'
   detail?: true
@@ -303,6 +320,7 @@ export const WAIT_REASON_LABEL: Record<WaitReason | 'stuck' | 'unbound', string>
   agent_died: '子代理已结束但未提交结果',
   stuck: '子代理长时间无进展',
   unbound: '子代理正在启动',
+  waiting_host: '限流熔断（等待宿主）',
 }
 
 export const ROUND_STATE_LABEL: Record<RoundState, string> = {
@@ -312,6 +330,7 @@ export const ROUND_STATE_LABEL: Record<RoundState, string> = {
   stuck: '卡住',
   unbound: '正在启动',
   interrupted: '已中断',
+  orphan: '孤儿',
   superseded: '已取代',
 }
 
@@ -706,6 +725,35 @@ export class AlflowWorkbenchService {
     }
     return resolveTicketInState(state, ref)
   }
+
+  /**
+   * 只读项目信息（#90 QA r1）：项目本身 + 已登记的 main 会话。
+   * 只读 snapshot，不写 AlFlow 数据，也不改任何项目 / 任务状态。
+   */
+  async projectInfo(projectId: string): Promise<ProjectInfoResult> {
+    try {
+      const { state } = await this.deps.snapshot()
+      const resolved = resolveProjectInState(state, projectId)
+      if (!resolved.ok) return resolved
+      return {
+        ok: true,
+        project: {
+          id: resolved.project.id,
+          name: resolved.project.name,
+          mainSessionId: resolved.project.mainSessionId ?? null,
+          archived: resolved.project.archived === true,
+        },
+      }
+    } catch (error) {
+      return { ok: false, error: internalError(error) }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 只读状态查询（#15 页面操作契约）。本服务**没有任何写入口**：宿主写桥已在
+  // #90 安全审查 r2 整体拆除，`alflow_ui_navigate` 仍然拒绝所有写 action
+  // (`forbidden`)。写操作走既有 alflow_* 工具层，由工具层校验会话归属。
+  // -------------------------------------------------------------------------
 
   async ticketStatus(input: TicketStatusInput = {}): Promise<TicketStatusResult> {
     try {
@@ -1125,7 +1173,7 @@ export class AlflowWorkbenchService {
   ): Promise<TicketStatus> {
     const rounds = this.ticketRounds(ticket, state, localDeviceId)
     const activities = state.activities.filter((activity) => activity.ticketId === ticket.id)
-    const unreadInbox = (state.inbox ?? []).filter((event) => event.ticketId === ticket.id && !event.read)
+    const unreadInbox = (state.inbox ?? []).filter((event) => event.ticketId === ticket.id && isUserPendingMessage(event) && !event.read)
     const children = state.tickets.filter((child) => child.parentId === ticket.id)
 
     const latestForEvents = rounds

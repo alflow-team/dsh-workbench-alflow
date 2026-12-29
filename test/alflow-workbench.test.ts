@@ -207,9 +207,10 @@ describe('ticketStatus 单票快照', () => {
       },
     })
     const inbox: InboxEvent[] = [
-      { id: 'e1', type: 'agent_message', ticketId: 'ts-wait', actor: 'agent', detail: '请你确认方案 docs/plan.md', createdAt: 2200, read: false, kind: 'feedback', title: '请确认方案' },
-      { id: 'e2', type: 'user_action_required', ticketId: 'ts-wait', actor: 'host', detail: '等待用户决策：选 A 还是 B？', createdAt: 2201, read: false },
-      { id: 'e3', type: 'agent_message', ticketId: 'ts-wait', actor: 'agent', detail: '已读进度', createdAt: 2202, read: true, kind: 'info' },
+      // #130：只有 canonical user pending 计入 needsYou；旧格式记录不自动成为用户待办。
+      { id: 'e1', type: 'agent_message', messageType: 'user.review', recipient: 'user', status: 'pending', factKey: 'f1', ticketId: 'ts-wait', actor: 'agent', detail: '请你确认方案 docs/plan.md', createdAt: 2200, read: false, kind: 'feedback', title: '请确认方案' },
+      { id: 'e2', type: 'user_action_required', messageType: 'user.question', recipient: 'user', status: 'pending', factKey: 'f2', ticketId: 'ts-wait', actor: 'host', detail: '等待用户决策：选 A 还是 B？', createdAt: 2201, read: false },
+      { id: 'e3', type: 'agent_message', messageType: 'log.progress', recipient: 'log', status: 'resolved', factKey: 'f3', ticketId: 'ts-wait', actor: 'agent', detail: '已读进度', createdAt: 2202, read: true, kind: 'info' },
     ]
     const service = makeService(makeStore({ tickets: [ticket], inbox }))
     const result = await service.ticketStatus({ ticket: '#16' })

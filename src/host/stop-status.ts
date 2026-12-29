@@ -8,6 +8,7 @@
 import type { InboxEvent, Ticket, TicketExecutionKind } from '../domain/types'
 import type { NodeRoundView } from './rounds'
 import { stepIdOf } from '../domain/workflow'
+import { isRenderableUserTodo } from '../domain/user-message'
 import { childBucket, parentDeliveryBadge } from '../domain/subtask'
 import { deriveRoundOutcome, lastGoal, lastTurnEnd, stuckReasonOf, type RoundEvent } from './round-outcome'
 import { sessionFinished } from './settlement'
@@ -25,6 +26,8 @@ export interface StopStatus {
   canContinue: boolean
   feedbackInboxId?: string
   feedbackTitle?: string
+  /** #131：用户待办的 action.target.focus，详情状态条「去处理」直达对应区块。 */
+  feedbackFocus?: string
 }
 
 export const STOP_STATUS_LABEL: Record<StopStatusKind, string> = {
@@ -35,6 +38,11 @@ export const STOP_STATUS_LABEL: Record<StopStatusKind, string> = {
 }
 
 const USER_INPUT_TOOLS = new Set(['request_user_input', 'ask_user', 'alflow_ask_user'])
+
+function userFactFocus(event: { action?: { target?: { focus?: unknown } } }): string | undefined {
+  const target = event.action?.target
+  return typeof target?.focus === 'string' && target.focus ? target.focus : undefined
+}
 
 export interface PendingPlatformUserWait {
   kind: 'user_input' | 'plan'
@@ -113,27 +121,25 @@ export function classifyStopStatus(input: {
       }
     : { nodeId: ticket.status }
 
-  // 1) 待用户反馈（纯硬信号）
-  // 只认当前节点 / 当前轮次的留言。旧节点的未读留言不能一直顶在新任务上：
-  // #87 的 req-review 留言在任务已经走到 ui-design 后仍会让详情显示「待用户反馈」。
-  const feedbackNode = ref?.nodeId ?? ticket.status
-  const feedbackMsg = unreadInbox
-    .filter((e) => !e.read && e.type === 'agent_message' && (e.kind === 'feedback' || e.kind === 'review'))
-    // 有未结束轮次时，只认当前节点 / 当前轮次开始之后的留言；
-    // 没有未结束轮次时（例如已经走到 merge / user-acceptance），main 的留言可能就是
-    // 这张票当前需要用户处理的事项，不能因为 nodeId 不是当前 status 就丢掉。
-    .filter((e) => !ref || !e.nodeId || e.nodeId === feedbackNode)
-    .filter((e) => !ref || e.createdAt >= (ref.startedAt ?? 0))
-    .sort((a, b) => b.createdAt - a.createdAt)[0]
-  if (feedbackMsg) {
+  // 1) 待用户反馈（纯硬信号；#131 只认用户侧事实）
+  // 只认 canonical user pending 待办（#130 过滤后）：main-only 留言、result 活动、子代理中间 questions
+  // 都不再让用户详情显示“待用户反馈”。不读 legacy type/kind/actor。
+  const factTime = (e: InboxEvent) => (e as InboxEvent & { updatedAt?: number }).updatedAt ?? e.createdAt
+  // 复用 #131 统一准入（ticket/project 需完整 target + focus，external 仅 http(s)），与客户端徽标/收件箱同源。
+  const userFact = unreadInbox
+    .filter((e) => isRenderableUserTodo(e))
+    .sort((a, b) => factTime(b) - factTime(a))[0]
+  if (userFact) {
     return {
       kind: 'waiting_feedback',
       label: STOP_STATUS_LABEL.waiting_feedback,
-      detail: feedbackMsg.title || feedbackMsg.detail.slice(0, 120) || 'Agent 等待你的反馈',
+      // A-7：状态条只保留状态 + 去处理入口，不重复 whatUserMustDo/detail 正文。
+      detail: '有需要你处理的待办',
       ...targetMeta,
       canContinue: !!ref,
-      feedbackInboxId: feedbackMsg.id,
-      feedbackTitle: feedbackMsg.title || '留言',
+      feedbackInboxId: userFact.id,
+      feedbackTitle: userFact.title || '待办',
+      ...(userFactFocus(userFact) ? { feedbackFocus: userFactFocus(userFact) } : {}),
     }
   }
   const userReplied = !!ref?.userRepliedAt && (!ref.startedAt || ref.userRepliedAt >= ref.startedAt)
@@ -141,29 +147,18 @@ export function classifyStopStatus(input: {
     const pendingQuestion = ticket.openQuestions
       ?.filter((question) => !question.resolvedAt && !question.repliedAt)
       .find((question) => !question.nodeId || question.nodeId === (ref?.nodeId ?? ticket.status))
-    const userAction = unreadInbox
-      .filter((event) => !event.read && event.type === 'user_action_required')
-      .sort((left, right) => right.createdAt - left.createdAt)[0]
     return {
       kind: 'waiting_feedback',
       label: STOP_STATUS_LABEL.waiting_feedback,
-      detail: pendingQuestion?.question.slice(0, 160)
-        ?? userAction?.detail.replace(/^等待用户决策[：:]\s*/, '').slice(0, 160)
-        ?? '任务正在等待你的确认或回复',
+      detail: '任务正在等待你的确认或回复',
       ...targetMeta,
       canContinue: !!ref,
+      ...(pendingQuestion ? { feedbackTitle: pendingQuestion.question.slice(0, 80) } : {}),
     }
   }
   const outcome = events ? deriveRoundOutcome(events) : undefined
-  if (outcome?.status === 'blocked' && outcome.questions?.length && !userReplied) {
-    return {
-      kind: 'waiting_feedback',
-      label: STOP_STATUS_LABEL.waiting_feedback,
-      detail: outcome.questions[0]!.slice(0, 160),
-      ...targetMeta,
-      canContinue: !!ref,
-    }
-  }
+  // #131：子代理 ALFLOW_RESULT.questions / send_message 中间提问归 main 队列，不推导用户等待。
+  // 平台原生用户输入等待仍然保留（真实前端阻塞）。
   const platformWait = pendingPlatformUserWait(events)
   if (platformWait && ref && ref.live !== true) {
     return {

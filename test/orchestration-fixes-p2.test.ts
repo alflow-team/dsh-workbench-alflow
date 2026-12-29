@@ -222,27 +222,27 @@ describe('P2-13 预览 commit 滞后可见', () => {
     })
     const reusedFresh = await service.deployPreview(ticket.id, { actor: 'main' })
     expect(reusedFresh.reused).toBe(true)
-    expect(reusedFresh.stale).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head0, stale: false })
+    expect(reusedFresh.stale).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head0, stale: false, staleRepositories: [] })
     const fresh = await tools.registered.get('alflow_env_status')!.execute({ ticketId: ticket.id }, exec())
-    expect(fresh.preview).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head0, stale: false })
+    expect(fresh.preview).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head0, stale: false, staleRepositories: [] })
     // HEAD 前进 1 个提交。
     await writeFile(join(checkout, 'new.txt'), 'new\n')
     await git(checkout, ['add', '.'])
     await git(checkout, ['commit', '-qm', 'feat: after preview'])
     const head1 = await git(checkout, ['rev-parse', 'HEAD'])
     const stale = await tools.registered.get('alflow_env_status')!.execute({ ticketId: ticket.id }, exec())
-    expect(stale.preview).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head1, stale: true })
+    expect(stale.preview).toEqual({ runId: 'run-1', previewCommit: head0, headCommit: head1, stale: true, staleRepositories: ['primary'] })
     // 显式 deploy_preview 才重建到新 HEAD；重建后 stale 消失。
     const rebuilt = await service.deployPreview(ticket.id, { actor: 'main' })
     expect(rebuilt.reused).toBe(false)
     expect(rebuilt.waiting).toBe(false)
     const after = await tools.registered.get('alflow_env_status')!.execute({ ticketId: ticket.id }, exec())
-    expect(after.preview).toEqual({ runId: expect.any(String), previewCommit: head1, headCommit: head1, stale: false })
+    expect(after.preview).toEqual({ runId: expect.any(String), previewCommit: head1, headCommit: head1, stale: false, staleRepositories: [] })
   })
 })
 
 describe('P2-14 收件箱留言合并', () => {
-  it('AC-14-1 同票同 kind 同节点 30 分钟内 3 次 notify_user（节点子代理）→ 收件箱 1 条、mergedCount=3、正文为第 3 条；不同 kind 各 1 条；main 留言不合并', async () => {
+  it('AC-14-1（#130）：节点 3 次 review 留言按事实合并进 main.child_question（mergedCount=3、正文为第 3 条）；info 只留 log、逐条不合并', async () => {
     const ticket = await service.createTicket({ projectId, title: '留言合并', creatorSessionId: 'main-1' })
     await store.update((state) => {
       state.obligations = []
@@ -252,32 +252,41 @@ describe('P2-14 收件箱留言合并', () => {
     const tools = new FakeTools()
     registerAlflowTools(tools, service, new Set(['main-1']))
     const notify = tools.registered.get('alflow_notify_user')!
-    const r1 = await notify.execute({ ticketId: ticket.id, title: '评审进行中', message: '第一条', kind: 'info' }, exec('pm-session'))
-    expect(r1.merged).toBe(false)
+    const nodeReview = (title: string, message: string) => ({
+      ticketId: ticket.id, title, message, kind: 'review',
+      whatUserMustDo: '查看评审结论并回复', action: { label: '回复', target: { focus: 'reply' } },
+    })
+    const r1 = await notify.execute(nodeReview('评审进行中', '第一条'), exec('pm-session'))
+    expect(r1.inbox).toMatchObject({ messageType: 'main.child_question', recipient: 'main', status: 'pending' })
     clock.t += 5 * 60_000
-    const r2 = await notify.execute({ ticketId: ticket.id, title: '评审快好了', message: '第二条', kind: 'info' }, exec('pm-session'))
-    expect(r2.merged).toBe(true)
+    const r2 = await notify.execute(nodeReview('评审快好了', '第二条'), exec('pm-session'))
     expect(r2.inbox.id).toBe(r1.inbox.id)
     clock.t += 10 * 60_000
-    const r3 = await notify.execute({ ticketId: ticket.id, title: '评审完成', message: '第三条', kind: 'info' }, exec('pm-session'))
-    expect(r3.merged).toBe(true)
-    const inbox = (await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.type === 'agent_message')
-    expect(inbox).toHaveLength(1)
-    expect(inbox[0]).toMatchObject({ mergedCount: 3, title: '评审完成' })
-    expect(inbox[0]!.detail.startsWith('第三条')).toBe(true)
-    expect(inbox[0]!.detail).toContain('上一条：评审快好了')
-    // 不同 kind 不合并。
-    const other = await notify.execute({ ticketId: ticket.id, title: '请确认方向', message: '另一类', kind: 'feedback' }, exec('pm-session'))
-    expect(other.merged).toBe(false)
-    expect((await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.type === 'agent_message')).toHaveLength(2)
-    // main 的留言不合并（有意里程碑）。
-    await notify.execute({ ticketId: ticket.id, title: 'main 1', message: 'm', kind: 'info' }, exec('main-1'))
-    const main2 = await notify.execute({ ticketId: ticket.id, title: 'main 2', message: 'm2', kind: 'info' }, exec('main-1'))
-    expect(main2.merged).toBe(false)
-    expect((await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.type === 'agent_message')).toHaveLength(4)
-    // 超过 30 分钟窗口：新留言。
-    clock.t += 31 * 60_000
-    const late = await notify.execute({ ticketId: ticket.id, title: '很久以后', message: '第四条', kind: 'info' }, exec('pm-session'))
-    expect(late.merged).toBe(false)
+    const r3 = await notify.execute(nodeReview('评审完成', '第三条'), exec('pm-session'))
+    expect(r3.inbox.id).toBe(r1.inbox.id)
+    const queue = (await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.messageType === 'main.child_question')
+    expect(queue).toHaveLength(1)
+    expect(queue[0]).toMatchObject({ mergedCount: 3, revision: 3, title: '评审完成', recipient: 'main' })
+    expect(queue[0]!.detail).toContain('第三条')
+    expect(queue[0]!.detail).not.toContain('上一条')
+    // #130：节点子代理的 review/feedback 都统一进 main.child_question（kind 只作 legacy 兼容标记），同事实继续合并。
+    const other = await notify.execute({
+      ticketId: ticket.id, title: '请确认方向', message: '另一类', kind: 'feedback',
+      whatUserMustDo: '确认方向', action: { label: '去确认', target: { focus: 'confirm' } },
+    }, exec('pm-session'))
+    expect(other.inbox.messageType).toBe('main.child_question')
+    const queueAfter = (await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.messageType === 'main.child_question')
+    expect(queueAfter).toHaveLength(1)
+    expect(queueAfter[0]).toMatchObject({ mergedCount: 4 })
+    // info 只留 log.progress：逐条留痕，不合并、不进用户收件箱/main 队列。
+    const infoArgs = (title: string, message: string) => ({ ticketId: ticket.id, title, message, kind: 'info' })
+    await notify.execute(infoArgs('进展一', 'm1'), exec('pm-session'))
+    await notify.execute(infoArgs('进展二', 'm2'), exec('pm-session'))
+    await notify.execute(infoArgs('main 1', 'm3'), exec('main-1'))
+    const logs = (await service.read()).state.inbox!.filter((e) => e.ticketId === ticket.id && e.messageType === 'log.progress')
+    expect(logs).toHaveLength(3)
+    expect(logs.every((e) => e.recipient === 'log' && e.status === 'resolved')).toBe(true)
+    expect(await service.listInbox()).toEqual([])
+    expect(await service.listMainQueue({ ticketId: ticket.id })).toHaveLength(1)
   })
 })

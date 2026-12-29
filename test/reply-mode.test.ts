@@ -495,7 +495,7 @@ describe('ticket-session：任务级回复与模式', () => {
       ptcHost,
     )
     const ptcExec = { parent: { tool: 'run_code' }, signal: new AbortController().signal }
-    const created = await reg.get('alflow_create_ticket')!.execute({ projectId: p2.id, title: 'PTC 建票' }, ptcExec)
+    const created = await reg.get('alflow_create_ticket')!.execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: p2.id, title: 'PTC 建票' }, ptcExec)
     expect(created.ok).toBe(true)
     expect(created.ticket.creatorSessionId).toBe('main-real-creator')
     expect(created.ticket.sessionId).toBe('main-real-creator')
@@ -667,7 +667,7 @@ describe('alflow_* 工具：回复任务与执行模式', () => {
       expect(sent[0]).toContain('[AlFlow 用户回复]')
       expect(sent[0]).toContain('任务：#1「登录页」')
       expect(sent[0]).toContain('先做扫码')
-      const created = (await registered.get('alflow_create_ticket')!.execute({ projectId: project.id, title: '工具建的票' }, exec)) as {
+      const created = (await registered.get('alflow_create_ticket')!.execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: project.id, title: '工具建的票' }, exec)) as {
         ok: boolean
         ticket?: { creatorSessionId?: string }
       }

@@ -528,4 +528,5 @@ describe('host 路由', () => {
     const reloaded = (afterRestart.body.state as { tickets: Array<{ id: string; nodeHistory?: unknown[] }> }).tickets.find((t) => t.id === ticketId)!
     expect(reloaded.nodeHistory).toHaveLength(1)
   })
+
 })

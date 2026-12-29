@@ -5,6 +5,7 @@
 // 3) turn/end 的 reason；
 // 4) 都没有 → unknown，交给 main/用户决定。
 import { parseAlflowResult, textOfContent, type ParsedResult } from '../domain/result-parse'
+import { isRateLimitSignal, rateLimitSignalOf } from '../domain/rate-limit'
 import { addUsage } from '../domain/usage'
 import type { RoundUsage } from '../domain/types'
 
@@ -29,6 +30,8 @@ export interface RoundOutcome {
   hasSentinel?: boolean
   /** 找到了早期轮次的 sentinel，但因为 goal 还没完成 / 已被新 turn 超越而没有采用。 */
   earlySentinel?: boolean
+  /** #80：本轮结束的结构化信号（turn/end reason.error 或 llm/retry failure）表明是 429 / 限流。 */
+  rateLimit?: boolean
 }
 
 export interface RoundEvent {
@@ -170,19 +173,69 @@ export function lastGoal(events: RoundEvent[] | undefined): { phase: string; ope
   return out
 }
 
-/** 最后一次 turn/end 的 reason / error。 */
-export function lastTurnEnd(events: RoundEvent[] | undefined): { kind?: string; error?: string; turn?: number } | undefined {
-  let out: { kind?: string; error?: string; turn?: number } | undefined
+/** 最后一次 turn/end 的 reason / error（含结构化 code / status，供 #80 限流识别）。 */
+export function lastTurnEnd(events: RoundEvent[] | undefined): {
+  kind?: string
+  error?: string
+  turn?: number
+  code?: string | number
+  status?: number
+  statusCode?: number
+} | undefined {
+  let out: {
+    kind?: string
+    error?: string
+    turn?: number
+    code?: string | number
+    status?: number
+    statusCode?: number
+  } | undefined
   for (const e of events ?? []) {
     if (e.type !== 'turn/end') continue
-    const d = e.data as { turn?: unknown; reason?: { kind?: unknown; error?: { message?: unknown } } } | undefined
+    const d = e.data as {
+      turn?: unknown
+      reason?: { kind?: unknown; error?: { message?: unknown; code?: unknown; status?: unknown; statusCode?: unknown } }
+    } | undefined
+    const err = d?.reason?.error
     out = {
       ...(typeof d?.reason?.kind === 'string' ? { kind: d.reason.kind } : {}),
-      ...(typeof d?.reason?.error?.message === 'string' ? { error: d.reason.error.message } : {}),
+      ...(typeof err?.message === 'string' ? { error: err.message } : {}),
       ...(typeof d?.turn === 'number' ? { turn: d.turn } : {}),
+      ...(typeof err?.code === 'string' || typeof err?.code === 'number' ? { code: err.code } : {}),
+      ...(typeof err?.status === 'number' ? { status: err.status } : {}),
+      ...(typeof err?.statusCode === 'number' ? { statusCode: err.statusCode } : {}),
     }
   }
   return out
+}
+
+/**
+ * #80：从原始事件读**结构化**限流信号（不扫 assistant 文本）。
+ * - 最后一条 turn/end 的 reason.error：真实样本 2026-12-28 `{ code: 'RATE_LIMIT', status: 429, message: '429: {...}' }`；
+ * - 最后一次 turn/start 之后、turn/end 之前的 llm/retry / llm/error 事件的 failure / error 字段。
+ */
+export function isRateLimitedRound(events: RoundEvent[] | undefined): boolean {
+  const list = events ?? []
+  let lastTurnEnd = -1
+  let lastTurnStart = -1
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]?.type === 'turn/end') lastTurnEnd = i
+    if (list[i]?.type === 'turn/start') lastTurnStart = i
+  }
+  if (lastTurnEnd >= 0) {
+    const d = list[lastTurnEnd]!.data as { reason?: { kind?: unknown; error?: unknown } } | undefined
+    if (d?.reason?.kind === 'error' && isRateLimitSignal(rateLimitSignalOf(d.reason.error))) return true
+  }
+  // 平台重试事件：shape 为 { retryId, retry, failure: { message, code: 'RATE_LIMIT', status: 429 } }。
+  // 审查 r4 N3（Minor，不阻塞）未收窄：本轮曾出现 429 重试即判限流，方向偏保守；否则「429 重试后模型继续产出但
+  // 没写 sentinel」的轮次会退回 unknown → 缺结果 → 立即可用 recover（重新打开 429 空转面）。
+  for (let i = list.length - 1; i > lastTurnStart; i--) {
+    const e = list[i]!
+    if (e.type !== 'llm/retry' && e.type !== 'llm/error') continue
+    const d = e.data as { failure?: unknown; error?: unknown } | undefined
+    if (isRateLimitSignal(rateLimitSignalOf(d?.failure ?? d?.error))) return true
+  }
+  return false
 }
 
 /**
@@ -261,6 +314,7 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
   const goal = lastGoal(events)
   const turn = lastTurnEnd(events)
   const lastText = lastAssistantText(events) || fallbackText?.trim() || ''
+  const rateLimited = isRateLimitedRound(events)
   const { parsed, hasSentinel, fromCurrentTurn } = resultFromEvents(events, fallbackText)
   // 早期轮次的 sentinel 只是中间产出：只有 goal 已经 complete 时才能当最终结果；
   // 否则新 turn 已经开始，必须按 goal / turn 重新判断，不能把「做到一半」结算成完成。
@@ -283,6 +337,7 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
       ...(goal ? { goalPhase: goal.phase } : {}),
       ...(turn?.kind ? { turnEndReason: turn.kind } : {}),
       ...(conflict ? { conflict: true } : {}),
+      ...(rateLimited && parsed.status !== 'completed' ? { rateLimit: true } : {}),
       hasSentinel,
       ...(earlySentinel ? { earlySentinel: true } : {}),
     }
@@ -296,6 +351,23 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
         source: 'goal',
         goalPhase: goal.phase,
         ...(turn?.kind ? { turnEndReason: turn.kind } : {}),
+        hasSentinel,
+        ...(earlySentinel ? { earlySentinel: true } : {}),
+      }
+    }
+    // #80 审查 r4/r5 B1：goal 未完成（blocked / active / paused / failed）+ 结构化 429 时，本轮的真实结论是
+    // 「被限流打死」。必须在 goal 分支之前归一为 failed+rateLimit —— 否则 goal blocked / turn completed + goal active
+    // 会产出 blocked 走缺结果路径（user_action_required + 立即可用的 recover），429 退避与 3 次熔断在 goal 模式票上失效。
+    if (rateLimited) {
+      return {
+        status: 'failed',
+        summary: turn?.error ? `执行出错：${turn.error}` : lastText || '子代理本轮因账号限流（429）未产出结果。',
+        source: 'turn',
+        ...(goal.phase ? { goalPhase: goal.phase } : {}),
+        ...(turn?.kind ? { turnEndReason: turn.kind } : {}),
+        ...(turn?.error ? { error: turn.error } : {}),
+        ...(isRuntimeTurnEnd(turn) ? { runtimeInterrupted: true } : {}),
+        rateLimit: true,
         hasSentinel,
         ...(earlySentinel ? { earlySentinel: true } : {}),
       }
@@ -333,6 +405,7 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
       ...(turn.kind ? { turnEndReason: turn.kind } : {}),
       ...(turn.error ? { error: turn.error } : {}),
       ...(runtimeInterrupted ? { runtimeInterrupted: true } : {}),
+      ...(rateLimited ? { rateLimit: true } : {}),
       hasSentinel,
       ...(earlySentinel ? { earlySentinel: true } : {}),
     }
@@ -345,6 +418,9 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
       source: 'turn',
       turnEndReason: turn.kind,
       runtimeInterrupted: true,
+      // #80 审查 r2 M1：会话释放 / aborted 也可能是 429 打死的；结构化信号不能在这里丢掉，
+      // 由 settlement 先按限流退避 / 熔断（不直接 auto-resume 重派）。
+      ...(rateLimited ? { rateLimit: true } : {}),
       hasSentinel,
       ...(earlySentinel ? { earlySentinel: true } : {}),
     }
@@ -357,6 +433,25 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
       source: 'turn',
       goalPhase: goal.phase,
       turnEndReason: turn.kind,
+      ...(rateLimited ? { rateLimit: true } : {}),
+      hasSentinel,
+      ...(earlySentinel ? { earlySentinel: true } : {}),
+    }
+  }
+
+  if (rateLimited) {
+    // #80 审查 r2 M1：turn/start + llm/retry(429) + turn/end(completed) 且没有 goal / sentinel 时，
+    // 本轮的唯一结论就是「被限流打死」——按 failed 结算，进入独立退避 / 熔断，不能停在 unknown
+    // 再走缺结果提醒（那样会立即生成可用的 recover 重派）。
+    const interrupted = isRuntimeTurnEnd(turn)
+    return {
+      status: 'failed',
+      summary: turn?.error ? `执行出错：${turn.error}` : lastText || '子代理本轮因账号限流（429）未产出结果。',
+      source: 'turn',
+      ...(turn?.kind ? { turnEndReason: turn.kind } : {}),
+      ...(turn?.error ? { error: turn.error } : {}),
+      ...(interrupted ? { runtimeInterrupted: true } : {}),
+      rateLimit: true,
       hasSentinel,
       ...(earlySentinel ? { earlySentinel: true } : {}),
     }

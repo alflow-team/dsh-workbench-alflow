@@ -36,6 +36,62 @@ export function normalizeEnvReconcileMode(value: unknown): 'report' | 'reclaim' 
   return value === 'report' || value === 'reclaim' ? value : undefined
 }
 
+// ── #55 流程推进不依赖编排会话在线 ──
+
+/** R1-2：等待中的事项归谁处理。user = 只有用户本人能拍板；orchestration = 编排会话能决定。 */
+export type DecisionKind = 'user' | 'orchestration'
+
+/** R2：替代证据放行策略。ask = 等待编排决定（默认）；accept = 把「替代证据 pass」视同当前功能测试。 */
+export type AlternativeEvidencePolicy = 'ask' | 'accept'
+
+export interface ProjectEvidencePolicy {
+  alternativeEvidence: AlternativeEvidencePolicy
+}
+
+/**
+ * R3-2：票的编排会话不可达 / 缺失标记。
+ * no_session = 票无 sessionId 且项目无 main；session_gone = 候选会话连续不可达 ≥ 阈值。
+ */
+export interface OrchestratorOrphanMark {
+  since: number
+  reason: 'no_session' | 'session_gone'
+  sessionId?: string
+  probedAt: number
+}
+
+/** R3-2：候选会话连续不可达多久标孤儿（默认 10 分钟，与 STALE_RUNNING_EXPIRE_MS 同量级）。 */
+export const ORCHESTRATOR_ORPHAN_AFTER_MS = 10 * 60_000
+/** R3-1：resolveAgent 冷恢复探测的缓存窗口（默认 60 秒），避免每 5 秒冷恢复风暴。 */
+export const ORCHESTRATOR_PROBE_INTERVAL_MS = 60_000
+/** R4-2：dispatch / recover / advance 排队多久写一条告警（默认 10 分钟）。 */
+export const DISPATCH_QUEUE_ALERT_AFTER_MS = 10 * 60_000
+
+function normalizeDurationMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value)
+    && value >= MIN_UNBOUND_ROUND_EXPIRE_MS && value <= MAX_UNBOUND_ROUND_EXPIRE_MS
+    ? value
+    : undefined
+}
+
+export function normalizeOrchestratorOrphanAfterMs(value: unknown): number | undefined {
+  return normalizeDurationMs(value)
+}
+
+export function normalizeOrchestratorProbeIntervalMs(value: unknown): number | undefined {
+  return normalizeDurationMs(value)
+}
+
+export function normalizeDispatchQueueAlertAfterMs(value: unknown): number | undefined {
+  return normalizeDurationMs(value)
+}
+
+/** #112 R2：autoDispatch=false 的 held 工作项多久后由宿主自动放行（默认 10 分钟）。 */
+export const HELD_RELEASE_MS = 10 * 60_000
+
+export function normalizeHeldReleaseMs(value: unknown): number | undefined {
+  return normalizeDurationMs(value)
+}
+
 /** 字节数 → 人类可读（1024 进制，最多 1 位小数）。host 与 client 共用，纯函数。 */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '-'
@@ -83,6 +139,11 @@ export interface WorkflowStepDef {
   approvalKind?: 'acceptance' | 'release'
   /** 离开节点前必须存在当前分支 commit 的真实预览运行。 */
   requiresPreview?: boolean
+  /**
+   * #55 R2-1：节点级替代证据策略；只对 requiresPreview / evidence='qa' 的节点有意义。
+   * true = 接受（把 commit=HEAD 的替代证据 pass 视同当前功能测试）；false = 明确不接受（覆盖项目级 accept）；缺省 = 跟随项目。
+   */
+  acceptAlternativeEvidence?: boolean
   /**
    * 进入该节点前必须先有可用的普通测试环境（端口 / 库 / 设备）。
    * 缺省 false：只有 requiresPreview / requiresEnv 的节点才会被环境等待 / 失败阻塞，也只有它们会自动申请环境。
@@ -170,6 +231,26 @@ export interface WorkflowEdge {
   kind?: 'forward' | 'reject'
   /** 给 LLM 看的正向判定说明；host 只校验边是否存在。 */
   rules?: string
+  /**
+   * #112 R0：按票路线收敛后标记的「路线边」。运行时的自动推进只走 selected 正向边；
+   * 它是票快照上的可逆标记（改路线时重算），不是删除边；reject 边永不标记。
+   */
+  selected?: boolean
+}
+
+/**
+ * #112 R0：建票时确定的路线。运行时正向流转永远只有唯一去向，改路线只能显式改（改完重新收敛边）。
+ */
+export interface TicketRoute {
+  /** 是否经过 ui-design。 */
+  uiDesign: boolean
+  /** 开发走哪边：backend = 只走 dev-backend；frontend = 只走 dev-frontend；fullstack = 前端 + 后端都走（顺序）。 */
+  devKind: 'backend' | 'frontend' | 'fullstack'
+  /** 路线来源：create = 建票时给出；inferred = 建票未给 / 对账补全（存量票）；changed = alflow_set_ticket_route 改过。 */
+  source: 'create' | 'inferred' | 'changed'
+  /** 最近一次改路线 / 推断路线的理由（source=inferred/changed 时有）。 */
+  reason?: string
+  changedAt?: number
 }
 
 /**
@@ -215,6 +296,8 @@ export interface MainLease {
   acquiredAt: number
   heartbeatAt: number
   ttlMs: number
+  /** #86 S8：force 接管理由（≤500 字，服务端校验并持久化；同主续期保留）。 */
+  forceReason?: string
 }
 
 /** 流程类别（显式标记）：目前只有 'release' = 发版流程。 */
@@ -253,11 +336,19 @@ export interface Project {
    */
   mainLease?: MainLease
   mainSessionId?: string
+  /**
+   * #114：同一对话在宿主会话恢复 / 续接后出现过的新旧会话 id（例如 rewind 子会话继承父会话身份）。
+   * 只用于把「同一对话」的新旧 id 认作同一个 main（幂等确认 / 对齐），不是第二个 main。
+   * 本机字段，不随项目同步；换 main（换对话）时清空。
+   */
+  mainSessionAliases?: string[]
   setupCommands?: string[]
   /** M13 测试环境模板：端口池 / 服务 / 库 / 设备 / 线上（01 §20）。 */
   envTemplate?: EnvTemplate
   /** 项目交付配置：项目类型、部署目标、构建信息。agent 可通过工具读写。 */
   delivery?: ProjectDeliveryConfig
+  /** #55 R2-1：项目级替代证据策略；缺省 = ask（保持既有行为）。 */
+  evidencePolicy?: ProjectEvidencePolicy
   createdAt: number
   archived: boolean
 }
@@ -473,6 +564,7 @@ export type RoundState =
   | 'stuck'
   | 'unbound'
   | 'interrupted'
+  | 'orphan'
   | 'superseded'
   | 'settled'
 
@@ -534,6 +626,11 @@ export interface NodeSessionRef {
   userRepliedAt?: number
   /** M31：host 判定这一轮是「会话已死 / 跑到一半 / 结束没结果」并接管续跑的时间。 */
   interruptedAt?: number
+  /**
+   * #80 审查 r4 N1 / r5 B1：本轮已计过一次 429 限流 strike 的时间（本机字段，不随同步）。
+   * 同一轮被 main 补写 / settlement 重复进入时据此判重：不重复计次，也不清零连续计数。
+   */
+  rateLimitedAt?: number
   /** M31：自动续跑计数与状态；没有 = 没自动续跑过。 */
   autoResume?: AutoResumeMark
   /** 本轮复用了上一轮子代理（bind 时 sessionId 与上一轮相同）。 */
@@ -817,6 +914,8 @@ export interface EnvLease {
     runId: string
     branch: string
     commit: string
+    /** #42 C1：按仓库的 commit 快照（repositoryId → HEAD）；`commit` 仍是主仓 HEAD（兼容旧记录）。 */
+    commits?: Record<string, string>
     artifactHash?: string
     startedAt: number
     readyAt?: number
@@ -828,6 +927,8 @@ export interface PreviewRun {
   id: string
   branch: string
   commit: string
+  /** #42 C1：按仓库的 commit 快照（repositoryId → HEAD）；`commit` 仍是主仓 HEAD。 */
+  commits?: Record<string, string>
   artifactHash?: string
   status: 'waiting' | 'provisioning' | 'ready' | 'failed' | 'released'
   services?: EnvServiceLease[]
@@ -843,6 +944,8 @@ export interface PreviewRun {
 export interface FunctionalTestRecord {
   runId: string
   commit: string
+  /** #42 C1/C4：QA 验证时全部仓库的 commit 快照；无 commits 的旧记录回落只比主仓 commit。 */
+  commits?: Record<string, string>
   verdict: 'pass' | 'fail'
   summary: string
   actor: string
@@ -861,6 +964,8 @@ export interface FunctionalTestRecord {
 export interface AcceptanceRecord {
   decision: 'accepted' | 'rejected'
   commit: string
+  /** #42 C1/C4：用户验收时全部仓库的 commit 快照；无 commits 的旧记录回落只比主仓 commit。 */
+  commits?: Record<string, string>
   runId?: string
   artifactHash?: string
   note?: string
@@ -1121,6 +1226,8 @@ export interface Ticket {
   /** 创建时的模板快照，模板改版不影响旧票。 */
   workflowSteps: WorkflowStepDef[]
   workflowEdges: WorkflowEdge[]
+  /** #112 R0：这张票的路线（建票时确定 / 改路线工具显式修改）；老票没有时由对账推断一次。 */
+  route?: TicketRoute
   /** 建票时的完成方式声明快照；老票没有该字段时回落到当前模板的声明。 */
   workflowCompletionModes?: CompletionModeDef[]
   /** 迁 done 时写入的完成方式记录；老票没有该字段。 */
@@ -1140,6 +1247,10 @@ export interface Ticket {
   labels: string[]
   /** 任务编排会话 id。 */
   sessionId?: string
+  /** #55 R3-2：编排会话缺失 / 不可达标记；被 claim_main / claim_ticket 继承后清除。 */
+  orchestratorOrphaned?: OrchestratorOrphanMark
+  /** #80：同票同节点连续限流计数（跨轮次、跨重启持久）；blockedAt 存在 = 已熔断为 blocked(waiting_host)。 */
+  rateLimit?: { nodeId: string; strikes: number; firstAt: number; lastAt: number; blockedAt?: number }
   /** 创建这张票的 main 会话（不可变）：用户回复只投给它，不随项目 main 变化。 */
   creatorSessionId?: string
   /** 任务级上下文：内部数据，不向用户展示。 */
@@ -1327,8 +1438,11 @@ export interface HandoffReadiness {
   deliveryConfigured: boolean
 }
 
-/** 任务停住的原因：等人决策 / 等测试环境 / 没有子代理 / 子代理挂了。 */
-export type WaitReason = 'waiting_human' | 'waiting_env' | 'no_agent' | 'agent_died'
+/**
+ * 任务停住的原因：等人决策 / 等测试环境 / 没有子代理 / 子代理挂了 / 等宿主（#80：限流熔断）。
+ * waiting_host = 限流熔断，配额缓解后由 main（move_ticket / dispatch(force)）解除，不算等待人工。
+ */
+export type WaitReason = 'waiting_human' | 'waiting_env' | 'no_agent' | 'agent_died' | 'waiting_host'
 
 export type ActivityType =
   | 'created'
@@ -1446,6 +1560,9 @@ export interface Store {
   roles: unknown[]
   /** 收件箱事件（产品文档 §13.5 的个人版子集）。 */
   inbox?: InboxEvent[]
+  /** #130：一次性消息迁移版本与最近一次迁移报告（幂等标记 + 可审计）。 */
+  inboxMigrationVersion?: number
+  inboxMigrationReport?: InboxMigrationReport
   /** workbench 级设置（M12-D）：目前只有磁盘告警阈值。 */
   settings?: WorkbenchSettings
   /**
@@ -1460,7 +1577,7 @@ export interface Store {
   obligations?: WorkObligation[]
 }
 
-export type WorkObligationKind = 'dispatch' | 'advance' | 'recover' | 'decision'
+export type WorkObligationKind = 'dispatch' | 'advance' | 'recover' | 'decision' | 'held'
 export type WorkObligationState = 'pending' | 'leased' | 'done' | 'failed' | 'waiting_user'
 /** 工作项执行器语义版本：版本升级时，旧版本留下的 transient failure 会重新评估一次。 */
 // v3：宿主派发改走公开 startActivation。旧 v2 执行器留下的 terminal
@@ -1489,6 +1606,23 @@ export interface WorkObligation {
   orchestratorSessionId?: string
   /** 自动流程不得自行重试；需用户显式重试环境等操作成功后清除。 */
   manualOnly?: boolean
+  /**
+   * #55 审查 r1：waiting_user 的停留原因。带 holdReason 的等待不会被 syncWorkObligations 的
+   * 「阻塞条件消失自动复活」每周期重排（替代证据 ask 是确定性失败，重排只会 5 秒空转 + 反复把收件箱置未读）。
+   * 只有策略改为 accept（setProjectEvidencePolicy）复活时清掉；dispatch 不会动已有工作项。
+   */
+  holdReason?: 'alternative-evidence'
+  /** #55 R1-2：等待中的事项归谁处理；老数据缺省按 user（保守，不被继承自动关闭）。 */
+  decisionKind?: DecisionKind
+  /** #55 R4-2：排队超时告警已写出的时间；同一工作项只告警一次。 */
+  alertedAt?: number
+  /**
+   * #80 并发闸门：本周期因为本机在跑子代理数达上限而跳过领取时写入的标记。
+   * 工作项保持 pending，attempts / availableAt / lastError 不动；只供 queued[] 分类与告警使用。
+   */
+  gateSkip?: { reason: 'concurrency_limit'; since: number; lastSeenAt: number; running: number; limit: number }
+  /** #80 429 独立退避标记：at = 命中时刻，strike = 同票同节点连续限流次数，retryAt = 可重试时刻。 */
+  rateLimit?: { at: number; strike: number; retryAt: number }
   attempts: number
   availableAt: number
   leasedBy?: string
@@ -1524,6 +1658,18 @@ export interface WorkbenchSettings {
   unboundRoundExpireMs?: number
   /** P1-6：孤儿监听对账模式；reclaim = 回收 cwd 在 alflow 管理目录下的进程，report = 只告警。缺省 reclaim。 */
   envReconcileMode?: 'report' | 'reclaim'
+  /** #55 R3-2：候选编排会话连续不可达多久标 orchestratorOrphaned（毫秒）；缺省 10 分钟。 */
+  orchestratorOrphanAfterMs?: number
+  /** #55 R3-1：编排会话可达性探测（resolveAgent）结果的缓存窗口（毫秒）；缺省 60 秒。 */
+  orchestratorProbeIntervalMs?: number
+  /** #55 R4-2：派发 / 恢复 / 推进工作项排队多久写一条告警（毫秒）；缺省 10 分钟。 */
+  dispatchQueueAlertAfterMs?: number
+  /** #55 R3-5：隐式继承开关；false = 关闭「项目 main 可达时新无主票直接派发」，回到只看 ticket.sessionId。缺省 true。 */
+  implicitOrchestratorInherit?: boolean
+  /** #80：本机同时运行的 AlFlow 节点子代理上限（1–32 的整数）；缺省 6。只挡新派发，不中断在跑的。 */
+  maxConcurrentDispatches?: number
+  /** #112 R2：`autoDispatch=false` 的 held 工作项多久后自动放行并派发（毫秒）；缺省 10 分钟。 */
+  heldReleaseMs?: number
 }
 
 export type InboxType =
@@ -1554,9 +1700,36 @@ export const AGENT_MESSAGE_KINDS: readonly AgentMessageKind[] = ['review', 'feed
 /** 同一张票最多保留几条未读 agent 留言；超过拒绝写入，逼 agent 合并信息、别刷屏。 */
 export const AGENT_MESSAGE_UNREAD_MAX = 5
 
+/** #130 统一消息模型：收件人 / 生命周期 / 主操作。旧字段（type/kind/detail/createdAt/read）保留兼容旧端。 */
+export type MessageRecipient = 'user' | 'main' | 'log'
+export type MessageStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
+
+export type MessageActionTarget =
+  | { surface: 'ticket'; ticketId: string; focus: 'reply' | 'acceptance' | 'release-approval' | 'effect-confirm' | 'deliverable' | 'release-record' | 'confirm' }
+  | { surface: 'project'; projectId: string; focus: 'main-settings' }
+  | { surface: 'external'; url: string }
+
+/** 用户消息恰好一个主操作（label 取界面白名单，target 直达处理位置）。 */
+export interface MessageAction {
+  /** 动作种类（与 target.focus 一致；project 为 main-settings）。 */
+  kind: string
+  label: string
+  target: MessageActionTarget
+}
+
+export interface MessageSource {
+  actor: string
+  nodeId?: string
+  round?: number
+  sessionId?: string
+  producer?: string
+}
+
 /**
  * 收件箱事件；只提醒不改状态。任务级带 ticketId，项目级（disk_usage）带 projectId。
  * agent_message 额外带 title（速览）/ kind（意图）/ nodeId（来源节点）。
+ * #130：messageType / factKey / recipient / status / resolveCondition 等为统一消息字段；
+ * 升级前写入的旧记录没有这些字段，由 migrateInbox 补齐，读取清洗时 fail-closed。
  */
 export interface InboxEvent {
   id: string
@@ -1584,8 +1757,55 @@ export interface InboxEvent {
   round?: number
   reason?: string
   dedupeKey?: string
+  /** #55 R3-4：项目级聚合事件（如「N 张票等待接管」）关联的任务 id 列表。 */
+  relatedTicketIds?: string[]
   /** P2-14：同票同 kind 同节点 30 分钟内的留言合并计数；缺省 1。 */
   mergedCount?: number
+  /** #86 S12：远端起端产生的收件箱事件记录来源设备（本地产生的不带）；告警类不跨设备标已读。 */
+  originDeviceId?: string
+  // ── #130 统一消息字段（旧记录缺省，migrateInbox 补齐） ──
+  /** 注册表键，如 user.acceptance / main.result_missing / log.env_ready。 */
+  messageType?: string
+  /** 同一事实的事实键；确定性 id 由 scope+factKey 派生。 */
+  factKey?: string
+  /** 收件人：只由注册表解析，生产者不得自行指定。 */
+  recipient?: MessageRecipient
+  /** 生命周期；pending 才可能进用户待办。缺省按旧记录语义视为 pending。 */
+  status?: MessageStatus
+  /** 仅 user 消息：一句话说明需要用户做什么。 */
+  whatUserMustDo?: string
+  /** 仅 user 消息：恰好一个主操作。 */
+  action?: MessageAction
+  /** canonical 关闭条件（枚举见 messages.ts RESOLVE_CONDITIONS）。 */
+  resolveCondition?: string
+  /** 内部排查来源（actor/node/round/session/producer），不向用户展示。 */
+  source?: MessageSource
+  /** 记录内容/状态单调递增版本；同步按 revision 合并。 */
+  revision?: number
+  /** 最近内容/状态变化时间。 */
+  updatedAt?: number
+  /** 关闭时间与可审计原因。 */
+  resolvedAt?: number
+  resolutionReason?: string
+  /** 迁移标记：旧记录被一次性迁移补齐的时间与来源类型。 */
+  legacyMigratedAt?: number
+  migratedFrom?: string
+  /** #130：canonical messageType 未知/非法时 fail-closed 为 log.unknown_legacy 时保留的原取值（审计用）。 */
+  degradedMessageType?: string
+}
+
+/** #130 迁移报告（migrateInbox 返回并持久化；不向用户展示横幅）。 */
+export interface InboxMigrationReport {
+  at: number
+  totalLegacy: number
+  keptUser: number
+  withdrawn: number
+  movedToMain: number
+  movedToLog: number
+  generatedUserFacts: number
+  unknown: number
+  keptRead: number
+  reasons: Record<string, number>
 }
 
 /** P0-1：未绑定占位轮次的默认失效阈值（10 分钟）。 */

@@ -228,6 +228,8 @@ describe('service + TaskEnvelope', () => {
     service.setRoles(registry)
     await service.importWorkflow(flow)
     const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-roles' })
+    // #105：bind_node_child 工具按票所属项目校验调用方。
+    await service.setMainSession(p.id, 'main-1', { hostAuthorized: true })
     const t = await service.createTicket({ projectId: p.id, title: '按角色选模型' })
     const d = await service.dispatch({ ticketId: t.id, nodeId: 'a', orchestratorSessionId: 'main-1' })
     expect(d.launch.model).toEqual({ provider: 'deepseek', model: 'deepseek-v4.1-pro', effort: 'high' })

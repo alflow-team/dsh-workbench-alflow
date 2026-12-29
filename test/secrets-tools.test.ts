@@ -53,6 +53,9 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-sec' })
   projectId = p.id
+  // #78：secrets 工具按目标项目校验调用方归属，夹具需把 main-1 登记为项目 main。
+  // #105：dispatch 工具按票所属项目校验调用方。
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   ticketId = (await service.createTicket({ projectId, title: 't' })).id
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))

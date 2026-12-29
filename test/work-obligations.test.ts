@@ -163,7 +163,7 @@ describe('宿主持久工作项', () => {
     const matchingInbox = async () => (
       (await service.read()).state.inbox?.filter((event) => (
         event.ticketId === ticket.id
-        && event.type === 'user_action_required'
+        && event.messageType === 'main.result_missing'
         && event.detail?.startsWith('派发前无法准备 worktree：')
       )) ?? []
     )
@@ -172,6 +172,7 @@ describe('宿主持久工作项', () => {
     expect(await matchingComments()).toHaveLength(1)
     const inbox = await matchingInbox()
     expect(inbox).toHaveLength(1)
+    expect(inbox[0]).toMatchObject({ recipient: 'main', status: 'pending' })
     expect(inbox[0]?.read).toBe(false)
     expect((await service.read()).state.tickets.find((item) => item.id === ticket.id)?.waitReason).toBe('waiting_human')
 
@@ -182,7 +183,9 @@ describe('宿主持久工作项', () => {
     await worker.runOnce(2)
 
     expect(await matchingComments()).toHaveLength(1)
-    expect((await matchingInbox())[0]?.read).toBe(false)
+    // #130：main 本地已读不回隐藏 pending；重复派发不新增同 fact 记录。
+    expect((await matchingInbox())[0]).toMatchObject({ read: true, status: 'pending', recipient: 'main' })
+    expect(await service.listMainQueue()).toHaveLength(1)
     expect((await service.read()).state.tickets.find((item) => item.id === ticket.id)?.waitReason).toBe('waiting_human')
     worker.dispose()
   })
@@ -308,7 +311,7 @@ describe('宿主持久工作项', () => {
     })
   })
 
-  it('历史票同步只从当前节点/当前轮次生成工作项：未派发→dispatch、未绑定→recover、pass→advance、缺验收的 merge→decision', async () => {
+  it('历史票同步只从当前节点/当前轮次生成工作项：未派发→dispatch、未绑定→recover、pass→advance、缺验收的 merge 归入 waiting_user（零动作）', async () => {
     const created = await Promise.all([
       service.createTicket({ projectId, title: '#113 未派发', creatorSessionId: 'session-main' }),
       service.createTicket({ projectId, title: '#111 未绑定', creatorSessionId: 'session-main' }),
@@ -365,15 +368,22 @@ describe('宿主持久工作项', () => {
     })
 
     const result = await service.syncWorkObligations({ isRunning: (sessionId) => sessionId === 'child-running' })
-    expect(result.created).toBe(4)
+    // #112 §2.5：缺用户验收的 merge 是不可逆人工门禁——对账零动作（不建 decision），只归入 waiting_user。
+    expect(result.created).toBe(3)
     const obligations = (await service.read()).state.obligations ?? []
     const byTicket = (id: string) => obligations.find((item) => item.ticketId === id)
     expect(byTicket(unstarted.id)).toMatchObject({ kind: 'dispatch', nodeId: 'dev' })
     expect(byTicket(unbound.id)).toMatchObject({ kind: 'recover', nodeId: 'dev' })
     expect(byTicket(passed.id)).toMatchObject({ kind: 'advance', targetNodeId: 'review', verdict: 'pass' })
-    expect(byTicket(merge.id)).toMatchObject({ kind: 'decision', reason: expect.stringContaining('用户验收') })
+    expect(byTicket(merge.id)).toBeUndefined()
     expect(byTicket(userGate.id)).toBeUndefined()
     expect(byTicket(running.id)).toBeUndefined()
+    const snapshot = await service.orchestrationSnapshot()
+    expect(snapshot.waiting_user).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ticketId: merge.id, gateKind: 'acceptance' }),
+      expect.objectContaining({ ticketId: userGate.id, gateKind: 'acceptance' }),
+    ]))
+    expect(snapshot.stalled.some((item) => item.ticketId === merge.id)).toBe(false)
   })
 
   it('执行器升级后，旧版本普通工作项的 terminal failure 会自动重评一次；真正的用户决策不重跑', async () => {
@@ -436,7 +446,11 @@ describe('宿主持久工作项', () => {
       state.inbox ??= []
       state.inbox.push({
         id: 'old-dispatch-failure',
-        type: 'user_action_required',
+        type: 'agent_message',
+        messageType: 'main.result_missing',
+        recipient: 'main',
+        status: 'pending',
+        factKey: 'old-dispatch-failure',
         ticketId: ticket.id,
         ticketNumber: ticket.number,
         projectId,
@@ -493,7 +507,8 @@ describe('宿主持久工作项', () => {
     expect(current.nodeSessions?.dev?.sessionId).toBe('child-started-by-host')
     expect(current.waitReason).toBeUndefined()
     expect(current.executionState).toBe('running')
-    expect(after.state.inbox?.find((event) => event.id === 'old-dispatch-failure')?.read).toBe(true)
+    // #130：宿主对账按条件关闭旧提醒（status），不改 read。
+    expect(after.state.inbox?.find((event) => event.id === 'old-dispatch-failure')).toMatchObject({ status: 'resolved', read: false })
     expect(after.state.obligations?.find((entry) => entry.ticketId === ticket.id)).toMatchObject({ state: 'done' })
     expect(await service.hasPendingHostDispatch('session-main')).toBe(false)
   })
@@ -629,7 +644,11 @@ describe('宿主持久工作项', () => {
       state.obligations = []
       state.inbox = [{
         id: 'stale-failure',
-        type: 'user_action_required',
+        type: 'agent_message',
+        messageType: 'main.result_missing',
+        recipient: 'main',
+        status: 'pending',
+        factKey: 'stale-failure',
         ticketId: ticket.id,
         ticketNumber: ticket.number,
         projectId,
@@ -647,7 +666,7 @@ describe('宿主持久工作项', () => {
       executionState: 'running',
       waitReason: undefined,
     })
-    expect(after.inbox?.find((event) => event.id === 'stale-failure')?.read).toBe(true)
+    expect(after.inbox?.find((event) => event.id === 'stale-failure')).toMatchObject({ status: 'resolved', read: false })
   })
 
   it('周期对账会为被取代的旧轮生成新一代 dispatch，不被历史 done 工作项挡住', async () => {
@@ -718,6 +737,10 @@ describe('宿主持久工作项', () => {
       state.inbox = [{
         id: 'stale-recovery-action',
         type: 'user_action_required',
+        messageType: 'main.result_missing',
+        recipient: 'main',
+        status: 'pending',
+        factKey: 'stale-recovery-action',
         ticketId: current.id,
         ticketNumber: current.number,
         projectId: current.projectId,
@@ -732,7 +755,8 @@ describe('宿主持久工作项', () => {
     await service.syncWorkObligations()
     const after = (await service.read()).state
     expect(after.tickets.find((entry) => entry.id === ticket.id)?.waitReason).toBeUndefined()
-    expect(after.inbox?.find((event) => event.id === 'stale-recovery-action')?.read).toBe(true)
+    // #130：决策提醒已归 main 队列；旧语义清理按条件关闭（status），不改 read，工作项恢复派发。
+    expect(after.inbox?.find((event) => event.id === 'stale-recovery-action')).toMatchObject({ status: 'resolved', read: false })
     expect(after.obligations?.find((entry) => entry.id === 'stale-recovery-decision')?.state).toBe('done')
     expect(after.obligations?.some((entry) =>
       entry.ticketId === ticket.id && entry.kind === 'dispatch' && entry.state === 'pending')).toBe(true)

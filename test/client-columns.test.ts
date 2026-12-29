@@ -1,6 +1,6 @@
 // 看板列计算（纯函数）：所选流程的模板 ∪ 这套流程上票的快照，模板改版后新列立即出现；不同流程的列不混在一起。
 import { describe, expect, it } from 'vitest'
-import { SYSTEM_LABEL, boardColumns, columnLabel, doneLabel, filterTickets, gateTargets, isGateStep, isUserGateTicket, labelSteps, listColumns, listLabelSteps, nodeFilterOptions, projectWorkflowIds, resolveFlowTemplateId, ticketsOfWorkflow } from '../client/api'
+import { SYSTEM_LABEL, boardColumns, columnLabel, completionTag, doneLabel, filterTickets, gateTargets, isGateStep, isUserGateTicket, labelSteps, listColumns, listLabelSteps, nodeFilterOptions, projectWorkflowIds, resolveFlowTemplateId, ticketsOfWorkflow } from '../client/api'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 
 const wf: WorkflowDef = {
@@ -157,6 +157,44 @@ describe('doneLabel：完成方式展示', () => {
       completion: { modeId: 'released', modeName: '已上线', at: 1 },
       releaseRecord: { version: '1.36.32', at: 1 },
     }), [withModes])).toBe('完成 · 已上线 · 1.36.32')
+  })
+})
+
+describe('completionTag：done 票的紧凑标签（#120）', () => {
+  const base = (over: Partial<Ticket>): Ticket => ({
+    id: 'id', projectId: 'p', number: 1, title: 'x', description: '', status: 'done', priority: 'none', workflowId: 't',
+    workflowSteps: [], workflowEdges: [], labels: [], version: 1, archived: false, createdAt: 1, updatedAt: 1, ...over,
+  })
+  const withModes: WorkflowDef = {
+    ...wf,
+    completionModes: [{ id: 'released', name: '已上线', requiresVersion: true }, { id: 'unreleased', name: '未发布' }],
+  }
+
+  it('已上线带上线版本号（只取票上数据，不带「完成」前缀）', () => {
+    expect(completionTag(base({ completion: { modeId: 'released', modeName: '已上线', version: '1.36.45', at: 1 } }), [withModes]))
+      .toBe('已上线 · 1.36.45')
+    expect(completionTag(base({ completion: { modeId: 'unreleased', at: 1 } }), [withModes])).toBe('未发布')
+  })
+
+  it('没有 modeName 快照时按本票流程声明的 name 取名', () => {
+    expect(completionTag(base({ completion: { modeId: 'released', version: '1.0.0', at: 1 } }), [withModes])).toBe('已上线 · 1.0.0')
+    // 方式名快照优先于模板改名后的声明。
+    expect(completionTag(base({ completion: { modeId: 'released', modeName: '已发布', version: '1.0.0', at: 1 } }), [withModes])).toBe('已发布 · 1.0.0')
+  })
+
+  it('没有 completion 但有 releaseRecord.version：用「已上线 · <版本号>」', () => {
+    expect(completionTag(base({ releaseRecord: { version: '1.36.31', at: 1 } }), [withModes])).toBe('已上线 · 1.36.31')
+    // 完成方式 + 发布记录：版本号以发布记录为准（与 doneLabel 同源）。
+    expect(completionTag(base({
+      completion: { modeId: 'released', modeName: '已上线', at: 1 },
+      releaseRecord: { version: '1.36.32', at: 1 },
+    }), [withModes])).toBe('已上线 · 1.36.32')
+  })
+
+  it('老票（无 completion / 无 releaseRecord）与非 done 票不显示', () => {
+    expect(completionTag(base({}), [withModes])).toBe('')
+    expect(completionTag(base({ status: 'dev', completion: { modeId: 'released', modeName: '已上线', version: '1.0.0', at: 1 } }), [withModes])).toBe('')
+    expect(completionTag(base({ status: 'cancelled' }), [withModes])).toBe('')
   })
 })
 

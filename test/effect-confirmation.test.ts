@@ -778,11 +778,14 @@ describe('#35 宿主接线：投递通道、兜底与面板路径', () => {
     } as unknown as Ticket
     const project = { id: 'p1', name: 'P', ...(input.projectMain ? { mainSessionId: input.projectMain } : {}) } as unknown as Project
     const blocked: string[] = []
+    const unknownEffectFacts: unknown[] = []
     const comments: Array<{ ticketId: string; text: string; actor: string }> = []
     const delegations: string[] = []
     const service = {
       async read() { return { revision: 1, state: { tickets: [ticket], projects: [project] } } },
       async notifyResumeBlocked(ticketId: string, _nodeId: string, message: string) { blocked.push(`${ticketId}:${message}`) },
+      // #130：未委派/委派失败的 unknown effect 由 host runtime 生成 user.effect_confirm 事实。
+      async syncUnknownEffectFacts(facts: unknown[]) { unknownEffectFacts.push(facts) },
       async comment(ticketId: string, text: string, actor?: string) {
         comments.push({ ticketId, text, actor: actor ?? 'user' })
         return { id: 'a', ticketId, text, actor: actor ?? 'user' }
@@ -831,7 +834,7 @@ describe('#35 宿主接线：投递通道、兜底与面板路径', () => {
       now: () => ++clock,
       listSyncHolds: async () => [],
     })
-    return { runtime, store, effect, run, parent, blocked, comments, delegations, prompts, followups, steers }
+    return { runtime, store, effect, run, parent, blocked, unknownEffectFacts, comments, delegations, prompts, followups, steers }
   }
 
   it('AC-R-07 会话空闲 → queue；运行中 → steer（与 alflow_reply_ticket 同一通道）；投递后记账', async () => {

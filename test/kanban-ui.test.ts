@@ -207,8 +207,13 @@ describe('列表：全部票 + 只有「任务」一列表头（不再渲染流�
       expect(html).toContain('<option value="t2">发版流程</option>')
       expect(html).not.toContain('title="标准流程"')
       expect(html).not.toContain('title="发版流程"')
-      // 完成方式列连同其「已上线 · 1.36.31」/「—」占位文案一起消失。
-      expect(html).not.toContain('已上线 · 1.36.31')
+      // #120：完成方式不再占一列，但 done 票的「已上线 · 上线版本号」作为紧凑标签放进行内徽标组（第三个直接子元素），
+      // 不再有 132px 的列占位 / 表头列（上面的 width:132px / 完成方式 断言保持不变）。
+      expect(html).toContain('已上线 · 1.36.31')
+      const releaseRow = listRowChildren(html, 'b')
+      expect(releaseRow).toHaveLength(3)
+      expect(releaseRow[2]).toContain('data-alflow-completion-tag')
+      expect(releaseRow[2]).toContain('已上线 · 1.36.31')
       // 两个筛选：流程 + 当前节点；没有软件发版专用筛选。
       expect(html).toContain('全部流程')
       expect(html).toContain('全部节点')

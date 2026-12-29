@@ -366,18 +366,18 @@ describe('B3：alflow_merge overrideReason 与 alflow_deploy_preview 按宿主�
   it('alflow_merge：parent-only 信封 + overrideReason 解析不出调用方 → main_override_forbidden；currentInitiator 解析出 main → 放行到业务错误', async () => {
     const ticket = await service.createTicket({ projectId: projectP, title: '合并票', workflowId: 't-release' })
     const reason = '用户明确要求覆盖合并策略（测试）'
-    const denied = await tool('alflow_merge').execute({ ticketId: ticket.id, overrideReason: reason }, ptcExec())
+    const denied = await tool('alflow_merge').execute({ ticketId: ticket.id, overrideReason: reason, confirm: true }, ptcExec())
     expect(denied).toMatchObject({ ok: false, error: { code: 'main_override_forbidden' } })
 
     // 解析出身份但不是 main（未绑定会话）→ 同样拒绝
-    const notMain = await tool('alflow_merge').execute({ ticketId: ticket.id, overrideReason: reason }, exec('unbound-stranger'))
+    const notMain = await tool('alflow_merge').execute({ ticketId: ticket.id, overrideReason: reason, confirm: true }, exec('unbound-stranger'))
     expect(notMain).toMatchObject({ ok: false, error: { code: 'main_override_forbidden' } })
 
     // 宿主 currentInitiator 解析出 main-p：override 授权门通过（没有 worktree → 业务错误，不是 main_override_forbidden）
     const ptcHost = hostWithAgents({ currentInitiator: () => ({ id: 'main-p' }), get: () => undefined })
     const ptcTools = new FakeTools()
     registerAlflowTools(ptcTools, service, mainSessions, ptcHost as never)
-    const passed = await tool('alflow_merge', ptcTools).execute({ ticketId: ticket.id, overrideReason: reason }, ptcExec())
+    const passed = await tool('alflow_merge', ptcTools).execute({ ticketId: ticket.id, overrideReason: reason, confirm: true }, ptcExec())
     expect(passed.ok).toBe(false)
     expect(passed.error?.code).not.toBe('main_override_forbidden')
   })
@@ -443,13 +443,13 @@ describe('低-4：ticket.bindCreator 面板路径复用 bindSession 校验', () 
 describe('阻断-1：create_ticket / create_subtask 校验项目归属（B2 闭环）', () => {
   it('别的项目 main（含归档项目）跨项目 create_ticket → ticket_caller_project_mismatch，不建票', async () => {
     const count = (await service.read()).state.tickets.length
-    const byMainP = await tool('alflow_create_ticket').execute({ projectId: projectQ, title: '越权建票' }, exec('main-p'))
+    const byMainP = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectQ, title: '越权建票' }, exec('main-p'))
     expect(byMainP).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
     expect((await service.read()).state.tickets.length).toBe(count)
 
     // 归档项目的 main 仍占用原归属（B2 原场景）：不能再借 create_ticket 拿到另一个项目的编排权限。
     await service.setProjectArchived(projectP, true)
-    const byArchived = await tool('alflow_create_ticket').execute({ projectId: projectQ, title: '归档项目越权建票' }, exec('main-p'))
+    const byArchived = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectQ, title: '归档项目越权建票' }, exec('main-p'))
     expect(byArchived).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
     expect((await service.read()).state.tickets.length).toBe(count)
   })
@@ -459,7 +459,7 @@ describe('阻断-1：create_ticket / create_subtask 校验项目归属（B2 闭�
     await service.bindSession(qTicket.id, 'bound-q', { hostAuthorized: true })
     const pParent = await service.createTicket({ projectId: projectP, title: 'P 父任务', workflowId: 't-plain' })
 
-    const create = await tool('alflow_create_ticket').execute({ projectId: projectP, title: '越权建票' }, exec('bound-q'))
+    const create = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectP, title: '越权建票' }, exec('bound-q'))
     expect(create).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
     const sub = await tool('alflow_create_subtask').execute({ parentTicketId: pParent.id, title: '越权子任务' }, exec('bound-q'))
     expect(sub).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
@@ -488,7 +488,7 @@ describe('阻断-1：create_ticket / create_subtask 校验项目归属（B2 闭�
 
   it('解析不出调用会话 → ticket_caller_unidentified（create_ticket / create_subtask 都不写）', async () => {
     const before = (await service.read()).state.tickets.length
-    const create = await tool('alflow_create_ticket').execute({ projectId: projectP, title: '无身份建票' }, ptcExec())
+    const create = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectP, title: '无身份建票' }, ptcExec())
     expect(create).toMatchObject({ ok: false, error: { code: 'ticket_caller_unidentified' } })
     expect((await service.read()).state.tickets.length).toBe(before)
 
@@ -505,11 +505,11 @@ describe('阻断-1：create_ticket / create_subtask 校验项目归属（B2 闭�
     })
     const ptcTools = new FakeTools()
     registerAlflowTools(ptcTools, service, mainSessions, ptcHost as never)
-    const ok = await tool('alflow_create_ticket', ptcTools).execute({ projectId: projectP, title: 'PTC 归父会话' }, ptcExec())
+    const ok = await tool('alflow_create_ticket', ptcTools).execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectP, title: 'PTC 归父会话' }, ptcExec())
     expect(ok.ok).toBe(true)
     expect(ok.ticket.creatorSessionId).toBe('main-p')
 
-    const denied = await tool('alflow_create_ticket', ptcTools).execute({ projectId: projectQ, title: 'PTC 跨项目' }, ptcExec())
+    const denied = await tool('alflow_create_ticket', ptcTools).execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectQ, title: 'PTC 跨项目' }, ptcExec())
     expect(denied).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
   })
 
@@ -539,13 +539,13 @@ describe('阻断-1（r6）：同一会话同时是多个项目的 main，create_
     expect(byServiceP.sessionId).toBe('main-p')
     expect(byServiceQ.sessionId).toBe('main-p')
 
-    const byToolP = await tool('alflow_create_ticket').execute({ projectId: projectP, title: 'P 工具建票' }, exec('main-p'))
+    const byToolP = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectP, title: 'P 工具建票' }, exec('main-p'))
     expect(byToolP.ok).toBe(true)
-    const byToolQ = await tool('alflow_create_ticket').execute({ projectId: projectQ, title: 'Q 工具建票' }, exec('main-p'))
+    const byToolQ = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectQ, title: 'Q 工具建票' }, exec('main-p'))
     expect(byToolQ.ok).toBe(true)
 
     // 只属于一个项目的 main 跨项目仍被拒（阻断-1 原有口径未放宽）。
-    const denied = await tool('alflow_create_ticket').execute({ projectId: projectQ, title: '单项目 main 跨项目' }, exec('main-q'))
+    const denied = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: projectQ, title: '单项目 main 跨项目' }, exec('main-q'))
     expect(denied).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
     expect((await service.read()).state.tickets.some((t) => t.title === '单项目 main 跨项目')).toBe(false)
   })

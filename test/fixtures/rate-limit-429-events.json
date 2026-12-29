@@ -1,0 +1,58 @@
+[
+  {
+    "type": "turn/start",
+    "seq": 7,
+    "time": 1798422603060,
+    "data": { "turn": 1 }
+  },
+  {
+    "type": "llm/retry",
+    "seq": 21,
+    "time": 1798422605688,
+    "data": {
+      "retryId": "702a12ad-7d2f-45ad-bb70-9ca34b0dfdc0",
+      "turn": 1,
+      "step": 1,
+      "provider": "glm-136",
+      "mode": "normal",
+      "policyKey": "[\"normal\",5,[\"EMPTY_RESPONSE\",\"INVALID_TOOL_ARGUMENTS\",\"RATE_LIMIT\",\"SERVER\",\"TIMEOUT\",\"TRANSPORT\"],500,10000,0.1]",
+      "retry": 1,
+      "maxRetries": 5,
+      "delayMs": 500.323574349837,
+      "failure": {
+        "message": "429: {\"code\":\"1310\",\"message\":\"您已达到每周/每月使用上限，您的限额将在 2026-12-29 14:14:56 重置。\"}",
+        "code": "RATE_LIMIT",
+        "status": 429,
+        "requestId": "f730a76f-46df-4858-888f-fddf642716d4"
+      }
+    }
+  },
+  {
+    "type": "llm/retry-started",
+    "seq": 22,
+    "time": 1798422606189,
+    "data": {
+      "retryId": "702a12ad-7d2f-45ad-bb70-9ca34b0dfdc0",
+      "turn": 1,
+      "step": 1,
+      "retry": 1
+    }
+  },
+  {
+    "type": "turn/end",
+    "seq": 37,
+    "time": 1798422634862,
+    "data": {
+      "turn": 1,
+      "reason": {
+        "kind": "error",
+        "error": {
+          "message": "429: {\"code\":\"1310\",\"message\":\"您已达到每周/每月使用上限，您的限额将在 2026-12-29 14:14:56 重置。\"}",
+          "code": "RATE_LIMIT",
+          "status": 429,
+          "requestId": "b55ad61e-e7c0-4645-8c96-c6ecfa7e2e93"
+        }
+      }
+    }
+  }
+]

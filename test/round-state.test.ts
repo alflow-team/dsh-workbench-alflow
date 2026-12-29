@@ -299,8 +299,9 @@ describe('轮次状态与流转守卫', () => {
     expect(other).toBeDefined()
     await service.bindNodeChild(ticketId, 'dev', 'child-real')
     const inbox = (await service.read()).state.inbox ?? []
-    expect(inbox.find((event) => event.id === unbound!.id)?.read).toBe(true)
-    expect(inbox.find((event) => event.id === other!.id)?.read).toBe(false)
+    // #130：绑定成功后按条件关闭 main 队列提醒（status），不代用户改 read。
+    expect(inbox.find((event) => event.id === unbound!.id)).toMatchObject({ status: 'resolved', read: false })
+    expect(inbox.find((event) => event.id === other!.id)).toMatchObject({ status: 'pending', read: false })
   })
 
 })

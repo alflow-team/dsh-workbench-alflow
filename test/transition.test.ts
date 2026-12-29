@@ -105,21 +105,30 @@ describe('gate 打回方向校验（edge.kind = reject）', () => {
     expect(cancelled.ticket.status).toBe('cancelled')
   })
 
-  it('打回时把旧的 review/feedback 留言标已读，正向流转不动 agent 留言', async () => {
+  it('打回/正向流转都按节点变化条件关闭旧 review 留言，不改写 read', async () => {
     const ticket = await newRejectTicket()
     await service.moveTicket({ ticketId: ticket.id, to: 'review', actor: 'user' })
-    const { inbox } = await service.notifyUser(ticket.id, { title: '请验收', message: '看一眼', kind: 'review' })
+    await service.bindSession(ticket.id, 'main-s', { hostAuthorized: true })
+    const { inbox } = await service.notifyUser(ticket.id, {
+      title: '请验收', message: '看一眼', kind: 'review',
+      whatUserMustDo: '查看并回复', action: { label: '回复', target: { focus: 'reply' } },
+    }, 'main-s')
 
     await service.moveTicket({ ticketId: ticket.id, to: 'spec', actor: 'main', verdict: 'fail', reason: '不通过' })
     let state = (await service.read()).state
-    expect(state.inbox!.find((e) => e.id === inbox.id)!.read).toBe(true)
+    expect(state.inbox!.find((e) => e.id === inbox.id)).toMatchObject({ status: 'resolved', read: false })
+    expect((await service.listInbox()).filter((e) => e.ticketId === ticket.id)).toEqual([])
 
-    // 正向流转不碰 agent 留言。
+    // 正向流转同样只关闭事实，不改用户读状态（重开后仍为未读）。
     await service.moveTicket({ ticketId: ticket.id, to: 'review', actor: 'user' })
-    const { inbox: second } = await service.notifyUser(ticket.id, { title: '再看一眼', message: '正文', kind: 'review' })
+    const { inbox: second } = await service.notifyUser(ticket.id, {
+      title: '再看一眼', message: '正文', kind: 'review',
+      whatUserMustDo: '查看并回复', action: { label: '回复', target: { focus: 'reply' } },
+    }, 'main-s')
+    expect(second).toMatchObject({ status: 'pending', read: false })
     await service.moveTicket({ ticketId: ticket.id, to: 'ship', actor: 'main', verdict: 'pass' })
     state = (await service.read()).state
-    expect(state.inbox!.find((e) => e.id === second.id)!.read).toBe(false)
+    expect(state.inbox!.find((e) => e.id === second.id)).toMatchObject({ status: 'resolved', read: false })
   })
 
   it('老快照没有 kind=reject：fail 仍可走正向边（向后兼容，不强行拦截）', async () => {

@@ -1,7 +1,8 @@
 // 看板：节点列 + 系统列，HTML5 拖拽，拖到非法列回弹并提示。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { InboxEvent, LiveNode, Project, Ticket, TicketExecutionBadge, TicketExecutionStatus, TicketStopBadge, WorkflowDef } from './api'
-import { CHILD_BUCKET_LABEL, SYSTEM_LABEL, boardColumns, boardVisibleTickets, childBucket, childDeliveryLabel, childProgress, columnLabel, executionDeviceLabel, filterTickets, isUserGateTicket, labelSteps, legalTargets, listColumns, listLabelSteps, nodeFilterOptions, parentDeliveryBadge, projectWorkflowIds, resolveFlowTemplateId, runningNodes, sortByUpdatedAtDesc, stoppedNodes, ticketStopBadge, ticketsOfWorkflow, toExecutionBadge, type ChildProgress, type TicketListFilters } from './api'
+import { CHILD_BUCKET_LABEL, SYSTEM_LABEL, boardColumns, boardVisibleTickets, childBucket, childDeliveryLabel, childProgress, columnLabel, completionTag, executionDeviceLabel, filterTickets, isUserGateTicket, labelSteps, legalTargets, listColumns, listLabelSteps, nodeFilterOptions, parentDeliveryBadge, projectWorkflowIds, resolveFlowTemplateId, runningNodes, sortByUpdatedAtDesc, stoppedNodes, ticketStopBadge, ticketsOfWorkflow, toExecutionBadge, type ChildProgress, type TicketListFilters } from './api'
+import { CompletionTag } from './completion-tag'
 import { StatusBadge, statusOpenLabel } from './status-badge'
 import { tooltipChildren } from './status-tooltip'
 import { isChildAwaitingUserReply, pendingMessagesFor, pendingReplyFullText, pendingReplySummaryLabel } from './pending-replies'
@@ -491,6 +492,8 @@ export function Kanban(props: {
                       <HoverTitle text={t.title} />
                       {/* AC9：行内只保留运行徽标 + 执行设备徽标，靠右对齐；优先级 / 角色 / 待映射 / 副作用锁定 / 子任务进度等标签不再挤占标题。 */}
                       <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4, marginLeft: 'auto', flexShrink: 0 }}>
+                        {/* #120：done 票的完成方式紧凑标签（已上线 · 上线版本号），不再恢复 #52 删掉的完成方式列。 */}
+                        <CompletionTag ticket={t} workflows={workflows} />
                         {(unreadByTicket[t.id] ?? 0) > 0 && (
                           <span title={`${unreadByTicket[t.id]} 条未读提醒`} style={{ width: 7, height: 7, borderRadius: 4, background: '#c0392b', flexShrink: 0 }} />
                         )}
@@ -597,8 +600,10 @@ export function Kanban(props: {
                   </div>
                 )}
                 {(execBadgeFor[t.id]
+                  || completionTag(t, workflows)
                 ) && (
                   <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                    <CompletionTag ticket={t} workflows={workflows} />
                     {execBadgeFor[t.id] && (
                       <StatusBadge
                         badge={execBadgeFor[t.id]!}

@@ -104,6 +104,8 @@ beforeEach(async () => {
   await service.importWorkflow(kanban)
   const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-gate-flow', repoPath: repo, releaseBranch: 'main' })
   projectId = p.id
+  // #105：deploy_check / record_deploy 工具按票所属项目校验调用方。
+  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set())
 })
@@ -180,11 +182,15 @@ describe('M21 完成门禁', () => {
     expect(r.ancestorOfRelease).toBe(true)
   })
 
-  it('alflow_record_deploy 注册且 main 专属；工具写 deployedAt', async () => {
+  it('alflow_record_deploy 对 main 开放、未绑定会话拒绝；main 工具写 deployedAt', async () => {
     expect(ALFLOW_TOOLS).toContain('alflow_record_deploy')
     expect(tools.guardFn!({ name: 'alflow_record_deploy', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
+    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     const t = await service.createTicket({ projectId, title: 'F' })
     const rev = await git(repo, ['rev-parse', 'HEAD'])
+    // 未绑定会话（也不是 main）不能直接调 record_deploy：record_actor_unbound。
+    const stranger = await tool('alflow_record_deploy').execute({ ticketId: t.id, summary: 'hotfix 上线', rev }, exec('stranger'))
+    expect(stranger).toMatchObject({ ok: false, error: { code: 'record_actor_unbound' } })
     const r = await tool('alflow_record_deploy').execute({ ticketId: t.id, summary: 'hotfix 上线', rev }, exec('main-1'))
     expect(r.ok).toBe(true)
     expect(r.ticket.deployedAt).toBeTruthy()

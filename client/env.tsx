@@ -3,9 +3,11 @@
 //   配置用结构化表单，JSON 只作为折叠的「高级」入口，避免一个 12 行文本框把所有字段堆在一起。
 // - TicketEnvSection：任务级租约（只读），挂在详情折叠区。
 import { useEffect, useState } from 'react'
-import { command, type EnvLease, type EnvTemplate, type Project, type Ticket } from './api'
+import { command, type Activity, type EnvLease, type EnvTemplate, type Project, type Ticket } from './api'
 import { DEFAULT_ENV_PORT_POOL, type EnvDbDef, type EnvDeviceDef, type EnvOnlineDef, type EnvServiceDef } from '../src/domain/types'
-import { parseEnvTemplate } from '../src/env/template'
+import { envTemplateIsNoPreview, parseEnvTemplate } from '../src/env/template'
+import { repositoryDisplayName } from '../src/domain/preview-commits'
+import { previewOverrideSummary } from '../src/domain/preview-overrides'
 
 const btn: React.CSSProperties = { padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap', cursor: 'pointer' }
 const ghostBtn: React.CSSProperties = { ...btn, background: 'transparent', border: '1px solid var(--af-border)' }
@@ -61,8 +63,28 @@ interface EnvStatusView {
     error?: string
   }[]
   lease?: EnvLease
-  /** P2-13：HEAD 与预览 commit 的对比；stale=true 表示预览滞后于当前分支。 */
-  preview?: { runId: string; previewCommit: string; headCommit: string; stale: boolean }
+  /** P2-13：HEAD 与预览 commit 的对比；stale=true 表示预览滞后于当前分支。 #42 C2：逐仓库 staleRepositories。 */
+  preview?: { runId: string; previewCommit: string; headCommit: string; stale: boolean; staleRepositories?: string[] }
+  /** #42 D2：本票预览类 main override 次数（从活动派生）。 */
+  previewOverrideCount?: number
+  previewOverride?: { count: number; lastAt?: number; codes: string[] }
+}
+
+/** #42 C5：预览的按仓库 commit 展示（主仓在前；旧记录无 commits 时只显示主仓 commit）。 */
+export function previewCommitView(
+  preview: { commit: string; commits?: Record<string, string> } | undefined,
+  repositories?: readonly { id: string; name?: string }[],
+  staleRepositories: readonly string[] = [],
+): Array<{ id: string; label: string; commit: string; stale: boolean }> {
+  if (!preview) return []
+  const commits = preview.commits ?? { primary: preview.commit }
+  const ids = Object.keys(commits).sort((a, b) => (a === 'primary' ? -1 : b === 'primary' ? 1 : a < b ? -1 : a > b ? 1 : 0))
+  return ids.map((id) => ({
+    id,
+    label: repositoryDisplayName(id, repositories),
+    commit: commits[id] ?? '',
+    stale: staleRepositories.includes(id),
+  }))
 }
 
 const RESOURCE_LABEL: Record<ExclusiveResource, string> = { 'real-device': '真机', online: '线上环境' }
@@ -695,8 +717,8 @@ export function EnvTemplatePanel(props: { projectId: string; template?: EnvTempl
   )
 }
 
-export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onChanged: () => Promise<void> }) {
-  const { ticket, project, onChanged } = props
+export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onChanged: () => Promise<void>; activities?: Activity[] }) {
+  const { ticket, project, onChanged, activities } = props
   const lease = ticket.env
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<EnvStatusView | null>(null)
@@ -706,6 +728,13 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
   const [savingTemplate, setSavingTemplate] = useState(false)
   const configured = !!(project?.envTemplate || ticket.envOverride)
   const overrideJson = JSON.stringify(ticket.envOverride ?? {})
+  // #42 A6：合并后的有效模板没有服务 / 库 / 设备 / 线上 → 本票声明无验收预览（不显示失败 / 重试入口）。
+  const noPreview = envTemplateIsNoPreview(
+    configured ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) } : undefined,
+  )
+  const previewCommits = previewCommitView(ticket.env?.preview, project?.repositories, status?.preview?.staleRepositories ?? [])
+  // #42 D2：优先用详情已加载的活动流派生（与 alflow_env_status 同一口径），否则回落到环境状态里的计数。
+  const overrideCount = activities ? previewOverrideSummary(activities, ticket.id).count : (status?.previewOverrideCount ?? 0)
 
   const load = async () => {
     const r = await command<EnvStatusView>({ op: 'env.status', input: { ticketId: ticket.id } })
@@ -778,6 +807,21 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
   return (
     <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }} data-testid="ticket-env">
       {!configured && <div style={{ opacity: 0.5 }}>项目和当前任务都还没配测试环境模板（环境 → 测试环境）。</div>}
+      {noPreview && <div data-testid="env-no-preview" style={{ fontWeight: 600 }}>无验收预览（任务级声明）</div>}
+      {overrideCount > 0 && (
+        <div data-testid="preview-override-count" style={{ color: overrideCount >= 2 ? 'var(--af-warn)' : undefined }}>
+          本票已 {overrideCount} 次绕过预览门禁
+        </div>
+      )}
+      {previewCommits.length > 0 && (
+        <div data-testid="preview-commits" style={{ display: 'flex', flexWrap: 'wrap', fontSize: 11 }}>
+          {previewCommits.map((item, index) => (
+            <span key={item.id} style={{ ...mono, color: item.stale ? 'var(--af-danger)' : undefined }}>
+              {index > 0 ? ' · ' : ''}{item.label} {item.commit.slice(0, 12)}
+            </span>
+          ))}
+        </div>
+      )}
 
       <details data-testid="ticket-env-override">
         <summary style={{ cursor: 'pointer', opacity: 0.7 }}>
@@ -810,7 +854,7 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
         </div>
       </details>
 
-      {lease && (
+      {lease && !noPreview && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <div>
             <span style={{ opacity: 0.6 }}>状态：</span>
@@ -880,13 +924,13 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
         </div>
       )}
 
-      {configured && (!lease || lease.status === 'released' || lease.status === 'failed') && (
+      {configured && !noPreview && (!lease || lease.status === 'released' || lease.status === 'failed') && (
         <button type="button" style={btn} disabled={busy} onClick={() => void acquire()}>
           {busy ? '申请中…' : '申请测试环境'}
         </button>
       )}
-      {busy && <div style={{ opacity: 0.6 }}>正在申请测试环境…</div>}
-      {autoError && (
+      {busy && !noPreview && <div style={{ opacity: 0.6 }}>正在申请测试环境…</div>}
+      {autoError && !noPreview && (
         <div style={{ background: 'var(--af-danger-soft)', color: 'var(--af-danger)', borderRadius: 4, padding: 6 }}>{autoError}</div>
       )}
     </div>

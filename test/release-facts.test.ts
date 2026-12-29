@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
-import { releaseMemberTicketIds, runReleaseFactsReconciliation } from '../src/host/release-facts'
+import { RELEASE_FACTS_INTERVAL_MS, releaseMemberTicketIds, runReleaseFactsReconciliation } from '../src/host/release-facts'
 import { createPersistCheckScheduler, PERSIST_CHECK_AFTER_MS } from '../src/domain/persist-check'
 import { expectedReleaseVersion } from '../src/domain/release-verification'
 
@@ -92,7 +92,8 @@ async function setupRelease(version: string) {
   })
   await store.update((state) => {
     const t = state.tickets.find((item) => item.id === release.id)!
-    t.status = 'done'
+    // #114 B1：终态票不再对账 → #102 旧用例改用「在途发版票」形态（production-smoke）。
+    t.status = 'production-smoke'
     t.completion = { modeId: 'published', modeName: '已发布', version, at: clock++ }
     t.deployedRev = 'abc123'
     t.deployedAt = clock++
@@ -309,7 +310,7 @@ describe('#102 · C 审查 B1 回归 · 对账幂等与成员收窄', () => {
     })
     await store.update((state) => {
       const t = state.tickets.find((item) => item.id === release2.id)!
-      t.status = 'done'
+      t.status = 'production-smoke'
       t.completion = { modeId: 'published', modeName: '已发布', version: '1.36.99', at: clock++ }
       t.deployedRev = 'abc123'
       t.deployedAt = clock++
@@ -348,5 +349,88 @@ describe('#70 R6-1（顺手修，非阻断）：版本派生去掉前导 v', () 
       description: '',
       completion: { modeId: 'published', modeName: '已发布', version: 'v9.9.9', at: 1 },
     })).toBe('9.9.9')
+  })
+})
+describe('#114 B · 终态票不再对账 / 结果全同不写票 / 5min 间隔', () => {
+  it('B4：14 张 done 票 + 1 张在途票，连续 3 轮对账：done updatedAt 不变、outbox 不增长', async () => {
+    const doneIds: string[] = []
+    for (let i = 0; i < 14; i += 1) {
+      const { releaseId } = await setupRelease(`1.36.${38 + i}`)
+      doneIds.push(releaseId)
+    }
+    // setupRelease 现在造的是在途票；这 14 张改回终态 done（B4 场景）。
+    await store.update((state) => {
+      for (const id of doneIds) state.tickets.find((item) => item.id === id)!.status = 'done'
+    })
+    // 1 张在途发版票（stocking）：预置成与下一轮观测完全一致的对账结果 → same → 不写票。
+    const inflight = await service.createTicket({
+      projectId, title: '发版 9.9.9：在途发版票', workflowId: 'release-flow', creatorSessionId: 'main-1', autoDispatch: false,
+    })
+    expect((await getTicket(inflight.id)).status).toBe('stocking')
+    await store.update((state) => {
+      const t = state.tickets.find((item) => item.id === inflight.id)!
+      t.releaseVerification = {
+        expectedVersion: '9.9.9', observedVersion: '1.36.98', observedSha: 'b'.repeat(64),
+        source: 'https://feed.test/update.json', checkedAt: 1, mismatch: true,
+      }
+      t.updatedAt = 12_345
+    })
+    const updatedBefore = await Promise.all(doneIds.map(async (id) => (await getTicket(id)).updatedAt))
+    let storeChanges = 0
+    const off = store.onChange((list) => { storeChanges += list.length })
+    try {
+      for (let round = 0; round < 3; round += 1) {
+        const summary = await runReleaseFactsReconciliation({
+          service,
+          fetchImpl: jsonFetch({ version: '1.36.98', sha256: 'b'.repeat(64) }),
+          now: () => clock++,
+          feedUrl: 'https://feed.test/update.json',
+        })
+        expect(summary.checked).toBe(1) // 只对 1 张在途票；14 张 done 被跳过
+        expect(summary.mismatch).toBe(1)
+      }
+    } finally {
+      off()
+    }
+    const updatedAfter = await Promise.all(doneIds.map(async (id) => (await getTicket(id)).updatedAt))
+    expect(updatedAfter).toEqual(updatedBefore)
+    expect(storeChanges).toBe(0) // 无 store 变更 → 同步引擎 store.onChange 不入队 → outbox 不增长
+  })
+
+  it('B2：mismatch 结果全同 → 不写票面、不刷新 checkedAt（updatedAt 不变）', async () => {
+    const { releaseId } = await setupRelease('1.36.99')
+    const input = {
+      expectedVersion: '1.36.99', observedVersion: '1.36.98', observedSha: 'c'.repeat(64),
+      source: 'https://feed.test/update.json', checkedAt: 1_000, mismatch: true,
+    }
+    await service.recordReleaseVerification(releaseId, input, { replaceOutcome: true })
+    const once = await getTicket(releaseId)
+    expect(once.releaseVerification?.checkedAt).toBe(1_000)
+    const updatedOnce = once.updatedAt
+    await service.recordReleaseVerification(releaseId, { ...input, checkedAt: 9_999 }, { replaceOutcome: true })
+    const twice = await getTicket(releaseId)
+    expect(twice.updatedAt).toBe(updatedOnce)
+    expect(twice.releaseVerification?.checkedAt).toBe(1_000)
+    // 结果真的变了（observed 变了）→ 照常写。
+    await service.recordReleaseVerification(releaseId, { ...input, observedVersion: '1.36.97', checkedAt: 10_000 }, { replaceOutcome: true })
+    const changed = await getTicket(releaseId)
+    expect(changed.updatedAt).toBeGreaterThan(updatedOnce)
+    expect(changed.releaseVerification?.observedVersion).toBe('1.36.97')
+  })
+
+  it('B3：对账间隔常量 5min；没有在途发版票时直接 return，不发网络请求', async () => {
+    expect(RELEASE_FACTS_INTERVAL_MS).toBe(5 * 60_000)
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ version: '1.36.99' }), { status: 200 }))
+    const empty = await runReleaseFactsReconciliation({ service, fetchImpl: fetchSpy as unknown as typeof fetch })
+    expect(empty.checked).toBe(0)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    // 只有 done 票 → 仍无候选，不探测。
+    await setupRelease('1.36.99')
+    await store.update((state) => {
+      for (const item of state.tickets) if (item.workflowId === 'release-flow') item.status = 'done'
+    })
+    const afterDone = await runReleaseFactsReconciliation({ service, fetchImpl: fetchSpy as unknown as typeof fetch, now: () => clock++ })
+    expect(afterDone.checked).toBe(0)
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

@@ -413,7 +413,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     const call = (name: string, args: Record<string, unknown>) =>
       reg.get(name)!.execute(args, { agent: { sessionId: 'main-demo' }, signal: new AbortController().signal })
 
-    const created = await call('alflow_create_ticket', { projectId, title: '工具层 E2E 票' })
+    const created = await call('alflow_create_ticket', { route: { uiDesign: false, devKind: 'backend' }, projectId, title: '工具层 E2E 票' })
     expect(created.ok).toBe(true)
     const tid = created.ticket.id as string
 
@@ -437,7 +437,13 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     // merge 节点直接调用 alflow_merge_check + alflow_merge（合入 main + push origin/main）
     const mCheck = await call('alflow_merge_check', { ticketId: tid })
     expect(mCheck.ok).toBe(true)
-    const mRun = await call('alflow_merge', { ticketId: tid })
+    const noConfirm = await call('alflow_merge', { ticketId: tid })
+    expect(noConfirm.ok).toBe(false)
+    expect(noConfirm.error.code).toBe('confirmation_required')
+    const abortNoConfirm = await call('alflow_merge_abort', { ticketId: tid })
+    expect(abortNoConfirm.ok).toBe(false)
+    expect(abortNoConfirm.error.code).toBe('confirmation_required')
+    const mRun = await call('alflow_merge', { ticketId: tid, confirm: true })
     expect(mRun.ok).toBe(true)
     expect(mRun.pushed).toBe(true)
     const mainHead = await git(originBare, ['rev-parse', 'refs/heads/main'])

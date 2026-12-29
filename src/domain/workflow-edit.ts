@@ -67,6 +67,7 @@ const STEP_FIELDS: (keyof WorkflowStepDef)[] = [
   'transitionConditions', 'gate', 'timeoutMinutes', 'isStart',
   'critical', 'independent', 'evidence', 'requiredRoles', 'skippable',
   'approvalBy', 'approvalKind', 'requiresPreview', 'requiresAcceptedCommit', 'deploymentScope',
+  'acceptAlternativeEvidence',
   'requiresStagingRegression', 'requiresReleasePlan', 'requiresReleaseApproval', 'requiresReleaseLive',
   'recoveryKind',
   'awaitingRelease',

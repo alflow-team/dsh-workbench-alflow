@@ -239,13 +239,14 @@ describe('AC80 子任务不可单独合并', () => {
   it('QA-1 工具级：四个合并工具对子任务返回 ok:false + error.{code, parentTicketId, parentTicketNumber, number}', async () => {
     const { parent, children } = await family(1)
     const tools = new FakeTools()
-    registerAlflowTools(tools, service, new Set(['main-1']))
-    const exec = (sessionId = 'main-1') => ({ agent: { sessionId }, signal: new AbortController().signal })
+    // #105：合并工具按票所属项目校验调用方；本文件的项目 main 是 main。
+    registerAlflowTools(tools, service, new Set(['main']))
+    const exec = (sessionId = 'main') => ({ agent: { sessionId }, signal: new AbortController().signal })
     for (const [name, args] of [
-      ['alflow_merge', {}],
+      ['alflow_merge', { confirm: true }],
       ['alflow_merge_check', {}],
       ['alflow_record_merge', { commit: await git(repo, ['rev-parse', 'HEAD']) }],
-      ['alflow_merge_abort', {}],
+      ['alflow_merge_abort', { confirm: true }],
     ] as const) {
       const result = await tools.registered.get(name)!.execute({ ticketId: children[0]!.id, ...args }, exec())
       expect(result.ok, name).toBe(false)
@@ -905,7 +906,12 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     const project = await service.createProject({ name: 'Q', repoPath: repo, baseBranch: 'main', defaultWorkflowId: noQaFlow.templateId })
     await service.setProjectWorkflows({ projectId: project.id, workflowIds: [noQaFlow.templateId] })
     projectId = project.id
-    await service.setProjectEnvTemplate(project.id, { portPool: { from: 8700, count: 2 } })
+    // #42 A2：无服务 / 库 / 设备 / 线上的有效模板视为「声明无验收预览」，不再尝试部署；
+    // 本组用例要验证「集成预览构建失败 → 退避重试」，所以模板必须真有服务。
+    await service.setProjectEnvTemplate(project.id, {
+      portPool: { from: 8700, count: 2 },
+      services: [{ name: 'web', start: 'serve --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
+    })
     await store.update((state) => {
       state.projects.find((p) => p.id === project.id)!.delivery = { build: { command: 'exit 1' } } as never
     })
@@ -965,7 +971,7 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     expect(retried.waitReason).toBe('waiting_env')
   })
 
-  it('N2：环境开通失败（env.status=failed，环境巡检不清 waiting_env）→ 退避到期后 worker 仍重试；提醒文案写「环境开通失败」而不是「部署失败」', async () => {
+  it('N2：环境开通失败（env.status=failed，环境巡检不清 waiting_env）→ 退避到期后 worker 仍重试；main.result_missing 文案写「环境开通失败」而不是「部署失败」', async () => {
     const { parent } = await fallbackProjectWithFailingBuild()
     expect((await service.advanceParentIfReady(parent.id)).reason).toBe('preview_failed')
     // 模拟开通失败留下的状态：租约 failed、waiting_env 仍在（巡检对 failed 不清标记，避免 5 秒一次的失败重试死循环）。
@@ -975,9 +981,9 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
       p.integration!.previewRetryAt = Date.now() - 1_000
     })
     expect((await ticketOf(parent.id)).waitReason).toBe('waiting_env')
-    // 用户已读过第一次（构建失败）的提醒：重试后同一条被重开并换成「开通失败」的文案。
+    // 第一次（构建失败）的 main 队列提醒被读过：重试后同 fact 合并更新为「开通失败」文案，不新增第二条。
     await store.update((state) => {
-      for (const event of state.inbox ?? []) if (event.ticketId === parent.id && event.type === 'user_action_required') event.read = true
+      for (const event of state.inbox ?? []) if (event.ticketId === parent.id && event.messageType === 'main.result_missing') event.read = true
     })
     const settled = await service.settleParentDelivery()
     expect(settled).toEqual({ evaluated: 1, advanced: 0 })
@@ -987,12 +993,14 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     expect(retried.status).toBe('req-review')
     expect(retried.waitReason).toBe('waiting_env')
     const { state } = await service.read()
-    const reminder = (state.inbox ?? []).find((e) => e.ticketId === parent.id && e.type === 'user_action_required' && e.reason === 'decision_required')
+    // #130：预览失败提醒归 main 队列（main.result_missing），不再写 user_action_required。
+    const reminders = (state.inbox ?? []).filter((e) => e.ticketId === parent.id && e.messageType === 'main.result_missing')
+    const reminder = reminders.find((e) => e.detail?.includes('集成预览环境开通失败'))
     expect(reminder?.detail).toContain('集成预览环境开通失败')
     expect(reminder?.detail).toContain('alflow_deploy_preview')
-    // 同一条提醒只重开（未读）、不新增。
-    expect(reminder?.read).toBe(false)
-    expect((state.inbox ?? []).filter((e) => e.ticketId === parent.id && e.type === 'user_action_required')).toHaveLength(1)
+    // 同一条事实合并更新（main 队列 pending，不按 read 隐藏），不新增。
+    expect(reminders).toHaveLength(1)
+    expect(reminder).toMatchObject({ recipient: 'main', status: 'pending' })
   })
 })
 

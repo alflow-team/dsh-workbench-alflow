@@ -1,6 +1,5 @@
 // client 入口：Mac/Windows 统一以右侧任务面板接入 DSH，不注册独立工作台模式。
 import { WorkbenchPanel, type PanelProps } from './panel'
-import { startNotifyWatcher } from './notify'
 import { startUpdateWatcher } from './update-status'
 import { setResourceOpener, setUrlOpener } from './open'
 import { createDsh2WorkbenchService, type Dsh2WorkbenchServices } from './dsh2-service'
@@ -336,7 +335,7 @@ export function apply(ctx: WorkbenchContext) {
   let sidebarRightRef: SidebarRightApi | undefined
   let workspaceRowsRef: (() => Array<{ workspaceId: string; title?: string; path?: string; sessionIds?: readonly string[] }>) | undefined
 
-  // #16 客户端统一导航：入口层起长轮询（与面板挂载解耦），与 startNotifyWatcher 同层。
+  // #16 客户端统一导航：入口层起长轮询（与面板挂载解耦）。
   const navigationRuntime = createNavigationRuntime({
     source: createCommandNavigationSource(pageNavigationClientId()),
     clientId: pageNavigationClientId(),
@@ -395,8 +394,7 @@ export function apply(ctx: WorkbenchContext) {
     setupSidebarRight(ctx.sidebarRight)
   }
 
-  // 系统通知与面板挂载解耦（用户在别的会话 / 别的工作台里也要收得到）。
-  ctx.effect(() => startNotifyWatcher())
+  // #131：OS 通知整体移除（原 result 活动弹窗通道已删除）。本轮不新增任何 OS 通知。
   // 自动更新与面板是否打开无关：宿主报告 restarting 后，由常驻客户端触发 DSH 自带重载。
   ctx.effect(() => startUpdateWatcher())
 

@@ -70,6 +70,8 @@ export interface UserMessageLike {
 /** 平台 Agent 句柄的最小面（ctx.agents.get 的返回值）。 */
 export interface AgentLike {
   readonly id: string
+  /** 旧宿主 / 包装层可能只在 Agent 上挂 sessionId；新版 DSH 以 session.header.id 为准。 */
+  readonly sessionId?: string
   readonly status: 'idle' | 'running'
   steer(message: UserMessageLike): void
   followup(message: UserMessageLike): void
@@ -105,6 +107,43 @@ export interface AgentsLike {
   list?(): AgentLike[]
   /** DSH AsyncLocalStorage 发起方 Agent：PTC（run_code）嵌套工具调用时 exec.agent 为空，靠它拿真实调用方会话 id。 */
   currentInitiator?(): AgentLike | undefined
+}
+
+/**
+ * #114：从宿主 Agent / PTC 信封里抠出会话身份。`session.header.id` 是 DSH 的稳定事实源
+ * （Session.id / Agent.id 都由它派生，Registry 会校验三者一致）；同时收集可能残留的旧 id：
+ * Agent / 包装层上的 `sessionId`、`session.id`、`id`，以及 DSH rewind 子会话的 `header.parentSession`
+ * （rewind 子会话接替源会话，是同一段对话的新 id；side / 普通 fork 不是同一对话，不收）。
+ * `id` 为规范身份，`ids` 为同一对话的全部候选 id（规范身份在首位）。
+ */
+export function sessionIdentityOf(value: unknown): { id?: string; ids: string[] } {
+  const root = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+  if (!root) return { ids: [] }
+  const session = root.session && typeof root.session === 'object' && !Array.isArray(root.session)
+    ? root.session as Record<string, unknown>
+    : undefined
+  const header = session?.header && typeof session.header === 'object' && !Array.isArray(session.header)
+    ? session.header as Record<string, unknown>
+    : undefined
+  const pick = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+  const headerId = pick(header?.id)
+  const sessionId = pick(session?.id)
+  const agentId = pick(root.id)
+  const legacySessionId = pick(root.sessionId)
+  const sessionSessionId = pick(session?.sessionId)
+  const canonical = headerId ?? sessionId ?? agentId ?? legacySessionId ?? sessionSessionId
+  const ids: string[] = []
+  for (const candidate of [canonical, headerId, sessionId, agentId, legacySessionId, sessionSessionId]) {
+    if (candidate && !ids.includes(candidate)) ids.push(candidate)
+  }
+  // DSH rewind 子会话：header.origin === 'rewind' + parentSession 是正在接替源会话的同一对话。
+  if (header?.origin === 'rewind') {
+    const parent = pick(header.parentSession)
+    if (parent && !ids.includes(parent)) ids.push(parent)
+  }
+  return { ...(canonical ? { id: canonical } : {}), ids }
 }
 
 /** ctx.workingDirectory：DSH 会话当前真实工作目录（不是可能滞后的 Session header cwd）。 */

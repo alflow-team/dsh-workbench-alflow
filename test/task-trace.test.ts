@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { buildTaskTimeline, buildTaskTrace } from '../client/task-trace'
+import { TRACE_PAGE_SIZE, tracePage } from '../client/trace-paging'
 import type { Activity, ExecutionRecord, InboxEvent, NodeRoundView, Ticket } from '../client/api'
 
 const ticket = {
@@ -105,6 +106,21 @@ describe('任务轨迹分组', () => {
     expect(trace.nodes[0]?.events.some((item) => ['dispatch', 'result'].includes(item.type))).toBe(false)
   })
 
+  it('B5：notify_user 的「📨 给用户留言」main 活动保留在任务轨迹互动里（不再按文案排除，也不重放 inbox）', () => {
+    const trace = buildTaskTrace({
+      ticket,
+      executionRecords: [],
+      rounds: [],
+      messages: [],
+      activities: [
+        activity({ id: 'notify', type: 'comment', actor: 'main', text: '📨 给用户留言（待你确认）：确认方案', at: 10 }),
+        activity({ id: 'log', type: 'comment', actor: 'log', text: '内部留痕：main 与 log 的历史记录', at: 11 }),
+      ],
+    })
+    expect(trace.main.interactions.map((item) => item.id).sort()).toEqual(['log', 'notify'])
+    expect(trace.main.messages).toEqual([])
+  })
+
   it('main、各角色轮次、Agent 留言和用户互动混成一个时间倒序时间线', () => {
     const executionRecords: ExecutionRecord[] = [
       { id: 'main-exec', kind: 'text', text: 'main 输出', at: 10 },
@@ -153,7 +169,9 @@ describe('任务轨迹分组', () => {
     expect(source).toContain('任务轨迹')
     expect(source).toContain('ExecutionRecordCard')
     expect(source).toContain('buildTaskTimeline')
-    expect(source).toContain('traceTimeline.map')
+    // 长票按页渲染：时间流仍由 traceTimeline 生成，只把当前页交给渲染。
+    expect(source).toContain('visibleTraceTimeline.map')
+    expect(source).toContain('tracePage(')
     expect(source).toContain('所有角色的执行内容、main 和用户互动按时间倒序混排')
     expect(source).toContain('processStepItems')
     expect(source).not.toContain('根分支')
@@ -164,5 +182,25 @@ describe('任务轨迹分组', () => {
     expect(source).not.toContain("['activity', '活动'")
     expect(source).not.toContain('执行记录与活动')
     expect(source).not.toContain('function AgentMessages')
+  })
+
+  it('长票（300 条执行记录 + 87 轮）的时间流计算快于 2s，首屏只渲染一页', () => {
+    const rounds = Array.from({ length: 87 }, (_, index) => round('dev-backend', index + 1, index))
+    const records = Array.from({ length: 300 }, (_, index): ExecutionRecord => ({
+      id: `long-${index}`,
+      nodeId: 'dev-backend',
+      round: (index % 87) + 1,
+      kind: 'text',
+      text: 'x'.repeat(200),
+      at: index,
+    }))
+    const started = performance.now()
+    const trace = buildTaskTrace({ ticket, executionRecords: records, rounds, messages: [], activities: [] })
+    const timeline = buildTaskTimeline(trace, { rounds, executionRecords: records })
+    const elapsed = performance.now() - started
+    expect(timeline).toHaveLength(87)
+    expect(tracePage(timeline, TRACE_PAGE_SIZE).visible).toHaveLength(TRACE_PAGE_SIZE)
+    // 首屏渲染只处理 20 行；时间流本身的计算必须远低于 2s 的详情预算。
+    expect(elapsed).toBeLessThan(2000)
   })
 })

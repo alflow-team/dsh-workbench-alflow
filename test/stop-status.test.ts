@@ -56,8 +56,32 @@ function openRound(patch: Partial<NodeRoundView> = {}): NodeRoundView {
 }
 
 describe('classifyStopStatus（纯硬信号）', () => {
-  it('待用户反馈：未读 feedback/review 留言、waiting_human、questions、平台待审批均命中', () => {
-    const inbox: InboxEvent[] = [
+  it('#131 待用户反馈：只认 canonical user pending 待办 + waiting_human/openQuestions + 平台原生等待', () => {
+    const fact = {
+      id: 'u-1',
+      type: 'agent_message',
+      projectId: 'p-1',
+      ticketId: 't-1',
+      title: '验收交付物',
+      detail: '详情只给处理区',
+      whatUserMustDo: '请验收',
+      actor: 'user',
+      read: false,
+      createdAt: 2000,
+      recipient: 'user',
+      status: 'pending',
+      messageType: 'user.acceptance',
+      action: { label: '去验收', target: { surface: 'ticket', ticketId: 't-1', focus: 'acceptance' } },
+      revision: 1,
+    } as unknown as InboxEvent
+    const s1 = classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: [fact] })
+    expect(s1).toMatchObject({ kind: 'waiting_feedback', label: '待用户反馈', detail: '有需要你处理的待办', feedbackInboxId: 'u-1', feedbackFocus: 'acceptance', canContinue: true })
+    // A-7：状态条不复制 whatUserMustDo / detail 正文
+    expect(s1?.detail).not.toBe('请验收')
+    expect(JSON.stringify(s1)).not.toContain('详情只给处理区')
+
+    // legacy 未读 feedback 留言不再让用户详情显示“待用户反馈”
+    const legacy: InboxEvent[] = [
       {
         id: 'in-1',
         type: 'agent_message',
@@ -71,8 +95,39 @@ describe('classifyStopStatus（纯硬信号）', () => {
         createdAt: 2000,
       },
     ]
-    const s1 = classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: inbox })
-    expect(s1).toMatchObject({ kind: 'waiting_feedback', label: '待用户反馈', detail: '请确认 3 个口径', feedbackInboxId: 'in-1', canContinue: true })
+    const sLegacy = classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: legacy })
+    expect(sLegacy?.kind).not.toBe('waiting_feedback')
+
+    // main-only / log / 缺字段事实同样不算
+    const mainFact = { ...fact, id: 'm-1', recipient: 'main' } as unknown as InboxEvent
+    const missing = { ...fact, id: 'bad-1', whatUserMustDo: '' } as unknown as InboxEvent
+    expect(classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: [mainFact, missing] })?.kind).not.toBe('waiting_feedback')
+
+    // #131 审查 N4：复用 canonical 准入——畸形 target（缺 focus / 缺 projectId / 非 http(s) / 非 URL）不得显示待用户反馈
+    const badTargets: unknown[] = [
+      { surface: 'ticket', ticketId: 't-1' },
+      { surface: 'project', focus: 'main-settings' },
+      { surface: 'external', url: 'javascript:alert(1)' },
+      { surface: 'external', url: 'not a url' },
+      { surface: 'external', url: '/relative' },
+      {},
+      null,
+    ]
+    for (const [index, target] of badTargets.entries()) {
+      const malformed = { ...fact, id: `bad-target-${index}`, action: { label: '去处理', target } } as unknown as InboxEvent
+      const status = classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: [malformed] })
+      expect(status?.kind, JSON.stringify(target)).not.toBe('waiting_feedback')
+    }
+    const external = {
+      ...fact,
+      id: 'u-external',
+      action: { label: '打开通知', target: { surface: 'external', url: 'https://example.com/notice' } },
+    } as unknown as InboxEvent
+    expect(classifyStopStatus({ ticket: baseTicket(), rounds: [openRound()], unreadInbox: [external] })).toMatchObject({
+      kind: 'waiting_feedback',
+      feedbackInboxId: 'u-external',
+      canContinue: true,
+    })
 
     const s2 = classifyStopStatus({
       ticket: baseTicket({
@@ -81,12 +136,10 @@ describe('classifyStopStatus（纯硬信号）', () => {
       }),
       rounds: [openRound()],
     })
-    expect(s2).toMatchObject({
-      kind: 'waiting_feedback',
-      label: '待用户反馈',
-      detail: '登录回调地址用测试服还是正式服？',
-    })
+    expect(s2).toMatchObject({ kind: 'waiting_feedback', label: '待用户反馈', detail: '任务正在等待你的确认或回复' })
+    expect(s2?.feedbackTitle).toBe('登录回调地址用测试服还是正式服？')
 
+    // 子代理 ALFLOW_RESULT.questions 归 main 队列，不再推导用户等待
     const s3 = classifyStopStatus({
       ticket: baseTicket(),
       rounds: [openRound()],
@@ -106,8 +159,9 @@ describe('classifyStopStatus（纯硬信号）', () => {
         ],
       },
     })
-    expect(s3).toMatchObject({ kind: 'waiting_feedback', label: '待用户反馈', detail: '线上回调地址是什么？' })
+    expect(s3?.kind).not.toBe('waiting_feedback')
 
+    // 平台原生用户输入等待仍保留
     const s4 = classifyStopStatus({
       ticket: baseTicket(),
       rounds: [openRound()],

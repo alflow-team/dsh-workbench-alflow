@@ -27,6 +27,8 @@ export interface EnvRuntime {
   exec(file: string, args: string[], options?: EnvRunOptions): Promise<EnvRunResult>
   /** 后台起一个服务进程（detached + unref），日志追加到 logFile。 */
   spawnShell(command: string, options: { cwd?: string; env?: NodeJS.ProcessEnv; logFile?: string; redact?: readonly string[] }): Promise<{ pid: number }>
+  /** 按 argv 后台起进程（不经过 shell）。AVD 等用这个，避免对来自设备配置的字符串做 shell 拼接。 */
+  spawnExec?(file: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; logFile?: string; redact?: readonly string[] }): Promise<{ pid: number }>
   /** 读文本文件尾部（服务日志诊断用）；不存在 / 读不到返回 undefined。读取方负责脱敏。 */
   readText?(path: string, maxBytes?: number): Promise<string | undefined>
   /** 结束进程：按进程组 SIGTERM，2s 后还活着再 SIGKILL（P1-6）。 */
@@ -206,6 +208,36 @@ export function createNodeEnvRuntime(): EnvRuntime {
         // 保留带真实 PID 的启动头，后续清理时可以和进程组对应。
         await appendFile(logFile, `# spawned pid=${child.pid ?? 0}\n`).catch(() => undefined)
       }
+      child.unref()
+      if (!child.pid) throw new Error('服务进程启动失败（没有 pid）。')
+      return { pid: child.pid }
+    },
+    async spawnExec(file, args, options) {
+      const logFile = options.logFile
+      if (logFile) {
+        const dir = dirname(logFile)
+        await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+        await chmod(dir, 0o700).catch(() => undefined)
+        await rotateLogFile(logFile)
+        await open(logFile, 'a', 0o600).then((h) => h.close()).catch(() => undefined)
+        await chmod(logFile, 0o600).catch(() => undefined)
+      } else {
+        await mkdir(options.cwd ?? '.', { recursive: true }).catch(() => undefined)
+      }
+      if (logFile) {
+        await appendFile(logFile, `# ${new Date().toISOString()} pid=unknown ${redactSecretValues([file, ...args].join(' '), options.redact)}\n`).catch(() => undefined)
+      }
+      const logHandle = logFile ? await open(logFile, 'a').catch(() => undefined) : undefined
+      const stdio: ['ignore', 'ignore' | number, 'ignore' | number] = ['ignore', logHandle?.fd ?? 'ignore', logHandle?.fd ?? 'ignore']
+      const child = spawn(file, args, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        detached: true,
+        windowsHide: true,
+        stdio,
+      })
+      if (logHandle) await logHandle.close().catch(() => undefined)
+      if (logFile) await appendFile(logFile, `# spawned pid=${child.pid ?? 0}\n`).catch(() => undefined)
       child.unref()
       if (!child.pid) throw new Error('服务进程启动失败（没有 pid）。')
       return { pid: child.pid }

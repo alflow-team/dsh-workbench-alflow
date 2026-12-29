@@ -576,10 +576,11 @@ describe('#40 F4 中断 / 无结果后先看更早轮次', () => {
       state.obligations = state.obligations!.filter((o) => !earlierKeys.includes(o.dedupeKey))
     })
     await service.syncWorkObligations({ now: Date.now(), isRunning: () => false })
-    const writeback = (await active('decision')).find((o) => o.dedupeKey.includes(':dev:1:') && o.dedupeKey.endsWith(':writeback'))
-    expect(writeback?.reason).toBe('第 1 轮已结束但缺少可解析结果，需要回读或人工处理')
+    // #112 R1-5：r1 回写 completed（无 verdict）按路线唯一去向自动推进，不再落 writeback 决策。
+    const advance = (await active('advance')).find((o) => o.dedupeKey.includes(':dev:1:'))
+    expect(advance).toBeTruthy()
     // main 的待办已在 r1 结算时入队（同一 kind 只留一条活跃项），不会因为 r2 中断再补一条，更不会变成 recover。
-    expect((await active('decision')).map((o) => o.dedupeKey).some((k) => k.includes(':dev:1:'))).toBe(true)
+    expect((await active('advance')).map((o) => o.dedupeKey).some((k) => k.includes(':dev:1:'))).toBe(true)
     const activities = (await service.snapshot()).state.activities.filter((a) => a.ticketId === ticketId && a.actor === 'host' && a.type === 'comment')
     expect(activities.some((a) => a.round === 2 && a.text.includes('第 2 轮无结果，但第 1 轮已结算，不重派'))).toBe(true)
     // 重复 sync 不重复记活动。
@@ -594,16 +595,18 @@ describe('#40 F4 中断 / 无结果后先看更早轮次', () => {
     expect((await active('decision')).map((o) => o.dedupeKey).some((k) => k.endsWith(':failed'))).toBe(true)
   })
 
-  it('反例：该节点本次进入内没有任何已结算轮次 → 维持现状，产生 recover', async () => {
+  it('反例：该节点本次进入内没有任何已结算轮次 → #112 R4 自动结算后重新 dispatch', async () => {
     await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(ticketId, 'dev', 'round1-child-0001')
     await service.markNodeInterrupted(ticketId, 'dev', { reason: 'mid_turn', now: Date.now(), autoResume: false })
     await service.syncWorkObligations({ now: Date.now(), isRunning: () => false })
-    expect(await active('recover')).toHaveLength(1)
+    // #112 R4：interrupted 轮次会话不存活且无结果 → 自动结算 superseded，然后按 R1 无轮次重新 dispatch。
+    expect(await active('recover')).toHaveLength(0)
+    expect(await active('dispatch')).toHaveLength(1)
     expect((await service.snapshot()).state.activities.filter((a) => a.ticketId === ticketId && a.text.includes('不重派'))).toHaveLength(0)
   })
 
-  it('反例：更早轮次属于上一次进入（之后节点被重新进入）→ 不算，仍 recover', async () => {
+  it('反例：更早轮次属于上一次进入（之后节点被重新进入）→ 不算，仍 dispatch', async () => {
     await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(ticketId, 'dev', 'round1-child-0001')
     const r1Started = (await currentRef()).startedAt
@@ -619,7 +622,8 @@ describe('#40 F4 中断 / 无结果后先看更早轮次', () => {
     })
     await service.markNodeInterrupted(ticketId, 'dev', { reason: 'mid_turn', now: Date.now(), autoResume: false })
     await service.syncWorkObligations({ now: Date.now(), isRunning: () => false })
-    expect(await active('recover')).toHaveLength(1)
+    expect(await active('recover')).toHaveLength(0)
+    expect(await active('dispatch')).toHaveLength(1)
   })
 
   it('worker：已入队的 recover 项不启动子代理；反例（无更早结算）照常启动', async () => {

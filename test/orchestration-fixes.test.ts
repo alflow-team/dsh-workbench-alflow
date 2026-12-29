@@ -167,9 +167,10 @@ describe('P0-1 派发队列：可失效、可重派、可观测', () => {
     expect(r.note).toContain('上次错误：startActivation 429')
   })
 
-  it('AC-1-3 模拟 429：recover 退避 +1m / +5m / +15m；第 4 次仍失败 → failed + waiting_human + user_action_required（含重派 / 换模型建议）', async () => {
-    const ticket = await ticketAt('429 退避', 'dev-backend')
-    const { subagents } = fakeSubagents({ failWith: new Error('429 Too Many Requests: 5h limit exceeded') })
+  it('AC-1-3 普通失败（非限流）：recover 退避 +1m / +5m / +15m；第 4 次仍失败 → failed + waiting_human + user_action_required（含重派 / 换模型建议）', async () => {
+    const ticket = await ticketAt('普通失败退避', 'dev-backend')
+    // #80 起 429 是独立退避表；这里验证的是「普通失败仍走原退避 / 转人工路径」。
+    const { subagents } = fakeSubagents({ failWith: new Error('startActivation 模拟普通失败') })
     const worker = createWorkObligationWorker({
       service,
       getAgents: () => ({ get: (id) => (id === 'main-1' ? parentAgent(id) : undefined) }),
@@ -203,12 +204,12 @@ describe('P0-1 派发队列：可失效、可重派、可观测', () => {
     worker.dispose()
     // 第 1/2/3 次失败分别 +1m / +5m / +15m；第 4 次失败转 failed（-1 表示没有再排退避）。
     expect(backoffs).toEqual([60_000, 300_000, 900_000, -1])
-    expect(followedItem.lastError).toContain('429')
+    expect(followedItem.lastError).toContain('模拟普通失败')
     const after = await service.read()
     expect(after.state.tickets.find((t) => t.id === ticket.id)?.waitReason).toBe('waiting_human')
     const inbox = after.state.inbox!.filter((e) => e.ticketId === ticket.id && e.type === 'user_action_required' && !e.read)
     expect(inbox).toHaveLength(1)
-    expect(inbox[0]!.detail).toContain('429')
+    expect(inbox[0]!.detail).toContain('模拟普通失败')
     expect(inbox[0]!.detail).toContain('alflow_dispatch(force=true)')
     expect(inbox[0]!.detail).toContain('换模型')
     // 退避表本身：dispatch / recover 第 1-3 次有退避，其它 kind 没有。
@@ -461,7 +462,12 @@ describe('P0-2 预览与环境：只约束需要它的节点', () => {
     await initGitRepository(repo, { branch: 'main' })
     service.setEnvRuntime(new FakeRuntime(clock))
     service.setPaths({ root })
-    await service.setProjectEnvTemplate(projectId, { portPool: { from: 8700, count: 2 } })
+    // #42 A2：无服务 / 库 / 设备 / 线上的有效模板会被当成「声明无验收预览」不再部署预览；
+    // 本用例要验证的是「部署失败文案」，所以模板必须真有服务。
+    await service.setProjectEnvTemplate(projectId, {
+      portPool: { from: 8700, count: 2 },
+      services: [{ name: 'web', start: 'serve --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
+    })
     await store.update((state) => {
       const project = state.projects.find((p) => p.id === projectId)!
       project.repoPath = repo
