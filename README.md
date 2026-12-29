@@ -126,3 +126,12 @@ secrets 以明文存放在本机数据目录的 `secrets.json`（`0600` 权限�
 - 只开 issue，不接受外部 PR；本仓库由私有仓库自动导出
 - 不含第 2 节列出的能力
 - 反馈：请按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 issue；安全漏洞走 [SECURITY.md](SECURITY.md)
+
+## 12. 从 DSH 市场安装
+
+DSH 的 **Discover** 页（插件 → 实验性插件 → 自定义插件索引）可以添加社区索引源，添加后搜索 `alflow` 即可找到并安装本插件：
+
+- awesome-dsh-plugin：`https://awesome-dsh-plugin.com/index.json`
+- dshopen.org：`https://dshopen.org/index.json`
+
+也可以直接在插件页用 Git 地址安装本仓库：`dsh plugin add git+https://github.com/alflow-team/dsh-workbench-alflow.git`

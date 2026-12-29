@@ -1881,6 +1881,18 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           </button>
         </div>
       )}
+      {WORKBENCH_VARIANT === 'oss' && (
+        <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, fontSize: 11, opacity: 0.8 }}>
+          <span>需要登录 / 跨设备协作？</span>
+          <button
+            type="button"
+            onClick={() => void openHref('https://alflow.cn')}
+            style={{ background: 'transparent', border: 0, padding: 0, color: 'var(--af-accent)', cursor: 'pointer', fontSize: 11, textDecoration: 'underline' }}
+          >
+            使用完整版 → alflow.cn
+          </button>
+        </div>
+      )}
       <SkipRemainingDialog
         ask={skipAsk ? { to: skipAsk.to, nodes: skipAsk.nodes } : null}
         onConfirm={confirmSkip}

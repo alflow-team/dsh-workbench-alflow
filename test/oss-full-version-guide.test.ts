@@ -9,6 +9,7 @@ describe('开源版的完整版引导（纯链接，不含账号界面）', () =
     expect(panel).toContain("WORKBENCH_VARIANT === 'oss'")
     expect(panel).toContain("openHref('https://alflow.cn')")
     expect(panel).toContain('需要登录 / 跨设备协作？了解完整版')
+    expect(panel).toContain('使用完整版 → alflow.cn')
   })
 
   it('引导不引入登录入口：面板里没有账号 / 登录按钮', () => {
