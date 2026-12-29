@@ -126,6 +126,7 @@ secrets 以明文存放在本机数据目录的 `secrets.json`（`0600` 权限�
 - 只开 issue，不接受外部 PR；本仓库由私有仓库自动导出
 - 不含第 2 节列出的能力
 - 反馈：请按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 issue；安全漏洞走 [SECURITY.md](SECURITY.md)
+- 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
 
 ## 12. 从 DSH 市场安装
 
