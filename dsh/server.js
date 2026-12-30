@@ -269,6 +269,9 @@ var AGENT_MESSAGE_UNREAD_MAX = 5;
 var UNBOUND_ROUND_EXPIRE_MS = 10 * 6e4;
 var RECOVER_BACKOFF_MS = [6e4, 3e5, 9e5];
 var STALE_RUNNING_EXPIRE_MS = 10 * 6e4;
+var SETTLEMENT_GRACE_MS = 6e4;
+var SETTLEMENT_SWEEP_EVERY_MS = 6e4;
+var STALE_GRACE_MS = SETTLEMENT_GRACE_MS + SETTLEMENT_SWEEP_EVERY_MS;
 var NOTIFY_MERGE_WINDOW_MS = 30 * 6e4;
 function stepRequiresEnv(step) {
   return !!step && (step.requiresPreview === true || step.requiresEnv === true);
@@ -5021,6 +5024,13 @@ function deriveRoundOutcome(events, fallbackText) {
     ...earlySentinel ? { earlySentinel: true } : {}
   };
 }
+function autoSettleOf(outcome, gate = false) {
+  const gateMissingVerdict = gate && outcome.status === "completed" && !outcome.verdict;
+  const rateLimitAutoFailed = outcome.rateLimit === true && !outcome.hasSentinel && !gateMissingVerdict;
+  const autoStatus = rateLimitAutoFailed ? "failed" : outcome.status === "completed" || outcome.status === "failed" ? outcome.status : void 0;
+  const autoSettle = !!autoStatus && !gateMissingVerdict && (rateLimitAutoFailed || !outcome.conflict);
+  return { gateMissingVerdict, rateLimitAutoFailed, ...autoStatus ? { autoStatus } : {}, autoSettle };
+}
 
 // src/domain/workflow-import.ts
 function checkImportedWorkflow(raw) {
@@ -7597,7 +7607,7 @@ function buildLaunch(task) {
     "\u5982\u679C\u786E\u5B9E\u8981\u95EE\uFF1A\u4E00\u6B21\u95EE\u6E05\uFF0C\u7ED9\u51FA\u63A8\u8350\u9009\u9879\u548C\u9ED8\u8BA4\u9009\u62E9\uFF0C\u5E76\u8BF4\u660E\u4F60\u4F1A\u6309\u9ED8\u8BA4\u7EE7\u7EED\uFF1B\u4E0D\u8981\u8FDE\u73AF\u8FFD\u95EE\uFF0C\u4E5F\u4E0D\u8981\u7528 alflow_ask_user \u786E\u8BA4\u81EA\u5DF1\u80FD\u51B3\u5B9A\u7684\u4E8B\u3002\u53EA\u662F\u540C\u6B65\u8FDB\u5C55 / \u8BF7\u9A8C\u6536\uFF0C\u7528 alflow_notify_user\uFF08\u975E\u963B\u585E\uFF09\u3002",
     "\u4F60\u662F\u8282\u70B9\u5B50\u4EE3\u7406\uFF1A\u7528\u6237\u4E0D\u4F1A\u76F4\u63A5\u56DE\u590D\u4F60\u7684\u4F1A\u8BDD\uFF0C\u63D0\u95EE\u901A\u5E38\u5F97\u4E0D\u5230\u56DE\u7B54\u3002\u9700\u8981\u7528\u6237\u51B3\u7B56\u65F6\u628A\u95EE\u9898\u548C\u4F60\u7684\u9ED8\u8BA4\u65B9\u6848\u5199\u8FDB questions\uFF0C\u7136\u540E\u7EE7\u7EED\u505A\uFF1B\u53EA\u6709\u786C\u963B\u585E\u624D\u7528 ask_user\u3002"
   ].join("\n");
-  const OUTPUT_CONTRACT = "\u8F93\u51FA\u7EA6\u5B9A\uFF1A\u6B63\u6587\u7167\u5E38\u5199\u5DE5\u4F5C\u8BB0\u5F55\u548C\u7ED3\u8BBA\uFF1B\u6700\u540E\u53E6\u8D77\u4E00\u884C\u8F93\u51FA <<<ALFLOW_RESULT>>> \u52A0\u4E00\u4E2A JSON \u5BF9\u8C61\uFF1Astatus\uFF08completed | failed | blocked\uFF09\u3001summary\uFF08\u7ED9\u7F16\u6392\u4F1A\u8BDD\u770B\u7684\u7ED3\u8BBA\u6458\u8981\uFF09\u3001gate \u8282\u70B9\u518D\u5E26 verdict\uFF08pass | fail\uFF09\uFF0C\u53EF\u9009 outputs / questions \u5B57\u7B26\u4E32\u6570\u7EC4\u3002\u7F16\u6392\u4F1A\u8BDD\u636E\u6B64\u56DE\u5199\u7ED3\u679C\uFF1B\u6CA1\u6709\u8FD9\u4E2A\u5757\u5C31\u8981\u9760 main \u624B\u52A8\u56DE\u5199\u3002";
+  const OUTPUT_CONTRACT = "\u8F93\u51FA\u7EA6\u5B9A\uFF1A\u5B8C\u6210\u540E\u5FC5\u987B\u5148\u8C03\u7528 alflow_record_node_result \u56DE\u5199\u672C\u8F6E\u7ED3\u679C\u3002\u6B63\u6587\u7167\u5E38\u5199\u5DE5\u4F5C\u8BB0\u5F55\u548C\u7ED3\u8BBA\uFF1B\u6700\u540E\u53E6\u8D77\u4E00\u884C\u4ECD\u8F93\u51FA <<<ALFLOW_RESULT>>> \u52A0\u4E00\u4E2A JSON \u5BF9\u8C61\uFF1Astatus\uFF08completed | failed | blocked\uFF09\u3001summary\uFF08\u7ED9\u7F16\u6392\u4F1A\u8BDD\u770B\u7684\u7ED3\u8BBA\u6458\u8981\uFF09\u3001gate \u8282\u70B9\u518D\u5E26 verdict\uFF08pass | fail\uFF09\uFF0C\u53EF\u9009 outputs / questions \u5B57\u7B26\u4E32\u6570\u7EC4\u2014\u2014\u8FD9\u4E2A\u5757\u4EC5\u4F5C\u4E3A\u5BBF\u4E3B\u515C\u5E95\uFF08\u672A\u56DE\u5199\u65F6 60s \u540E\u81EA\u52A8\u7ED3\u7B97 / main \u4EE3\u7B7E\u65F6\u5F15\u7528\uFF09\uFF0C\u4E0D\u80FD\u4EE3\u66FF\u56DE\u5199\u3002\u6CA1\u56DE\u5199\u4E5F\u6CA1\u6709\u5757\uFF0C\u8BE5\u8F6E\u4F1A\u88AB\u5224\u4E3A\u65E0\u7ED3\u679C\u3002";
   const NOTIFY_USER_HINT = [
     "\u3010\u7ED9\u7528\u6237\u7559\u8A00\uFF1Aalflow_notify_user\u3011\u9700\u8981\u7528\u6237\u770B\u4E00\u773C\u3001\u7ED9\u8BC4\u4EF7\u6216\u786E\u8BA4\u65B9\u5411\uFF0C\u4F46\u4F60\u4E0D\u7B49\u56DE\u7B54\u4E5F\u80FD\u7EE7\u7EED\u65F6\uFF0C\u7528 alflow_notify_user \u5199\u4E00\u6761\u6536\u4EF6\u7BB1\u7559\u8A00\uFF08\u975E\u963B\u585E\uFF0C\u4E0D\u6539\u4EFB\u52A1\u72B6\u6001\uFF09\u3002\u786E\u5B9E\u5FC5\u987B\u7B49\u7528\u6237\u56DE\u7B54\u624D\u80FD\u7EE7\u7EED\uFF0C\u624D\u7528 alflow_ask_user\uFF08\u4F1A\u6807\u8BB0\u7B49\u5F85\u4EBA\u7C7B\u51B3\u7B56\uFF09\uFF0C\u4E0D\u8981\u7528 notify\u3002kind \u9009 review\uFF08\u8BF7\u8BC4\u4EF7\uFF09/ feedback\uFF08\u8BF7\u786E\u8BA4\uFF09/ info\uFF08\u8FDB\u5C55\u901A\u77E5\uFF09\uFF0Ctitle \u226440 \u5B57\uFF0Cmessage \u22641000 \u5B57\uFF0CticketId \u7528\u4EFB\u52A1\u4FE1\u5C01\u91CC\u7684\u3002",
     "\u9002\u5408\u53D1\uFF1A",
@@ -10060,6 +10070,7 @@ function assertValidDeployRev(value) {
 function isReleaseShipmentNode(step) {
   if (!step) return false;
   if (step.approvalBy === "user" && step.approvalKind === "release") return false;
+  if (step.requiresReleasePlan === true) return false;
   const shipment = step.id === "production-deploy" || step.id === "production-smoke" || step.evidence === "deploy" || step.deploymentScope === "production" || step.requiresReleaseLive === true || step.requiresReleaseApproval === true;
   if (shipment) return true;
   if (step.recoveryKind) return false;
@@ -10135,6 +10146,7 @@ function moveCrossesReleaseApprovalBoundary(ticket, target, edgeKind) {
   if (target === "blocked" || target === "cancelled") return false;
   const targetStep = findStep(ticket.workflowSteps, target);
   if (targetStep?.approvalBy === "user" && targetStep.approvalKind === "release") return false;
+  if (targetStep?.requiresReleasePlan === true && !releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(target)) return false;
   const sourceStep = findStep(ticket.workflowSteps, ticket.status);
   const gates = releaseApprovalGateIds(ticket.workflowSteps);
   const targetOnApprovedSide = releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(target) || isReleaseShipmentNode(targetStep) || isFinalStatus(target);
@@ -10174,6 +10186,19 @@ function releaseGateEditViolation(current, next, pending = []) {
     if (isGate) continue;
     const weakened = releaseStepSemanticWeakening(step, nextStep);
     if (weakened) return `\u524A\u5F31\u53D1\u7248\u6BB5\u8282\u70B9\u300C${id}\u300D\u7684\u8BED\u4E49\u5B57\u6BB5 ${weakened}`;
+  }
+  const hasDeploySemantics = (step) => step.evidence === "deploy" || step.deploymentScope != null;
+  const currentStepById = /* @__PURE__ */ new Map();
+  for (const step of current.steps ?? []) {
+    const id = stepIdOf(step);
+    if (id) currentStepById.set(id, step);
+  }
+  for (const step of next.steps ?? []) {
+    const id = stepIdOf(step);
+    if (!id || !(hasDeploySemantics(step) && step.requiresReleasePlan === true)) continue;
+    const before = currentStepById.get(id);
+    if (before && hasDeploySemantics(before) && before.requiresReleasePlan === true) continue;
+    return `\u7ED9\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\u300C${id}\u300D\u65B0\u589E requiresReleasePlan\uFF08\u4F1A\u63A9\u76D6\u90E8\u7F72\u8BED\u4E49\u3001\u8BA9\u5BA1\u6279\u540E\u5224\u5B9A\u5931\u660E\uFF09`;
   }
   const gateIds = releaseApprovalGateIds(current.steps);
   for (const id of gateIds) {
@@ -10539,6 +10564,21 @@ var DEPLOY_AUTO_ADVANCE_FALLBACK_HINT = '\u5BBF\u4E3B worker \u4F1A\u5728\u4E0B\
 function settledEarlierRoundThisVisit(ticket, nodeId, current, enteredAt) {
   const history = (ticket.nodeHistory ?? []).filter((r) => r.nodeId === nodeId);
   return [...history, ...ticket.nodeSessions?.[nodeId] ? [ticket.nodeSessions[nodeId]] : []].filter((r) => r.round < current.round && r.startedAt >= enteredAt && !!r.finishedAt && !!r.resultStatus).sort((a, b) => b.round - a.round)[0];
+}
+function roundCompletionEvidence(state, ticketId, nodeId, ref) {
+  for (const activity of state.activities) {
+    if (activity.ticketId !== ticketId || activity.at < ref.startedAt) continue;
+    if (activity.type === "commit") {
+      if (activity.actor === ref.agentName) return "commit";
+      continue;
+    }
+    const type = activity.type;
+    if (type !== "merge" && type !== "deploy" && type !== "record_build") continue;
+    if (activity.nodeId && activity.nodeId !== nodeId) continue;
+    if (activity.round !== void 0 && activity.round !== ref.round) continue;
+    return type;
+  }
+  return void 0;
 }
 function isActiveObligation(item) {
   return item.state === "pending" || item.state === "leased" || item.state === "waiting_user";
@@ -18240,19 +18280,38 @@ ${line}
             continue;
           }
           const running = options.isRunning?.(currentRef.sessionId) === true;
-          if (!running && currentRef.state === "running" && now - currentRef.startedAt >= STALE_RUNNING_EXPIRE_MS) {
-            currentRef.state = "ended_no_result";
-            currentRef.hostDispatchError = "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u4E14\u957F\u65F6\u95F4\u6CA1\u6709\u8FDB\u5C55\uFF0C\u6309 ended_no_result \u5904\u7406";
-            ticket.updatedAt = now;
-            mutated = true;
-            this.pushActivity(state, {
-              ticketId: ticket.id,
-              type: "comment",
-              from: nodeId,
-              actor: "host",
-              round: currentRef.round,
-              text: `\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${currentRef.round} \u8F6E\u7684\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\uFF0C\u6309 ended_no_result \u5904\u7406\uFF1B\u5BBF\u4E3B\u5C06\u91CD\u6D3E\u6216\u8F6C\u4EBA\u5DE5\u51B3\u7B56\u3002`
-            });
+          if (running) {
+            if (currentRef.notRunningSince !== void 0) {
+              delete currentRef.notRunningSince;
+              mutated = true;
+            }
+          } else {
+            if (currentRef.notRunningSince === void 0) {
+              currentRef.notRunningSince = now;
+              ticket.updatedAt = now;
+              mutated = true;
+            }
+            if (currentRef.state === "running") {
+              const staleEligibleAt = Math.max(currentRef.notRunningSince, currentRef.startedAt + STALE_RUNNING_EXPIRE_MS);
+              if (now - currentRef.startedAt >= STALE_RUNNING_EXPIRE_MS && now - staleEligibleAt >= STALE_GRACE_MS) {
+                currentRef.state = "ended_no_result";
+                currentRef.hostDispatchError = "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u8D85\u8FC7\u5BBD\u9650\u671F\u4E14\u6CA1\u6709\u56DE\u5199\u7ED3\u679C\uFF0C\u6309 ended_no_result \u5904\u7406";
+                ticket.updatedAt = now;
+                mutated = true;
+                this.pushActivity(state, {
+                  ticketId: ticket.id,
+                  type: "comment",
+                  from: nodeId,
+                  actor: "host",
+                  round: currentRef.round,
+                  text: `\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${currentRef.round} \u8F6E\u7684\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u8D85\u8FC7\u5BBD\u9650\u671F\uFF08${Math.round(STALE_GRACE_MS / 1e3)}s\uFF09\u4E14\u6CA1\u6709\u56DE\u5199\u7ED3\u679C\uFF0C\u6309 ended_no_result \u5904\u7406\uFF1B\u5BBF\u4E3B\u5C06\u91CD\u6D3E\u6216\u8F6C\u4EBA\u5DE5\u51B3\u7B56\u3002`
+                });
+              }
+            }
+          }
+          if (!running && currentRef.state === "ended_no_result" && currentRef.notRunningSince !== void 0) {
+            const staleEligibleAt = Math.max(currentRef.notRunningSince, currentRef.startedAt + STALE_RUNNING_EXPIRE_MS);
+            if (now - staleEligibleAt < STALE_GRACE_MS) continue;
           }
           if (!running && (currentRef.state === "ended_no_result" || currentRef.interruptedAt)) {
             const earlier = settledEarlierRoundThisVisit(ticket, nodeId, currentRef, enteredAt);
@@ -18280,6 +18339,12 @@ ${line}
                 });
               }
               pushSettled(earlier, { fromEarlierRound: true });
+            } else if (roundCompletionEvidence(state, ticket.id, nodeId, currentRef)) {
+              push(
+                "decision",
+                `decision:${ticket.id}:${nodeId}:${roundKey}:writeback`,
+                "\u672C\u8F6E\u6709\u5B8C\u6210\u8BC1\u636E\u4F46\u7ED3\u679C\u672A\u56DE\u5199\uFF0C\u8BF7 alflow_record_node_result \u4EE3\u7B7E\u6216 alflow_dispatch(force=true) \u91CD\u6D3E"
+              );
             } else if (risk) push("decision", `decision:${ticket.id}:${nodeId}:${roundKey}:stopped`, risk);
             else {
               const mark2 = ticket.rateLimit && ticket.rateLimit.nodeId === nodeId && !ticket.rateLimit.blockedAt ? ticket.rateLimit : void 0;
@@ -22143,6 +22208,37 @@ ${envSkippedNoWorktree ? "\u9879\u76EE\u914D\u4E86\u6D4B\u8BD5\u73AF\u5883\u6A21
     });
     return { activity, deduped };
   }
+  /**
+   * #148 F5：record_* 工具的所有拒绝码留证（#40 F0 只覆盖了 record_actor_unbound）。
+   * 活动流 host 评论含错误码、调用方会话前 8 位与解析来源、目标轮次、本轮绑定 id 前 8 位；
+   * 同轮同（code, 调用方前缀）只记一次。record_ticket_mismatch 不经过这里（绑定关系本身没错）。
+   */
+  async recordToolDenial(ticketId, nodeId, input) {
+    const round = input.round;
+    const bound = input.hasBound === true;
+    const text8 = input.code === "record_actor_unbound" ? `\u56DE\u5199\u88AB\u62D2\uFF08record_actor_unbound\uFF09\uFF1A\u8C03\u7528\u65B9\u4F1A\u8BDD ${input.callerPrefix}\uFF08\u89E3\u6790\u6765\u6E90 ${input.callerSource}\uFF09\u4E0D\u662F\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${round ?? "?"} \u8F6E\u7ED1\u5B9A\u7684\u4F1A\u8BDD ` + (bound ? `${input.boundPrefix ?? "\u65E0"}\uFF08${input.boundPending ? "bindPending" : "\u5DF2\u7ED1\u5B9A"}\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002` : "\uFF08\u672C\u8F6E\u5C1A\u672A\u7ED1\u5B9A\u4F1A\u8BDD\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002") : `\u56DE\u5199\u88AB\u62D2\uFF08${input.code}\uFF09\uFF1A\u8C03\u7528\u65B9\u4F1A\u8BDD ${input.callerPrefix}\uFF08\u89E3\u6790\u6765\u6E90 ${input.callerSource}\uFF09\u5728\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${round ?? "?"} \u8F6E\u88AB\u62D2` + (input.targetRound !== void 0 && input.targetRound !== round ? `\uFF08\u76EE\u6807\u8F6E\u6B21 ${input.targetRound}\uFF09` : "") + `\uFF1B\u672C\u8F6E\u7ED1\u5B9A\u4F1A\u8BDD ${input.boundPrefix ?? "\u65E0"}\uFF08${input.boundPending ? "bindPending" : bound ? "\u5DF2\u7ED1\u5B9A" : "\u672C\u8F6E\u5C1A\u672A\u7ED1\u5B9A\u4F1A\u8BDD"}\uFF09\u3002${input.tool ? `\u5DE5\u5177 ${input.tool}\u3002` : ""}\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002`;
+    let activity;
+    let deduped = false;
+    await this.store.update((state) => {
+      const current = this.getTicket(state, ticketId);
+      const exists4 = state.activities.some((a) => a.ticketId === ticketId && a.type === "comment" && a.actor === "host" && a.nodeId === nodeId && (round === void 0 || a.round === round) && a.text.includes(`\u56DE\u5199\u88AB\u62D2\uFF08${input.code}\uFF09`) && a.text.includes(`\u8C03\u7528\u65B9\u4F1A\u8BDD ${input.callerPrefix}\uFF08`));
+      if (exists4) {
+        deduped = true;
+        return;
+      }
+      activity = this.pushActivity(state, {
+        ticketId,
+        type: "comment",
+        from: nodeId,
+        actor: "host",
+        ...round !== void 0 ? { round } : {},
+        nodeId,
+        text: text8
+      });
+      current.updatedAt = this.now();
+    });
+    return { activity, deduped };
+  }
   /** 工具层用：已取代轮次的会话拒绝写入。 */
   async assertSessionNotSuperseded(sessionId) {
     const binding = await this.sessionRoundBinding(sessionId);
@@ -23398,6 +23494,64 @@ ${envSkippedNoWorktree ? "\u9879\u76EE\u914D\u4E86\u6D4B\u8BD5\u73AF\u5883\u6A21
       }
     }
     return out;
+  }
+  /**
+   * #148 F2：worker 执行 `recover:*:stopped|bind` 前的二次校验（settlement watcher 补扫 / worker 共用同一套 outcome 判定）。
+   * - 当前轮已结算（finishedAt）→ alreadySettled=true，worker 直接关闭工作项（closedReason=settled），不派发；
+   * - 未结算但会话事件里有可解析的 ALFLOW_RESULT 块 → 走与 settlement 同款兜底回写（source=fallback）；
+   * - 其余情况 settled=false，由调用方维持既有 recover 路由。
+   * 只在 worker 即将执行 recover 时调用（读一次会话事件），不在每 tick 读。
+   */
+  async settleRoundFromSessionIfPossible(ticketId, nodeId, options = {}) {
+    const { state } = await this.store.snapshot();
+    const ticket = state.tickets.find((t) => t.id === ticketId);
+    const ref = ticket?.nodeSessions?.[nodeId];
+    if (!ticket || !ref) return { settled: false, alreadySettled: false, reason: "no_round" };
+    if (ref.finishedAt) return { settled: false, alreadySettled: true, round: ref.round };
+    if (ref.supersededAt) return { settled: false, alreadySettled: false, round: ref.round, reason: "superseded" };
+    if (ref.interruptedAt) return { settled: false, alreadySettled: false, round: ref.round, reason: "interrupted" };
+    if (!ref.sessionId) return { settled: false, alreadySettled: false, round: ref.round, reason: "unbound" };
+    let events = options.events;
+    if (!events && options.readSession) {
+      try {
+        events = (await options.readSession(ref.sessionId))?.events;
+      } catch {
+        events = void 0;
+      }
+    }
+    if (!events) return { settled: false, alreadySettled: false, round: ref.round, reason: "no_events" };
+    if (!resultFromEvents(events).parsed) return { settled: false, alreadySettled: false, round: ref.round, reason: "no_block" };
+    const outcome = deriveRoundOutcome(events);
+    if (outcome.runtimeInterrupted && !outcome.rateLimit) {
+      return { settled: false, alreadySettled: false, round: ref.round, reason: "runtime_interrupted" };
+    }
+    const step = ticket.workflowSteps.find((s) => stepIdOf(s) === nodeId);
+    const choice = autoSettleOf(outcome, step?.gate === true);
+    if (!choice.autoSettle || !choice.autoStatus) {
+      return { settled: false, alreadySettled: false, round: ref.round, reason: "not_auto_settleable" };
+    }
+    const usage = usageOf(events);
+    await this.recordResult(
+      {
+        ticketId,
+        nodeId,
+        round: ref.round,
+        status: choice.autoStatus,
+        summary: outcome.summary,
+        ...outcome.verdict ? { verdict: outcome.verdict } : {},
+        ...outcome.outputs ? { outputs: outcome.outputs } : {},
+        ...outcome.questions ? { questions: outcome.questions } : {},
+        ...usage ? { usage } : {}
+      },
+      { source: "fallback", ...outcome.rateLimit ? { rateLimit: true } : {} }
+    );
+    return {
+      settled: true,
+      alreadySettled: false,
+      round: ref.round,
+      status: choice.autoStatus,
+      ...outcome.verdict ? { verdict: outcome.verdict } : {}
+    };
   }
   /**
    * #40 F4：该节点当前轮在「中断 / 无结果」时，本次进入内是否已有更早的已结算轮次（与 syncWorkObligations 同一口径）。
@@ -30282,7 +30436,7 @@ function toolAbortedBeforeDispatchResult(prior) {
 }
 
 // package.json
-var version2 = "1.36.63";
+var version2 = "1.36.64";
 
 // src/host/child-session.ts
 async function listChildCatalog(parentSessionId, sources) {
@@ -31905,6 +32059,44 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
     if (isSubagentOrigin(host, exec3, identity.id)) return;
     await service.alignOwnerIdentity(identity.id, identity.ids);
   };
+  const RECORD_TOOL_DENIAL_CODES = /* @__PURE__ */ new Set([
+    "record_actor_unbound",
+    "record_round_mismatch",
+    "round_superseded",
+    "self_review_not_allowed",
+    "main_override_forbidden",
+    "node_actor_unbound",
+    "ticket_caller_project_mismatch"
+  ]);
+  const reportRecordToolDenial = async (toolName, args, exec3, result) => {
+    const out = result;
+    if (!out || out.ok !== false || typeof out.error?.code !== "string") return;
+    const code = out.error.code;
+    if (code === "record_ticket_mismatch" || !RECORD_TOOL_DENIAL_CODES.has(code)) return;
+    const a = args ?? {};
+    if (typeof a.ticketId !== "string" || typeof a.nodeId !== "string") return;
+    const actor = resolveSessionId(exec3, host);
+    const { state } = await service.snapshot();
+    const ticket = state.tickets.find((t) => t.id === a.ticketId);
+    if (!ticket) return;
+    const binding = actor.id ? await service.sessionRoundBinding(actor.id).catch(() => void 0) : void 0;
+    const ref = ticket.nodeSessions?.[a.nodeId];
+    const round = binding?.round ?? ref?.round;
+    const roundRef = (ref && ref.round === round ? ref : void 0) ?? ticket.nodeHistory?.find((h) => h.nodeId === a.nodeId && h.round === round);
+    const boundSessionId = roundRef?.sessionId ?? (binding?.ticketId === ticket.id ? actor.id : void 0) ?? ref?.sessionId;
+    const targetRound = typeof a.round === "number" ? a.round : typeof a.onBehalfOf?.round === "number" ? a.onBehalfOf.round : void 0;
+    await service.recordToolDenial(ticket.id, a.nodeId, {
+      code,
+      callerPrefix: sessionPrefix(actor.id),
+      callerSource: actor.source,
+      ...round !== void 0 ? { round } : {},
+      ...targetRound !== void 0 ? { targetRound } : {},
+      boundPrefix: sessionPrefix(boundSessionId),
+      hasBound: !!boundSessionId,
+      boundPending: !!roundRef?.bindPending || !boundSessionId && !!ref && !ref.sessionId,
+      tool: toolName
+    });
+  };
   const rawRegister = runtime.register.bind(runtime);
   const tools = {
     guard: (guard) => runtime.guard(guard),
@@ -31923,7 +32115,14 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
           } catch {
           }
           if (def.name && HOST_CONFIRM_ONLY_TOOLS.has(def.name)) return json(hostConfirmationRequired(def.name));
-          return execute(args, exec3);
+          const result = await execute(args, exec3);
+          if (def.name && def.name.startsWith("alflow_record_")) {
+            try {
+              await reportRecordToolDenial(def.name, args, exec3, result);
+            } catch {
+            }
+          }
+          return result;
         }
       });
     }
@@ -33754,7 +33953,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
   tools.register(
     defineTool({
       name: "alflow_edit_workflow",
-      description: "\u7F16\u8F91\u6D41\u7A0B\u6A21\u677F\u3002operations \u6309\u987A\u5E8F\u539F\u5B50\u5E94\u7528\uFF0C\u4EFB\u4E00\u975E\u6CD5\u6574\u6279\u62D2\u7EDD\uFF1B\u6210\u529F revision+1\u3002\u64CD\u4F5C\uFF1Aadd_step(name, after, color, assigneeRole, gate) / rename_step(step_id, name) / update_step(step_id, fields) / remove_step(step_id) / add_edge(from, to, rules, label, kind) / update_edge(from, to, rules, label, kind) / remove_edge(from, to) / rename_workflow(name)\u3002set_completion_modes(modes) \u6574\u4F53\u66FF\u6362\u5B8C\u6210\u65B9\u5F0F\u58F0\u660E\uFF08[{ id, name, requiresVersion? }]\uFF1B\u4F20\u7A7A\u6570\u7EC4 = \u4E0D\u63A5\u53D7\u5B8C\u6210\u65B9\u5F0F\uFF1B\u4E0D\u5408\u6CD5\u7684\u58F0\u660E\u76F4\u63A5\u62D2\u7EDD\uFF09\u3002set_builtin(builtin:false) \u4E00\u6B21\u6027\u89E3\u9664\u5185\u7F6E\u4FDD\u62A4\uFF08\u672C\u6B21\u8FD0\u884C\u5185\u5141\u8BB8 import(overwrite) \u8986\u76D6\uFF1B\u91CD\u542F\u540E\u6309\u968F\u5305\u6A21\u677F id \u91CD\u65B0\u4FDD\u62A4\uFF09\uFF1B\u53EA\u63A5\u53D7 false\u3002\u8FB9\u754C\u4E0E\u5BFC\u5165\u540C\u4E00\u53E3\u5F84\uFF1A\u5199\u5165\u5B57\u6BB5\u7C7B\u578B\u4E0D\u5BF9 / \u8D85\u957F / \u5BA1\u8BA1\u5B57\u6BB5\u542B\u63A7\u5236\u5B57\u7B26 \u2192 invalid_workflow\uFF08message \u5E26\u64CD\u4F5C\u5E8F\u53F7\u4E0E\u5B57\u6BB5\uFF09\uFF1B\u7F16\u8F91\u540E steps > 200 / edges > 1000 / \u6574\u4EFD JSON > 1 MiB / \u6A21\u677F\u5E93 > 100 \u4E2A\u6216 2 MiB \u2192 workflow_too_large\u3002\u53EA\u6821\u9A8C\u672C\u6B21\u5199\u5165\u7684\u5B57\u6BB5\uFF0C\u4E0D\u91CD\u6821\u9A8C\u5386\u53F2\u5B57\u6BB5\u3002remove_step \u9047\u5230\u6709\u4EFB\u52A1\u505C\u5728\u8BE5\u8282\u70B9\u65F6\u9ED8\u8BA4 409\uFF08step_in_use\uFF09\uFF1B\u7528\u6237\u786E\u8BA4\u540E\u4F20 force=true\uFF0C\u4EFB\u52A1\u8F6C\u4E3A\u5F85\u6620\u5C04\u3002\u3010\u53D1\u7248\u5BA1\u6279\u95E8\u7981\u3011\u6A21\u677F\u4E0A\u8FD8\u6709\u672A\u83B7\u6279\u7684\u5728\u9014\u53D1\u7248\u7968\uFF08\u5E26 release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u65F6\uFF0C\u4E0D\u80FD\u5220\u9664 / \u6539\u5199 release \u5BA1\u6279\u8282\u70B9\u3001\u53BB\u6389 kind=release\uFF0C\u4E5F\u4E0D\u80FD\u65B0\u589E\u7ED5\u8FC7\u5BA1\u6279\u7684\u76F4\u8FDE\u8FB9\uFF08409 release_approval_pending\uFF1Bforce \u4E5F\u4E0D\u653E\u884C\uFF09\uFF1BM3-A / M3-C\uFF1Areject \u8FB9\u4E0D\u6574\u4F53\u8C41\u514D\uFF08\u53EA\u6709\u76EE\u6807\u5728\u5BA1\u6279\u524D / \u56DE\u6EDA\u4FA7\u624D\u5141\u8BB8\u6539 / \u52A0\uFF09\uFF0C\u628A\u5BA1\u6279\u524D\u2192\u5BA1\u6279\u540E / \u90E8\u7F72 / \u7EC8\u6001\u7684\u8FB9\u6539\u6210 reject \u540C\u6837\u62D2\u7EDD\uFF0C\u65B0\u589E evidence:'deploy' \u7B49\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\u5E76\u4ECE\u524D\u7F6E\u8282\u70B9\u8FDE\u5165\u540C\u6837\u62D2\u7EDD\uFF1B\u5F85\u8FD9\u4E9B\u7968\u83B7\u6279\u6216\u7EC8\u6001\u540E\u6309\u65E2\u5B9A\u89C4\u5219\u7F16\u8F91\u3002\u3010\u6743\u9650\u3011\u53EA\u6709\u767B\u8BB0\u4E86\u8BE5\u6D41\u7A0B\u6A21\u677F\u7684\u9879\u76EE\u7684 main \u4F1A\u8BDD\u3001\u7ED1\u5B9A\u4E86\u8BE5\u9879\u76EE\u67D0\u5F20\u4EFB\u52A1\u7684\u7F16\u6392\u4F1A\u8BDD\uFF0C\u6216\u521B\u5EFA\u8FC7\u8BE5\u9879\u76EE\u672A\u5F52\u6863\u4EFB\u52A1\u7684\u4F1A\u8BDD\u53EF\u4EE5\u7F16\u8F91\uFF08workflow_caller_project_mismatch / workflow_caller_unidentified\uFF09\uFF1B\u7F16\u8F91\u662F\u5168\u5C40\u7684\uFF0C\u4F1A\u5237\u65B0\u5728\u9014\u7968\u5FEB\u7167\u3002",
+      description: "\u7F16\u8F91\u6D41\u7A0B\u6A21\u677F\u3002operations \u6309\u987A\u5E8F\u539F\u5B50\u5E94\u7528\uFF0C\u4EFB\u4E00\u975E\u6CD5\u6574\u6279\u62D2\u7EDD\uFF1B\u6210\u529F revision+1\u3002\u64CD\u4F5C\uFF1Aadd_step(name, after, color, assigneeRole, gate) / rename_step(step_id, name) / update_step(step_id, fields) / remove_step(step_id) / add_edge(from, to, rules, label, kind) / update_edge(from, to, rules, label, kind) / remove_edge(from, to) / rename_workflow(name)\u3002set_completion_modes(modes) \u6574\u4F53\u66FF\u6362\u5B8C\u6210\u65B9\u5F0F\u58F0\u660E\uFF08[{ id, name, requiresVersion? }]\uFF1B\u4F20\u7A7A\u6570\u7EC4 = \u4E0D\u63A5\u53D7\u5B8C\u6210\u65B9\u5F0F\uFF1B\u4E0D\u5408\u6CD5\u7684\u58F0\u660E\u76F4\u63A5\u62D2\u7EDD\uFF09\u3002set_builtin(builtin:false) \u4E00\u6B21\u6027\u89E3\u9664\u5185\u7F6E\u4FDD\u62A4\uFF08\u672C\u6B21\u8FD0\u884C\u5185\u5141\u8BB8 import(overwrite) \u8986\u76D6\uFF1B\u91CD\u542F\u540E\u6309\u968F\u5305\u6A21\u677F id \u91CD\u65B0\u4FDD\u62A4\uFF09\uFF1B\u53EA\u63A5\u53D7 false\u3002\u8FB9\u754C\u4E0E\u5BFC\u5165\u540C\u4E00\u53E3\u5F84\uFF1A\u5199\u5165\u5B57\u6BB5\u7C7B\u578B\u4E0D\u5BF9 / \u8D85\u957F / \u5BA1\u8BA1\u5B57\u6BB5\u542B\u63A7\u5236\u5B57\u7B26 \u2192 invalid_workflow\uFF08message \u5E26\u64CD\u4F5C\u5E8F\u53F7\u4E0E\u5B57\u6BB5\uFF09\uFF1B\u7F16\u8F91\u540E steps > 200 / edges > 1000 / \u6574\u4EFD JSON > 1 MiB / \u6A21\u677F\u5E93 > 100 \u4E2A\u6216 2 MiB \u2192 workflow_too_large\u3002\u53EA\u6821\u9A8C\u672C\u6B21\u5199\u5165\u7684\u5B57\u6BB5\uFF0C\u4E0D\u91CD\u6821\u9A8C\u5386\u53F2\u5B57\u6BB5\u3002remove_step \u9047\u5230\u6709\u4EFB\u52A1\u505C\u5728\u8BE5\u8282\u70B9\u65F6\u9ED8\u8BA4 409\uFF08step_in_use\uFF09\uFF1B\u7528\u6237\u786E\u8BA4\u540E\u4F20 force=true\uFF0C\u4EFB\u52A1\u8F6C\u4E3A\u5F85\u6620\u5C04\u3002\u3010\u53D1\u7248\u5BA1\u6279\u95E8\u7981\u3011\u6A21\u677F\u4E0A\u8FD8\u6709\u672A\u83B7\u6279\u7684\u5728\u9014\u53D1\u7248\u7968\uFF08\u5E26 release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u65F6\uFF0C\u4E0D\u80FD\u5220\u9664 / \u6539\u5199 release \u5BA1\u6279\u8282\u70B9\u3001\u53BB\u6389 kind=release\uFF0C\u4E5F\u4E0D\u80FD\u65B0\u589E\u7ED5\u8FC7\u5BA1\u6279\u7684\u76F4\u8FDE\u8FB9\uFF08409 release_approval_pending\uFF1Bforce \u4E5F\u4E0D\u653E\u884C\uFF09\uFF1B\u4E5F\u4E0D\u80FD\u7ED9\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\uFF08evidence:'deploy' / deploymentScope\uFF09\u65B0\u589E requiresReleasePlan:true\uFF08\u540C\u6837 409\uFF0C\u4F1A\u63A9\u76D6\u90E8\u7F72\u8BED\u4E49\uFF09\uFF1BM3-A / M3-C\uFF1Areject \u8FB9\u4E0D\u6574\u4F53\u8C41\u514D\uFF08\u53EA\u6709\u76EE\u6807\u5728\u5BA1\u6279\u524D / \u56DE\u6EDA\u4FA7\u624D\u5141\u8BB8\u6539 / \u52A0\uFF09\uFF0C\u628A\u5BA1\u6279\u524D\u2192\u5BA1\u6279\u540E / \u90E8\u7F72 / \u7EC8\u6001\u7684\u8FB9\u6539\u6210 reject \u540C\u6837\u62D2\u7EDD\uFF0C\u65B0\u589E evidence:'deploy' \u7B49\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\u5E76\u4ECE\u524D\u7F6E\u8282\u70B9\u8FDE\u5165\u540C\u6837\u62D2\u7EDD\uFF1B\u5F85\u8FD9\u4E9B\u7968\u83B7\u6279\u6216\u7EC8\u6001\u540E\u6309\u65E2\u5B9A\u89C4\u5219\u7F16\u8F91\u3002\u3010\u6743\u9650\u3011\u53EA\u6709\u767B\u8BB0\u4E86\u8BE5\u6D41\u7A0B\u6A21\u677F\u7684\u9879\u76EE\u7684 main \u4F1A\u8BDD\u3001\u7ED1\u5B9A\u4E86\u8BE5\u9879\u76EE\u67D0\u5F20\u4EFB\u52A1\u7684\u7F16\u6392\u4F1A\u8BDD\uFF0C\u6216\u521B\u5EFA\u8FC7\u8BE5\u9879\u76EE\u672A\u5F52\u6863\u4EFB\u52A1\u7684\u4F1A\u8BDD\u53EF\u4EE5\u7F16\u8F91\uFF08workflow_caller_project_mismatch / workflow_caller_unidentified\uFF09\uFF1B\u7F16\u8F91\u662F\u5168\u5C40\u7684\uFF0C\u4F1A\u5237\u65B0\u5728\u9014\u7968\u5FEB\u7167\u3002",
       parameters: {
         workflowId: { type: "string", required: true, description: "\u6A21\u677F id" },
         operations: { type: "array", items: { type: "json" }, required: true, description: "\u64CD\u4F5C\u6570\u7EC4" },
@@ -33782,7 +33981,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
   tools.register(
     defineTool({
       name: "alflow_import_workflow",
-      description: `\u65B0\u5EFA / \u5BFC\u5165\u6D41\u7A0B\u6A21\u677F\uFF08\u552F\u4E00\u5165\u53E3\uFF09\u3002\u4F20\u5B8C\u6574\u5B9A\u4E49\uFF1AtemplateId\uFF08\u53EF\u7701\uFF0C\u7701\u4E86\u81EA\u52A8\u751F\u6210\uFF09\u3001name\u3001version\u3001steps\u3001edges\uFF0C\u53EF\u9009 completionModes \u58F0\u660E\u5B8C\u6210\u65B9\u5F0F\uFF08[{ id, name, requiresVersion? }]\uFF0C\u5982 [{ id: "released", name: "\u5DF2\u4E0A\u7EBF", requiresVersion: true }]\uFF09\u3002\u5BFC\u5165\u524D\u6821\u9A8C\uFF1A\u8282\u70B9\u975E\u7A7A\u3001id \u552F\u4E00\u3001\u8FB9\u4E0D\u60AC\u7A7A\u3001\u5165\u53E3\u5B58\u5728\u3001\u6240\u6709\u8282\u70B9\u4ECE\u5165\u53E3\u53EF\u8FBE\u3001\u5B8C\u6210\u65B9\u5F0F id \u552F\u4E00\uFF1B\u4E0D\u5408\u6CD5\u76F4\u63A5\u62D2\u7EDD\u3002templateId \u5DF2\u5B58\u5728\u65F6\u9ED8\u8BA4\u62D2\u7EDD\uFF08workflow_exists\uFF09\uFF1B\u786E\u8BA4\u6574\u4F53\u8986\u76D6\u4F20 overwrite: true\uFF08revision +1\uFF0C\u8FD4\u56DE\u503C message \u5199\u660E revision \u53D8\u5316\uFF09\u3002\u8986\u76D6\u4F1A\u6574\u4F53\u66FF\u6362\u6A21\u677F\uFF0C\u5E76\u5237\u65B0\u672A\u5F52\u6863\u5728\u9014\u7968\u7684\u6D41\u7A0B\u5FEB\u7167\uFF1B\u5F53\u524D\u8282\u70B9\u5728\u65B0\u6A21\u677F\u91CC\u5DF2\u4E0D\u5B58\u5728\u7684\u7968\u4F1A\u6807\u4E3A\u5F85\u6620\u5C04\uFF0C\u5E76\u5728\u8FD4\u56DE\u503C needsMapping \u91CC\u5217\u51FA\u7968 id\uFF08refreshed \u4E3A\u5237\u65B0\u5F20\u6570\uFF09\u3002\u6A21\u677F\u4E0A\u6709\u672A\u83B7\u6279\u5728\u9014\u53D1\u7248\u7968\uFF08\u5E26 release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u65F6\uFF0C\u8986\u76D6\u5BFC\u5165\u540C\u6837\u4E0D\u5F97\u5220\u9664 / \u6539\u5199 release \u5BA1\u6279\u8282\u70B9\u3001\u53BB\u6389 kind=release \u6216\u65B0\u589E\u7ED5\u8FC7\u5BA1\u6279\u7684\u76F4\u8FDE\u8FB9\uFF08409 release_approval_pending\uFF09\uFF1Breject \u8FB9\u6309\u76EE\u6807\u8BED\u4E49\u5224\u65AD\uFF08\u6307\u5411\u5BA1\u6279\u540E / \u90E8\u7F72 / \u7EC8\u6001\u540C\u6837\u7B97\u7ED5\u8FC7\uFF09\uFF0C\u65B0\u589E\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\uFF08evidence:'deploy'\uFF09\u5E76\u7ED5\u8FC7\u5BA1\u6279\u540C\u6837\u62D2\u7EDD\u3002\u5185\u7F6E\u6A21\u677F\uFF08\u968F\u5305\u6A21\u677F id \u96C6\u5408 \u222A builtin \u6807\u8BB0\uFF1Asoftware-dev-standard / simple-kanban\uFF09\u4E00\u5F8B\u7981\u6B62\u8986\u76D6\uFF08workflow_builtin_protected\uFF09\uFF0C\u8981\u6539\u7528 alflow_edit_workflow\u3002\u5BFC\u5165\u8FB9\u754C\uFF1A\u5B57\u6BB5\u7C7B\u578B\u4E0D\u5BF9 / \u5BA1\u8BA1\u5B57\u6BB5\uFF08\u6A21\u677F id\u3001name\u3001version\u3001\u8282\u70B9 id / name / title / assigneeRole / status\u3001\u8FB9 from / to / label\u3001\u5B8C\u6210\u65B9\u5F0F id / name\uFF09\u542B\u63A7\u5236\u5B57\u7B26 \u2192 invalid_workflow\uFF08message \u5217\u51FA\u5177\u4F53\u5B57\u6BB5\uFF09\uFF1Bsteps \u2264 200\u3001edges \u2264 1000\u3001\u6574\u4EFD JSON \u2264 1 MiB\uFF0C\u6A21\u677F\u5E93 \u2264 100 \u4E2A \u4E14 \u2264 2 MiB\uFF0C\u8D85\u9650 \u2192 workflow_too_large\u3002\u4EFB\u610F\u5C42\u7EA7\u51FA\u73B0 __proto__ / constructor / prototype \u952E\u4E00\u5F8B\u62D2\u7EDD\uFF08invalid_workflow\uFF09\u3002\u53EF\u9009 kind:"release" \u8868\u793A\u8FD9\u662F\u53D1\u7248\u6D41\u7A0B\uFF08\u53D1\u7248\u7968\u8EAB\u4EFD\u53EA\u8BA4\u5B83\uFF1Breq-flow / software-dev-standard \u7B49\u666E\u901A\u6D41\u7A0B\u4E0D\u8981\u6807\uFF09\u3002\u53EA\u63A5\u53D7\u5DF2\u77E5\u9876\u5C42\u5B57\u6BB5\uFF08templateId / name / description / version / kind / steps / edges / completionModes\uFF09\uFF0C\u672A\u77E5\u9876\u5C42\u5B57\u6BB5\u4E22\u5F03\u5E76\u5728 ignoredTopLevelFields \u91CC\u5217\u51FA\u3002\u4F20 projectId \u65F6\u5148\u6821\u9A8C\u9879\u76EE\u5B58\u5728\u4E0E\u8C03\u7528\u65B9\u5F52\u5C5E\uFF0C\u518D\u5BFC\u5165\u5E76\u767B\u8BB0\uFF08setDefault=true \u540C\u65F6\u8BBE\u4E3A\u9879\u76EE\u9ED8\u8BA4\u6D41\u7A0B\uFF09\uFF1B\u4E0D\u4F20\u53EA\u5EFA\u6A21\u677F\u3002\u3010\u6743\u9650\u3011\u8C03\u7528\u4F1A\u8BDD\u5FC5\u987B\u662F\u67D0\u4E2A\u9879\u76EE\u7684 main \u4F1A\u8BDD\u6216\u7ED1\u5B9A\u4E86\u67D0\u5F20\u4EFB\u52A1\u7684\u7F16\u6392\u4F1A\u8BDD\uFF08workflow_caller_not_orchestrator / workflow_caller_unidentified\uFF09\uFF1B\u5E26 projectId \u65F6\u8FD8\u5FC5\u987B\u662F\u8BE5\u9879\u76EE\u7684 main \u6216\u7ED1\u5B9A\u4E86\u8BE5\u9879\u76EE\u67D0\u5F20\u4EFB\u52A1\u7684\u4F1A\u8BDD\uFF08workflow_caller_project_mismatch\uFF09\u3002\u8986\u76D6\u5BFC\u5165\u5199\u7684\u9879\u76EE\u6D3B\u52A8\u4F1A\u8BB0\u6765\u6E90\u3002`,
+      description: `\u65B0\u5EFA / \u5BFC\u5165\u6D41\u7A0B\u6A21\u677F\uFF08\u552F\u4E00\u5165\u53E3\uFF09\u3002\u4F20\u5B8C\u6574\u5B9A\u4E49\uFF1AtemplateId\uFF08\u53EF\u7701\uFF0C\u7701\u4E86\u81EA\u52A8\u751F\u6210\uFF09\u3001name\u3001version\u3001steps\u3001edges\uFF0C\u53EF\u9009 completionModes \u58F0\u660E\u5B8C\u6210\u65B9\u5F0F\uFF08[{ id, name, requiresVersion? }]\uFF0C\u5982 [{ id: "released", name: "\u5DF2\u4E0A\u7EBF", requiresVersion: true }]\uFF09\u3002\u5BFC\u5165\u524D\u6821\u9A8C\uFF1A\u8282\u70B9\u975E\u7A7A\u3001id \u552F\u4E00\u3001\u8FB9\u4E0D\u60AC\u7A7A\u3001\u5165\u53E3\u5B58\u5728\u3001\u6240\u6709\u8282\u70B9\u4ECE\u5165\u53E3\u53EF\u8FBE\u3001\u5B8C\u6210\u65B9\u5F0F id \u552F\u4E00\uFF1B\u4E0D\u5408\u6CD5\u76F4\u63A5\u62D2\u7EDD\u3002templateId \u5DF2\u5B58\u5728\u65F6\u9ED8\u8BA4\u62D2\u7EDD\uFF08workflow_exists\uFF09\uFF1B\u786E\u8BA4\u6574\u4F53\u8986\u76D6\u4F20 overwrite: true\uFF08revision +1\uFF0C\u8FD4\u56DE\u503C message \u5199\u660E revision \u53D8\u5316\uFF09\u3002\u8986\u76D6\u4F1A\u6574\u4F53\u66FF\u6362\u6A21\u677F\uFF0C\u5E76\u5237\u65B0\u672A\u5F52\u6863\u5728\u9014\u7968\u7684\u6D41\u7A0B\u5FEB\u7167\uFF1B\u5F53\u524D\u8282\u70B9\u5728\u65B0\u6A21\u677F\u91CC\u5DF2\u4E0D\u5B58\u5728\u7684\u7968\u4F1A\u6807\u4E3A\u5F85\u6620\u5C04\uFF0C\u5E76\u5728\u8FD4\u56DE\u503C needsMapping \u91CC\u5217\u51FA\u7968 id\uFF08refreshed \u4E3A\u5237\u65B0\u5F20\u6570\uFF09\u3002\u6A21\u677F\u4E0A\u6709\u672A\u83B7\u6279\u5728\u9014\u53D1\u7248\u7968\uFF08\u5E26 release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u65F6\uFF0C\u8986\u76D6\u5BFC\u5165\u540C\u6837\u4E0D\u5F97\u5220\u9664 / \u6539\u5199 release \u5BA1\u6279\u8282\u70B9\u3001\u53BB\u6389 kind=release \u6216\u65B0\u589E\u7ED5\u8FC7\u5BA1\u6279\u7684\u76F4\u8FDE\u8FB9\uFF08409 release_approval_pending\uFF09\uFF1Breject \u8FB9\u6309\u76EE\u6807\u8BED\u4E49\u5224\u65AD\uFF08\u6307\u5411\u5BA1\u6279\u540E / \u90E8\u7F72 / \u7EC8\u6001\u540C\u6837\u7B97\u7ED5\u8FC7\uFF09\uFF0C\u65B0\u589E\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\uFF08evidence:'deploy'\uFF09\u5E76\u7ED5\u8FC7\u5BA1\u6279\u540C\u6837\u62D2\u7EDD\u3002\u7ED9\u90E8\u7F72\u8BED\u4E49\u8282\u70B9\uFF08evidence:'deploy' / deploymentScope\uFF09\u65B0\u589E requiresReleasePlan:true \u540C\u6837\u62D2\u7EDD\uFF08409 release_approval_pending\uFF0C\u4F1A\u63A9\u76D6\u90E8\u7F72\u8BED\u4E49\uFF09\u3002\u5185\u7F6E\u6A21\u677F\uFF08\u968F\u5305\u6A21\u677F id \u96C6\u5408 \u222A builtin \u6807\u8BB0\uFF1Asoftware-dev-standard / simple-kanban\uFF09\u4E00\u5F8B\u7981\u6B62\u8986\u76D6\uFF08workflow_builtin_protected\uFF09\uFF0C\u8981\u6539\u7528 alflow_edit_workflow\u3002\u5BFC\u5165\u8FB9\u754C\uFF1A\u5B57\u6BB5\u7C7B\u578B\u4E0D\u5BF9 / \u5BA1\u8BA1\u5B57\u6BB5\uFF08\u6A21\u677F id\u3001name\u3001version\u3001\u8282\u70B9 id / name / title / assigneeRole / status\u3001\u8FB9 from / to / label\u3001\u5B8C\u6210\u65B9\u5F0F id / name\uFF09\u542B\u63A7\u5236\u5B57\u7B26 \u2192 invalid_workflow\uFF08message \u5217\u51FA\u5177\u4F53\u5B57\u6BB5\uFF09\uFF1Bsteps \u2264 200\u3001edges \u2264 1000\u3001\u6574\u4EFD JSON \u2264 1 MiB\uFF0C\u6A21\u677F\u5E93 \u2264 100 \u4E2A \u4E14 \u2264 2 MiB\uFF0C\u8D85\u9650 \u2192 workflow_too_large\u3002\u4EFB\u610F\u5C42\u7EA7\u51FA\u73B0 __proto__ / constructor / prototype \u952E\u4E00\u5F8B\u62D2\u7EDD\uFF08invalid_workflow\uFF09\u3002\u53EF\u9009 kind:"release" \u8868\u793A\u8FD9\u662F\u53D1\u7248\u6D41\u7A0B\uFF08\u53D1\u7248\u7968\u8EAB\u4EFD\u53EA\u8BA4\u5B83\uFF1Breq-flow / software-dev-standard \u7B49\u666E\u901A\u6D41\u7A0B\u4E0D\u8981\u6807\uFF09\u3002\u53EA\u63A5\u53D7\u5DF2\u77E5\u9876\u5C42\u5B57\u6BB5\uFF08templateId / name / description / version / kind / steps / edges / completionModes\uFF09\uFF0C\u672A\u77E5\u9876\u5C42\u5B57\u6BB5\u4E22\u5F03\u5E76\u5728 ignoredTopLevelFields \u91CC\u5217\u51FA\u3002\u4F20 projectId \u65F6\u5148\u6821\u9A8C\u9879\u76EE\u5B58\u5728\u4E0E\u8C03\u7528\u65B9\u5F52\u5C5E\uFF0C\u518D\u5BFC\u5165\u5E76\u767B\u8BB0\uFF08setDefault=true \u540C\u65F6\u8BBE\u4E3A\u9879\u76EE\u9ED8\u8BA4\u6D41\u7A0B\uFF09\uFF1B\u4E0D\u4F20\u53EA\u5EFA\u6A21\u677F\u3002\u3010\u6743\u9650\u3011\u8C03\u7528\u4F1A\u8BDD\u5FC5\u987B\u662F\u67D0\u4E2A\u9879\u76EE\u7684 main \u4F1A\u8BDD\u6216\u7ED1\u5B9A\u4E86\u67D0\u5F20\u4EFB\u52A1\u7684\u7F16\u6392\u4F1A\u8BDD\uFF08workflow_caller_not_orchestrator / workflow_caller_unidentified\uFF09\uFF1B\u5E26 projectId \u65F6\u8FD8\u5FC5\u987B\u662F\u8BE5\u9879\u76EE\u7684 main \u6216\u7ED1\u5B9A\u4E86\u8BE5\u9879\u76EE\u67D0\u5F20\u4EFB\u52A1\u7684\u4F1A\u8BDD\uFF08workflow_caller_project_mismatch\uFF09\u3002\u8986\u76D6\u5BFC\u5165\u5199\u7684\u9879\u76EE\u6D3B\u52A8\u4F1A\u8BB0\u6765\u6E90\u3002`,
       parameters: {
         workflow: {
           type: "json",
@@ -35008,8 +35207,8 @@ function sessionFinished(events) {
   return events.length > 0 && events[events.length - 1]?.type === "assistant/message";
 }
 function createSettlementWatcher(deps) {
-  const graceMs = deps.graceMs ?? 6e4;
-  const sweepEveryMs = deps.sweepEveryMs === void 0 ? 6e4 : deps.sweepEveryMs;
+  const graceMs = deps.graceMs ?? SETTLEMENT_GRACE_MS;
+  const sweepEveryMs = deps.sweepEveryMs === void 0 ? SETTLEMENT_SWEEP_EVERY_MS : deps.sweepEveryMs;
   const stuckMs = deps.stuckMs === void 0 ? 15 * 6e4 : deps.stuckMs;
   const now = deps.now ?? (() => Date.now());
   const warn = deps.warn ?? ((message) => console.warn(`[alflow-workbench] ${message}`));
@@ -35095,7 +35294,7 @@ function createSettlementWatcher(deps) {
       const usage = usageOf(events);
       const ticket = ticketById.get(ticketId);
       const step = ticket?.workflowSteps.find((s) => stepIdOf(s) === nodeId);
-      const gateMissingVerdict = step?.gate === true && outcome.status === "completed" && !outcome.verdict;
+      const { gateMissingVerdict, rateLimitAutoFailed, autoStatus, autoSettle } = autoSettleOf(outcome, step?.gate === true);
       if (outcome.runtimeInterrupted && !outcome.rateLimit && !ref.interruptedAt) {
         const reason = sessionFinished(events) ? "no_result" : "mid_turn";
         const marked = await deps.service.markNodeInterrupted(ticketId, nodeId, {
@@ -35118,9 +35317,6 @@ function createSettlementWatcher(deps) {
           continue;
         }
       }
-      const rateLimitAutoFailed = outcome.rateLimit === true && !outcome.hasSentinel && !gateMissingVerdict;
-      const autoStatus = rateLimitAutoFailed ? "failed" : outcome.status === "completed" || outcome.status === "failed" ? outcome.status : void 0;
-      const autoSettle = !!autoStatus && !gateMissingVerdict && (rateLimitAutoFailed || !outcome.conflict);
       if (!autoSettle && outcome.rateLimit === true && !gateMissingVerdict) {
         const struck = await deps.service.recordRateLimitStrike(ticketId, nodeId, {
           now: now(),
@@ -35138,7 +35334,7 @@ function createSettlementWatcher(deps) {
           continue;
         }
       }
-      if (autoSettle) {
+      if (autoSettle && autoStatus) {
         log(
           `\u7ED3\u7B97 ${nodeId}(${ref.agentName})\uFF1A${outcome.source} \u515C\u5E95\u56DE\u5199 status=${autoStatus}${outcome.verdict ? ` verdict=${outcome.verdict}` : ""}`
         );
@@ -40494,12 +40690,14 @@ function createWorkObligationWorker(deps) {
   const leaseMs = deps.leaseMs ?? 12e4;
   const maxAttempts = deps.maxAttempts ?? 3;
   const staleRunningExpireMs = deps.staleRunningExpireMs ?? STALE_RUNNING_EXPIRE_MS;
+  const staleGraceMs = deps.staleGraceMs ?? STALE_GRACE_MS;
   let firstRun = deps.beforeFirstRun;
   let running = false;
   let disposed = false;
   const timers = /* @__PURE__ */ new Set();
   let decisionKindForWait;
   let holdReasonForWait;
+  let closedReasonForDone;
   let startedThisTick = 0;
   const probeCache = /* @__PURE__ */ new Map();
   const unreachableSince = /* @__PURE__ */ new Map();
@@ -40590,6 +40788,7 @@ function createWorkObligationWorker(deps) {
   const execute = async (item) => {
     decisionKindForWait = void 0;
     holdReasonForWait = void 0;
+    closedReasonForDone = void 0;
     const ticket = await currentTicket(item);
     if (!ticket) {
       await deps.service.completeWorkObligation(item.id, now(), { closedReason: "ticket_missing" });
@@ -40780,7 +40979,9 @@ function createWorkObligationWorker(deps) {
     const live = ref?.sessionId ? deps.getAgents()?.get(ref.sessionId) : void 0;
     if (ref?.sessionId && !ref.bindPending && !ref.finishedAt && !ref.supersededAt && ref.state !== "superseded") {
       const running2 = agentIsRunning(live);
-      if (!running2 && ref.state === "running" && now() - ref.startedAt >= staleRunningExpireMs) {
+      const staleEligibleAt = ref.notRunningSince === void 0 ? void 0 : Math.max(ref.notRunningSince, ref.startedAt + staleRunningExpireMs);
+      const staleGracePassed = staleEligibleAt !== void 0 && now() - staleEligibleAt >= staleGraceMs;
+      if (!running2 && ref.state === "running" && now() - ref.startedAt >= staleRunningExpireMs && staleGracePassed) {
         let events;
         try {
           events = (await deps.readSession?.(ref.sessionId))?.events;
@@ -40807,8 +41008,8 @@ function createWorkObligationWorker(deps) {
         }
         await deps.service.markNodeEndedNoResult(item.ticketId, item.nodeId, {
           round: ref.round,
-          reason: "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u4E14\u957F\u65F6\u95F4\u6CA1\u6709\u8FDB\u5C55",
-          hostDispatchError: "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u8D85\u8FC7\u9608\u503C\uFF0C\u6309 ended_no_result \u5904\u7406",
+          reason: "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u8D85\u8FC7\u5BBD\u9650\u671F\u4E14\u6CA1\u6709\u56DE\u5199\u7ED3\u679C",
+          hostDispatchError: "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u6D3B\u8D85\u8FC7\u5BBD\u9650\u671F\u4E14\u6CA1\u6709\u56DE\u5199\u7ED3\u679C\uFF0C\u6309 ended_no_result \u5904\u7406",
           now: now()
         }).catch(() => void 0);
         const after = (await currentTicket(item))?.nodeSessions?.[item.nodeId];
@@ -40818,6 +41019,26 @@ function createWorkObligationWorker(deps) {
       }
     }
     if (item.kind === "recover" && /:(stopped|bind)$/u.test(item.dedupeKey)) {
+      try {
+        const pre = await deps.service.settleRoundFromSessionIfPossible(item.ticketId, item.nodeId, {
+          ...deps.readSession ? { readSession: deps.readSession } : {}
+        });
+        if (pre.alreadySettled || pre.settled) {
+          closedReasonForDone = "settled";
+          log(
+            pre.alreadySettled ? `#${ticket.number} ${item.nodeId} \u672C\u8F6E\u5DF2\u7ED3\u7B97\uFF0C\u5173\u95ED recover \u4E0D\u6D3E\u53D1\uFF08closedReason=settled\uFF09` : `#${ticket.number} ${item.nodeId} \u4F1A\u8BDD\u4E8B\u4EF6\u6709\u53EF\u89E3\u6790\u7ED3\u679C\u5757\uFF0C\u5148\u515C\u5E95\u7ED3\u7B97\u518D\u5173\u95ED recover\uFF08\u4E0D\u6D3E\u53D1\uFF09`
+          );
+          return "done";
+        }
+      } catch (error) {
+        warn(`recover \u524D\u4E8C\u6B21\u6821\u9A8C\u5931\u8D25\uFF1A#${ticket.number} ${item.nodeId}\uFF1A${error instanceof Error ? error.message : String(error)}`);
+        const afterRef = (await currentTicket(item))?.nodeSessions?.[item.nodeId];
+        if (afterRef?.finishedAt) {
+          closedReasonForDone = "settled";
+          log(`#${ticket.number} ${item.nodeId} \u4E8C\u6B21\u6821\u9A8C\u5F02\u5E38\u540E\u590D\u6838\uFF1A\u672C\u8F6E\u5DF2\u7ED3\u7B97\uFF0C\u5173\u95ED recover \u4E0D\u6D3E\u53D1`);
+          return "done";
+        }
+      }
       const earlier = await deps.service.earlierSettledRoundThisVisit(item.ticketId, item.nodeId).catch(() => void 0);
       if (earlier) {
         log(`#${ticket.number} ${item.nodeId} \u672C\u8F6E\u65E0\u7ED3\u679C\uFF0C\u4F46\u7B2C ${earlier.round} \u8F6E\u5DF2\u7ED3\u7B97\uFF1A\u4E0D\u81EA\u52A8\u91CD\u6D3E\uFF08\u9700\u8981\u65F6 alflow_dispatch(force=true)\uFF09`);
@@ -40904,8 +41125,9 @@ function createWorkObligationWorker(deps) {
         if (!item) break;
         try {
           const outcome = await execute(item);
-          if (outcome === "done") await deps.service.completeWorkObligation(item.id, now());
-          else await deps.service.waitWorkObligation(item.id, now(), {
+          if (outcome === "done") {
+            await deps.service.completeWorkObligation(item.id, now(), closedReasonForDone ? { closedReason: closedReasonForDone } : {});
+          } else await deps.service.waitWorkObligation(item.id, now(), {
             manualOnly: outcome === "waiting-env",
             ...decisionKindForWait ? { decisionKind: decisionKindForWait } : {},
             ...holdReasonForWait ? { holdReason: holdReasonForWait } : {}
@@ -43710,7 +43932,7 @@ ${detail}`
 var UNKNOWN_EFFECT_WAVE_DELAY_MS = 12e4;
 
 // dsh/server.ts
-var WORKBENCH_VERSION = "1.36.63";
+var WORKBENCH_VERSION = "1.36.64";
 var name = "dsh-workbench-alflow";
 var inject = ["connection"];
 var Config = Schema.object({

@@ -31,6 +31,7 @@ import {
   MAX_UNBOUND_ROUND_EXPIRE_MS,
   stepRequiresEnv,
   RECOVER_BACKOFF_MS,
+  STALE_GRACE_MS,
   STALE_RUNNING_EXPIRE_MS,
   UNBOUND_ROUND_EXPIRE_MS,
   NOTIFY_MERGE_WINDOW_MS,
@@ -123,7 +124,7 @@ import {
   isRateLimitSignal,
 } from './rate-limit'
 // #80 审查 r5 B2：陈旧 running 预检要读会话事件判定结构化 429（host/round-outcome 只依赖 domain/types，无环）。
-import { isRateLimitedRound, type RoundEvent } from '../host/round-outcome'
+import { autoSettleOf, deriveRoundOutcome, isRateLimitedRound, resultFromEvents, usageOf, type RoundEvent } from '../host/round-outcome'
 import { checkImportedWorkflow } from './workflow-import'
 import { autoLayout } from './workflow-layout'
 import { applyTransition, checkTransition, describeTransition, legalTargets, remainingSteps, resolveAssignee, type TransitionCheck, type TransitionRequest } from './transition'
@@ -735,6 +736,10 @@ function assertValidDeployRev(value: string): void {
 function isReleaseShipmentNode(step?: WorkflowStepDef | null): boolean {
   if (!step) return false
   if (step.approvalBy === 'user' && step.approvalKind === 'release') return false
+  // #146：发布准备（requiresReleasePlan）是 ReleasePlan 的生产者，属于审批前准备节点 ——
+  // 不能因为线上 revision 6 的 release-plan 顺手带了 evidence:'release' 就把它当审批后发布节点。
+  // 与 isReleaseDeliveryStep 的排除口径对齐。
+  if (step.requiresReleasePlan === true) return false
   const shipment = step.id === 'production-deploy'
     || step.id === 'production-smoke'
     || step.evidence === 'deploy'
@@ -919,6 +924,16 @@ function moveCrossesReleaseApprovalBoundary(
   const targetStep = findStep(ticket.workflowSteps, target)
   // 进入审批节点本身（去审批）不需要已批准。
   if (targetStep?.approvalBy === 'user' && targetStep.approvalKind === 'release') return false
+  // #146（#70 M4 v3.4 自锁）：进入发布准备节点（requiresReleasePlan）不需要已有 ReleasePlan ——
+  // 它正是生成 ReleasePlan 的唯一节点。与「进入审批节点本身不需要已批准」同构，放在 fail-closed 之前：
+  // 快照里门禁丢失时更不存在可用的 plan，若不放行就是二次死锁。离开它仍由「离开发布准备需 plan」守。
+  // #146 收紧（code-review r1）：早返回必须限定在「不在审批后集合」的节点 —— 否则给部署节点顺手加
+  // requiresReleasePlan:true 就能关掉跨边界判定（病态模板 stocking → production-deploy 可越权落票）。
+  // 无门禁快照时集合为空（T11 不变）；rev6 的 release-plan 没有从门禁可达的非 reject 路径，仍在集合外。
+  if (
+    targetStep?.requiresReleasePlan === true
+    && !releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(target)
+  ) return false
   const sourceStep = findStep(ticket.workflowSteps, ticket.status)
   const gates = releaseApprovalGateIds(ticket.workflowSteps)
   const targetOnApprovedSide = releasePostApprovalNodeIds(ticket.workflowSteps, ticket.workflowEdges).has(target)
@@ -981,6 +996,8 @@ function releaseStepSemanticWeakening(
  * - 新增 / 改出一条从「审批前 / 非审批节点」指向「审批后节点 / 部署语义节点 / 终态」的边（含 reject 边，M3-A：
  *   不再按 kind:'reject' 整体豁免，只有目标明确在审批前 / 回滚侧才豁免）；
  * - 新增 / 改出一条从审批门禁指向审批后 / 部署 / 终态的 reject 边（把拒绝边挪到发布侧）；
+ * - 给部署语义节点（evidence:'deploy' / deploymentScope）新增 requiresReleasePlan:true（#147：会掩盖
+ *   部署语义、让审批后判定失明）；
  * - 按 next 模拟每张未批准在途票：快照刷新后判据不得由 true 变 false（覆盖删边 / 改写导致的「审批后集合」缩小）。
  * 返回违规说明；调用方在存在未批准在途受保护票时抛 409（force 也不放行）。
  */
@@ -1006,6 +1023,24 @@ function releaseGateEditViolation(
     if (isGate) continue
     const weakened = releaseStepSemanticWeakening(step, nextStep)
     if (weakened) return `削弱发版段节点「${id}」的语义字段 ${weakened}`
+  }
+  // #147（#146 Scenario A 第二道）：部署语义 ⊕ requiresReleasePlan 是病态组合 —— #146 C2 让
+  // isReleaseShipmentNode 对 requiresReleasePlan 节点返回 false，叠加部署语义后，该节点在下方边检查与
+  // moveCrossesReleaseApprovalBoundary 两处都「失明」。只拦「引入」；current 同 id 节点原本就有的不拦。
+  // 谓词只看语义字段：不按 id（#146 T12 给 production-deploy 加标志必须继续放行），不复用
+  // isReleaseDeliveryStep（会把 rev6 合法 release-plan 的 evidence:'release' 误判为部署语义）。
+  const hasDeploySemantics = (step: WorkflowStepDef) => step.evidence === 'deploy' || step.deploymentScope != null
+  const currentStepById = new Map<string, WorkflowStepDef>()
+  for (const step of current.steps ?? []) {
+    const id = stepIdOf(step)
+    if (id) currentStepById.set(id, step)
+  }
+  for (const step of next.steps ?? []) {
+    const id = stepIdOf(step)
+    if (!id || !(hasDeploySemantics(step) && step.requiresReleasePlan === true)) continue
+    const before = currentStepById.get(id)
+    if (before && hasDeploySemantics(before) && before.requiresReleasePlan === true) continue
+    return `给部署语义节点「${id}」新增 requiresReleasePlan（会掩盖部署语义、让审批后判定失明）`
   }
   const gateIds = releaseApprovalGateIds(current.steps)
   for (const id of gateIds) {
@@ -1751,6 +1786,34 @@ export function settledEarlierRoundThisVisit(
   return [...history, ...(ticket.nodeSessions?.[nodeId] ? [ticket.nodeSessions[nodeId]!] : [])]
     .filter((r) => r.round < current.round && r.startedAt >= enteredAt && !!r.finishedAt && !!r.resultStatus)
     .sort((a, b) => b.round - a.round)[0]
+}
+
+/**
+ * #148 F3：宽限期到了但结果仍未回写时，本轮是否有「完成证据」——有则转 main 代签，不自动重派。
+ * - commit：只认本轮该子代理自己（actor === ref.agentName）在 startedAt 之后的 alflow_commit_worktree；
+ * - merge / deploy / record_build：上一类节点工作已落地（merge、record_deploy、record_build 都写 deploy 活动）；
+ *   merge / deploy 活动通常没有 nodeId（票级），有 nodeId / round 时必须与当前轮对得上。
+ * 只看 at >= startedAt（进入本轮之后），既往轮次的证据不算。
+ */
+export function roundCompletionEvidence(
+  state: Pick<Store, 'activities'>,
+  ticketId: string,
+  nodeId: string,
+  ref: Pick<NodeSessionRef, 'round' | 'agentName' | 'startedAt'>,
+): 'commit' | 'merge' | 'deploy' | 'record_build' | undefined {
+  for (const activity of state.activities) {
+    if (activity.ticketId !== ticketId || activity.at < ref.startedAt) continue
+    if (activity.type === 'commit') {
+      if (activity.actor === ref.agentName) return 'commit'
+      continue
+    }
+    const type = activity.type as string
+    if (type !== 'merge' && type !== 'deploy' && type !== 'record_build') continue
+    if (activity.nodeId && activity.nodeId !== nodeId) continue
+    if (activity.round !== undefined && activity.round !== ref.round) continue
+    return type as 'merge' | 'deploy' | 'record_build'
+  }
+  return undefined
 }
 
 export function isActiveObligation(item: Pick<WorkObligation, 'state'>): boolean {
@@ -11221,20 +11284,45 @@ export class WorkbenchService {
             continue
           }
           const running = options.isRunning?.(currentRef.sessionId) === true
-          // P0-1 陈旧 running：有 sessionId 但代理已不存活、state 仍为 running，超过阈值不再静默跳过。
-          if (!running && currentRef.state === 'running' && now - currentRef.startedAt >= STALE_RUNNING_EXPIRE_MS) {
-            currentRef.state = 'ended_no_result'
-            currentRef.hostDispatchError = '子代理会话已不存活且长时间没有进展，按 ended_no_result 处理'
-            ticket.updatedAt = now
-            mutated = true
-            this.pushActivity(state, {
-              ticketId: ticket.id,
-              type: 'comment',
-              from: nodeId,
-              actor: 'host',
-              round: currentRef.round,
-              text: `节点「${nodeId}」第 ${currentRef.round} 轮的子代理会话已不存活，按 ended_no_result 处理；宿主将重派或转人工决策。`,
-            })
+          // #148 F1：再次观察到存活 → 清掉首次不存活的起点。
+          if (running) {
+            if (currentRef.notRunningSince !== undefined) {
+              delete currentRef.notRunningSince
+              mutated = true
+            }
+          } else {
+            // #148 F1：陈旧判定按「停止时长」计时 —— 首次观察到不存活先记 notRunningSince（本机字段，随 store 持久化），
+            // 从 max(首次不存活, 轮次满 10 分钟) 起再等满 STALE_GRACE_MS（D3 60s + 补扫 60s = 120s）才允许判死。
+            // 记录不限 state==='running'：D3 先把轮次标成 ended_no_result 后，main 追问会让子代理复活（这里清掉
+            // notRunningSince，state 也不再回到 running）；再次空闲时必须重新起算宽限，否则下一 tick 就生成 recover。
+            if (currentRef.notRunningSince === undefined) {
+              currentRef.notRunningSince = now
+              ticket.updatedAt = now
+              mutated = true
+            }
+            if (currentRef.state === 'running') {
+              const staleEligibleAt = Math.max(currentRef.notRunningSince, currentRef.startedAt + STALE_RUNNING_EXPIRE_MS)
+              if (now - currentRef.startedAt >= STALE_RUNNING_EXPIRE_MS && now - staleEligibleAt >= STALE_GRACE_MS) {
+                currentRef.state = 'ended_no_result'
+                currentRef.hostDispatchError = '子代理会话已不存活超过宽限期且没有回写结果，按 ended_no_result 处理'
+                ticket.updatedAt = now
+                mutated = true
+                this.pushActivity(state, {
+                  ticketId: ticket.id,
+                  type: 'comment',
+                  from: nodeId,
+                  actor: 'host',
+                  round: currentRef.round,
+                  text: `节点「${nodeId}」第 ${currentRef.round} 轮的子代理会话已不存活超过宽限期（${Math.round(STALE_GRACE_MS / 1000)}s）且没有回写结果，按 ended_no_result 处理；宿主将重派或转人工决策。`,
+                })
+              }
+            }
+          }
+          // #148 F1 硬承诺：D3 可能在 60s 时先把轮次标成 ended_no_result（它本身不是判死），
+          // 但宽限窗口内不得生成可执行的 recover（否则 recover 会立刻 dispatch(force) 取代旧轮次，D3 的兜底窗口仍被抢跑）。
+          if (!running && currentRef.state === 'ended_no_result' && currentRef.notRunningSince !== undefined) {
+            const staleEligibleAt = Math.max(currentRef.notRunningSince, currentRef.startedAt + STALE_RUNNING_EXPIRE_MS)
+            if (now - staleEligibleAt < STALE_GRACE_MS) continue
           }
           if (!running && (currentRef.state === 'ended_no_result' || currentRef.interruptedAt)) {
             // #40 F4：本次进入内更早轮次已经结算（settled / main-attested / superseded 不区分）→ 不再 recover 重派，
@@ -11264,6 +11352,13 @@ export class WorkbenchService {
                 })
               }
               pushSettled(earlier, { fromEarlierRound: true })
+            } else if (roundCompletionEvidence(state, ticket.id, nodeId, currentRef)) {
+              // #148 F3：有完成证据（本轮 commit / merge / deploy / record_build）→ 不自动重派，转 main 代签。
+              push(
+                'decision',
+                `decision:${ticket.id}:${nodeId}:${roundKey}:writeback`,
+                '本轮有完成证据但结果未回写，请 alflow_record_node_result 代签或 alflow_dispatch(force=true) 重派',
+              )
             } else if (risk) push('decision', `decision:${ticket.id}:${nodeId}:${roundKey}:stopped`, risk)
             else {
               // #80 审查 r4/r5 B1 纵深防御：缺结果路径也可能带着未消费的限流计数
@@ -16057,6 +16152,70 @@ export class WorkbenchService {
     return { activity, deduped }
   }
 
+  /**
+   * #148 F5：record_* 工具的所有拒绝码留证（#40 F0 只覆盖了 record_actor_unbound）。
+   * 活动流 host 评论含错误码、调用方会话前 8 位与解析来源、目标轮次、本轮绑定 id 前 8 位；
+   * 同轮同（code, 调用方前缀）只记一次。record_ticket_mismatch 不经过这里（绑定关系本身没错）。
+   */
+  async recordToolDenial(
+    ticketId: string,
+    nodeId: string,
+    input: {
+      code: string
+      callerPrefix: string
+      callerSource: string
+      round?: number
+      targetRound?: number
+      boundPrefix?: string
+      hasBound?: boolean
+      boundPending?: boolean
+      tool?: string
+    },
+  ): Promise<{ activity?: Activity; deduped: boolean }> {
+    const round = input.round
+    const bound = input.hasBound === true
+    const text = input.code === 'record_actor_unbound'
+      ? `回写被拒（record_actor_unbound）：调用方会话 ${input.callerPrefix}（解析来源 ${input.callerSource}）` +
+        `不是节点「${nodeId}」第 ${round ?? '?'} 轮绑定的会话 ` +
+        (bound
+          ? `${input.boundPrefix ?? '无'}（${input.boundPending ? 'bindPending' : '已绑定'}）。权限模型不变，仅留证。`
+          : '（本轮尚未绑定会话）。权限模型不变，仅留证。')
+      : `回写被拒（${input.code}）：调用方会话 ${input.callerPrefix}（解析来源 ${input.callerSource}）` +
+        `在节点「${nodeId}」第 ${round ?? '?'} 轮被拒` +
+        (input.targetRound !== undefined && input.targetRound !== round ? `（目标轮次 ${input.targetRound}）` : '') +
+        `；本轮绑定会话 ${input.boundPrefix ?? '无'}` +
+        `（${input.boundPending ? 'bindPending' : bound ? '已绑定' : '本轮尚未绑定会话'}）。` +
+        `${input.tool ? `工具 ${input.tool}。` : ''}权限模型不变，仅留证。`
+    let activity: Activity | undefined
+    let deduped = false
+    await this.store.update((state) => {
+      const current = this.getTicket(state, ticketId)
+      const exists = state.activities.some((a) =>
+        a.ticketId === ticketId
+        && a.type === 'comment'
+        && a.actor === 'host'
+        && a.nodeId === nodeId
+        && (round === undefined || a.round === round)
+        && a.text.includes(`回写被拒（${input.code}）`)
+        && a.text.includes(`调用方会话 ${input.callerPrefix}（`))
+      if (exists) {
+        deduped = true
+        return
+      }
+      activity = this.pushActivity(state, {
+        ticketId,
+        type: 'comment',
+        from: nodeId,
+        actor: 'host',
+        ...(round !== undefined ? { round } : {}),
+        nodeId,
+        text,
+      })
+      current.updatedAt = this.now()
+    })
+    return { activity, deduped }
+  }
+
   /** 工具层用：已取代轮次的会话拒绝写入。 */
   async assertSessionNotSuperseded(sessionId: string | undefined): Promise<void> {
     const binding = await this.sessionRoundBinding(sessionId)
@@ -17555,6 +17714,80 @@ export class WorkbenchService {
       }
     }
     return out
+  }
+
+  /**
+   * #148 F2：worker 执行 `recover:*:stopped|bind` 前的二次校验（settlement watcher 补扫 / worker 共用同一套 outcome 判定）。
+   * - 当前轮已结算（finishedAt）→ alreadySettled=true，worker 直接关闭工作项（closedReason=settled），不派发；
+   * - 未结算但会话事件里有可解析的 ALFLOW_RESULT 块 → 走与 settlement 同款兜底回写（source=fallback）；
+   * - 其余情况 settled=false，由调用方维持既有 recover 路由。
+   * 只在 worker 即将执行 recover 时调用（读一次会话事件），不在每 tick 读。
+   */
+  async settleRoundFromSessionIfPossible(
+    ticketId: string,
+    nodeId: string,
+    options: {
+      readSession?: (sessionId: string) => Promise<{ events?: RoundEvent[] } | undefined>
+      events?: RoundEvent[]
+    } = {},
+  ): Promise<{
+    settled: boolean
+    alreadySettled: boolean
+    round?: number
+    status?: 'completed' | 'failed'
+    verdict?: 'pass' | 'fail'
+    reason?: 'no_round' | 'superseded' | 'interrupted' | 'unbound' | 'no_events' | 'no_block' | 'not_auto_settleable' | 'runtime_interrupted'
+  }> {
+    const { state } = await this.store.snapshot()
+    const ticket = state.tickets.find((t) => t.id === ticketId)
+    const ref = ticket?.nodeSessions?.[nodeId]
+    if (!ticket || !ref) return { settled: false, alreadySettled: false, reason: 'no_round' }
+    if (ref.finishedAt) return { settled: false, alreadySettled: true, round: ref.round }
+    if (ref.supersededAt) return { settled: false, alreadySettled: false, round: ref.round, reason: 'superseded' }
+    if (ref.interruptedAt) return { settled: false, alreadySettled: false, round: ref.round, reason: 'interrupted' }
+    if (!ref.sessionId) return { settled: false, alreadySettled: false, round: ref.round, reason: 'unbound' }
+    let events = options.events
+    if (!events && options.readSession) {
+      try {
+        events = (await options.readSession(ref.sessionId))?.events
+      } catch {
+        events = undefined
+      }
+    }
+    if (!events) return { settled: false, alreadySettled: false, round: ref.round, reason: 'no_events' }
+    // 只认「事件里有可解析结果块」：不能在 worker 里凭空用 goal / turn 信号替 main 做决定。
+    if (!resultFromEvents(events).parsed) return { settled: false, alreadySettled: false, round: ref.round, reason: 'no_block' }
+    const outcome = deriveRoundOutcome(events)
+    if (outcome.runtimeInterrupted && !outcome.rateLimit) {
+      return { settled: false, alreadySettled: false, round: ref.round, reason: 'runtime_interrupted' }
+    }
+    const step = ticket.workflowSteps.find((s) => stepIdOf(s) === nodeId)
+    const choice = autoSettleOf(outcome, step?.gate === true)
+    if (!choice.autoSettle || !choice.autoStatus) {
+      return { settled: false, alreadySettled: false, round: ref.round, reason: 'not_auto_settleable' }
+    }
+    const usage = usageOf(events)
+    await this.recordResult(
+      {
+        ticketId,
+        nodeId,
+        round: ref.round,
+        status: choice.autoStatus,
+        summary: outcome.summary,
+        ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
+        ...(outcome.outputs ? { outputs: outcome.outputs } : {}),
+        ...(outcome.questions ? { questions: outcome.questions } : {}),
+        ...(usage ? { usage } : {}),
+      },
+      { source: 'fallback', ...(outcome.rateLimit ? { rateLimit: true } : {}) },
+    )
+    return {
+      settled: true,
+      alreadySettled: false,
+      round: ref.round,
+      status: choice.autoStatus,
+      ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
+    }
   }
 
   /**

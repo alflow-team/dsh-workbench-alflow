@@ -28,9 +28,13 @@ export function buildLaunch(task: TaskEnvelope): LaunchSpec {
     '如果确实要问：一次问清，给出推荐选项和默认选择，并说明你会按默认继续；不要连环追问，也不要用 alflow_ask_user 确认自己能决定的事。只是同步进展 / 请验收，用 alflow_notify_user（非阻塞）。',
     '你是节点子代理：用户不会直接回复你的会话，提问通常得不到回答。需要用户决策时把问题和你的默认方案写进 questions，然后继续做；只有硬阻塞才用 ask_user。',
   ].join('\n')
-  // D3：正文末尾的 <<<ALFLOW_RESULT>>> 块是 host 兜底结算的依据（main 没回写时自动 record_result），所以每次派发都要交代格式。
+  // #148 F4：回写是节点子代理自己的事（必须先调用 record 工具）；<<<ALFLOW_RESULT>>> 块只是宿主兜底。
+  // 旧版「由编排会话回写结果」的文案会误导子代理跳过 record_result，已删除。
   const OUTPUT_CONTRACT =
-    '输出约定：正文照常写工作记录和结论；最后另起一行输出 <<<ALFLOW_RESULT>>> 加一个 JSON 对象：status（completed | failed | blocked）、summary（给编排会话看的结论摘要）、gate 节点再带 verdict（pass | fail），可选 outputs / questions 字符串数组。编排会话据此回写结果；没有这个块就要靠 main 手动回写。'
+    '输出约定：完成后必须先调用 alflow_record_node_result 回写本轮结果。' +
+    '正文照常写工作记录和结论；最后另起一行仍输出 <<<ALFLOW_RESULT>>> 加一个 JSON 对象：status（completed | failed | blocked）、summary（给编排会话看的结论摘要）、gate 节点再带 verdict（pass | fail），可选 outputs / questions 字符串数组' +
+    '——这个块仅作为宿主兜底（未回写时 60s 后自动结算 / main 代签时引用），不能代替回写。' +
+    '没回写也没有块，该轮会被判为无结果。'
   // M30：agent → 用户留言。所有派发路径都经过 header，所以指引放这里，只出现一次。
   // 3 类该发（验收 / 里程碑 / 外部卡住）+ 2 类不该发（每步汇报 / 自己能判断），并写明 main 与节点子代理的差别。
   const NOTIFY_USER_HINT = [

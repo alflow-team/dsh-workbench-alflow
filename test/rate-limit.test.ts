@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef, WorkObligation } from '../src/domain/types'
+import { STALE_GRACE_MS, STALE_RUNNING_EXPIRE_MS } from '../src/domain/types'
 import { createWorkObligationWorker, countRunningNodeSubagents } from '../src/host/work-obligation-worker'
 import type { AgentLike, AgentsLike, SubagentsLike } from '../src/host/platform-services'
 import {
@@ -880,6 +881,10 @@ describe('#80 r4/r5 B1：goal / conflict / sentinel-blocked + 429 也按限流�
     // #130：notifyResultMissing 统一落 main.result_missing（factKey 带原因），不再用 legacy reason 区分。
     expect(after.state.inbox?.some((e) => e.ticketId === ticket.id && e.messageType === 'main.result_missing' && e.factKey?.includes(':result_conflict'))).toBe(true)
 
+    // #148 审查 r1-①：ended_no_result 也记 notRunningSince 并等满宽限，之后才生成既有 429 退避的 recover。
+    await service.syncWorkObligations({ now: clock.t, isRunning: () => false })
+    expect((await service.read()).state.obligations!.some((o) => o.ticketId === ticket.id && o.kind === 'recover')).toBe(false)
+    clock.t += STALE_RUNNING_EXPIRE_MS + STALE_GRACE_MS
     await service.syncWorkObligations({ now: clock.t, isRunning: () => false })
     after = await service.read()
     t = after.state.tickets.find((entry) => entry.id === ticket.id)!
@@ -906,6 +911,10 @@ describe('#80 r4/r5 B1：goal / conflict / sentinel-blocked + 429 也按限流�
     // #130：notifyResultMissing 统一落 main.result_missing（factKey 带原因）。
     expect(after.state.inbox?.some((e) => e.ticketId === ticket.id && e.messageType === 'main.result_missing' && e.factKey?.includes(':agent_yielded'))).toBe(true)
 
+    // #148 审查 r1-①：ended_no_result 也记 notRunningSince 并等满宽限，之后才生成既有 429 退避的 recover。
+    await service.syncWorkObligations({ now: clock.t, isRunning: () => false })
+    expect((await service.read()).state.obligations!.some((o) => o.ticketId === ticket.id && o.kind === 'recover')).toBe(false)
+    clock.t += STALE_RUNNING_EXPIRE_MS + STALE_GRACE_MS
     await service.syncWorkObligations({ now: clock.t, isRunning: () => false })
     after = await service.read()
     t = after.state.tickets.find((entry) => entry.id === ticket.id)!
@@ -944,6 +953,10 @@ describe('#80 r4/r5 B2：陈旧 running 先读事件判定 429（不再 ended_no
     clock.t += 10 * 60_000 + 1_000
     const worker = makeWorker({ readSession: async () => ({ events: [{ type: 'turn/start', data: { turn: 1 } }] }) })
     await worker.runOnce(0)
+    // #148 F1：首次 sync 只记 notRunningSince；宽限未满不判死。等满 STALE_GRACE_MS 后才走原 ended_no_result 路径。
+    expect((await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!.nodeSessions!.dev!.state).toBe('running')
+    clock.t += STALE_GRACE_MS
+    await worker.runOnce(0)
     worker.dispose()
     const after = await service.read()
     const t = after.state.tickets.find((entry) => entry.id === ticket.id)!
@@ -959,6 +972,9 @@ describe('#80 r4/r5 B2：陈旧 running 先读事件判定 429（不再 ended_no
     await service.recordRateLimitStrike(ticket.id, 'dev', { now: clock.t })
     clock.t += 10 * 60_000 + 1_000
     const worker = makeWorker({ readSession: async () => { throw new Error('session log unavailable') } })
+    await worker.runOnce(0)
+    // #148 F1：宽限未满不判死；等满 STALE_GRACE_MS 才走原 ended_no_result 路径。
+    clock.t += STALE_GRACE_MS
     await worker.runOnce(0)
     worker.dispose()
     const after = await service.read()

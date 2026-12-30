@@ -21,6 +21,7 @@ import {
   ORCHESTRATOR_ORPHAN_AFTER_MS,
   ORCHESTRATOR_PROBE_INTERVAL_MS,
   RECOVER_BACKOFF_MS,
+  STALE_GRACE_MS,
   STALE_RUNNING_EXPIRE_MS,
   type DecisionKind,
   type Store,
@@ -112,6 +113,7 @@ export function createWorkObligationWorker(deps: {
     | 'requestOrchestrationDecision'
     | 'markGateSkipped'
     | 'recordResult'
+    | 'settleRoundFromSessionIfPossible'
     > & Partial<Pick<WorkbenchService, 'comment'>>
   getAgents: () => AgentsLike | undefined
   getSessionController: () => SessionControllerLike | undefined
@@ -132,6 +134,8 @@ export function createWorkObligationWorker(deps: {
    * 审查 F5：与「未绑定超时」（settings.unboundRoundExpireMs）是两个阈值，之前误读同一个设置项。
    */
   staleRunningExpireMs?: number
+  /** #148 F1：陈旧 running 判死前宽限（缺省 STALE_GRACE_MS = D3 60s + 补扫 60s）。 */
+  staleGraceMs?: number
   worktreesRoot?: string
   log?: (message: string) => void
   warn?: (message: string) => void
@@ -144,6 +148,7 @@ export function createWorkObligationWorker(deps: {
   const leaseMs = deps.leaseMs ?? 120_000
   const maxAttempts = deps.maxAttempts ?? 3
   const staleRunningExpireMs = deps.staleRunningExpireMs ?? STALE_RUNNING_EXPIRE_MS
+  const staleGraceMs = deps.staleGraceMs ?? STALE_GRACE_MS
   let firstRun = deps.beforeFirstRun
   let running = false
   let disposed = false
@@ -152,6 +157,8 @@ export function createWorkObligationWorker(deps: {
   let decisionKindForWait: DecisionKind | undefined
   /** #55 审查 r1：本次 execute 转入等待的停留原因（替代证据 ask：不再每 5 秒被 syncWorkObligations 复活重试）。 */
   let holdReasonForWait: WorkObligation['holdReason']
+  /** #148 F2：本次 execute 以 done 收口时的 closedReason（settled = 执行前二次校验发现已结算）。 */
+  let closedReasonForDone: string | undefined
   /** #80：本 tick 内已成功启动的节点子代理数（防同周期超发；runOnce 开始时重置）。 */
   let startedThisTick = 0
   /** #55 R3-1：resolveAgent 冷恢复探测结果缓存（按 sessionId，窗口 = orchestratorProbeIntervalMs）。 */
@@ -270,6 +277,7 @@ export function createWorkObligationWorker(deps: {
   const execute = async (item: WorkObligation): Promise<'done' | 'waiting' | 'waiting-env'> => {
     decisionKindForWait = undefined
     holdReasonForWait = undefined
+    closedReasonForDone = undefined
     const ticket = await currentTicket(item)
     // #140：工作项指向的票在本机 store 已不存在（删除 / 归档清理 / 跨设备未拉到）→ 直接关闭，
     // 不得再对它 setWaitReason。此前两张 12-22 已删票的 advance 项仍是 waiting_user，worker 每 tick
@@ -489,7 +497,12 @@ export function createWorkObligationWorker(deps: {
     if (ref?.sessionId && !ref.bindPending && !ref.finishedAt && !ref.supersededAt
       && ref.state !== 'superseded') {
       const running = agentIsRunning(live)
-      if (!running && ref.state === 'running' && now() - ref.startedAt >= staleRunningExpireMs) {
+      // #148 F1：与 syncWorkObligations 同口径 —— 从 max(首次不存活, 轮次满 10min) 起再等满 STALE_GRACE_MS 才判死。
+      const staleEligibleAt = ref.notRunningSince === undefined
+        ? undefined
+        : Math.max(ref.notRunningSince, ref.startedAt + staleRunningExpireMs)
+      const staleGracePassed = staleEligibleAt !== undefined && now() - staleEligibleAt >= staleGraceMs
+      if (!running && ref.state === 'running' && now() - ref.startedAt >= staleRunningExpireMs && staleGracePassed) {
         // #80 审查 r5 B2：陈旧 running 先读会话事件判定结构化 429 —— 命中就按限流失败结算
         // （计数 + 1 / 1-2-4-8 min 独立退避 / 3 次熔断），不能直接 ended_no_result → 立刻重派。
         // 读不到事件 / 非 429：保持原 ended_no_result 路径（ticket.rateLimit 纵深防御在 sync 的 recover 分支）。
@@ -521,8 +534,8 @@ export function createWorkObligationWorker(deps: {
         // 不再静默 done 把票卡死。
         await deps.service.markNodeEndedNoResult(item.ticketId, item.nodeId, {
           round: ref.round,
-          reason: '子代理会话已不存活且长时间没有进展',
-          hostDispatchError: '子代理会话已不存活超过阈值，按 ended_no_result 处理',
+          reason: '子代理会话已不存活超过宽限期且没有回写结果',
+          hostDispatchError: '子代理会话已不存活超过宽限期且没有回写结果，按 ended_no_result 处理',
           now: now(),
         }).catch(() => undefined)
         const after = (await currentTicket(item))?.nodeSessions?.[item.nodeId]
@@ -534,6 +547,32 @@ export function createWorkObligationWorker(deps: {
     // #40 F4：已入队的「停止 / 未绑定 → 重派」recover 项，若同节点本次进入内更早轮次已有结算结果，不再启动子代理；
     // syncWorkObligations 会按既有结算分支转 main 决策。显式 alflow_dispatch(force=true) 走 dispatch 项，不受影响。
     if (item.kind === 'recover' && /:(stopped|bind)$/u.test(item.dedupeKey)) {
+      // #148 F2：recover 执行前二次校验当前轮 —— 宽限期内 D3 / main 可能已经结算；
+      // 已结算 → closedReason=settled 不派发；未结算但会话事件有可解析结果块 → 先兜底结算再关闭。
+      try {
+        const pre = await deps.service.settleRoundFromSessionIfPossible(item.ticketId, item.nodeId, {
+          ...(deps.readSession ? { readSession: deps.readSession } : {}),
+        })
+        if (pre.alreadySettled || pre.settled) {
+          closedReasonForDone = 'settled'
+          log(
+            pre.alreadySettled
+              ? `#${ticket.number} ${item.nodeId} 本轮已结算，关闭 recover 不派发（closedReason=settled）`
+              : `#${ticket.number} ${item.nodeId} 会话事件有可解析结果块，先兜底结算再关闭 recover（不派发）`,
+          )
+          return 'done'
+        }
+      } catch (error) {
+        warn(`recover 前二次校验失败：#${ticket.number} ${item.nodeId}：${error instanceof Error ? error.message : String(error)}`)
+        // #148 审查 r1-②：二次校验可能在 recordResult 阶段因并发（D3 / main 同时结算）抛错。
+        // 抛错后不要盲目派发：再读一次当前轮，finishedAt 已置 → 已结算 → 关闭 recover（closedReason=settled）。
+        const afterRef = (await currentTicket(item))?.nodeSessions?.[item.nodeId]
+        if (afterRef?.finishedAt) {
+          closedReasonForDone = 'settled'
+          log(`#${ticket.number} ${item.nodeId} 二次校验异常后复核：本轮已结算，关闭 recover 不派发`)
+          return 'done'
+        }
+      }
       const earlier = await deps.service.earlierSettledRoundThisVisit(item.ticketId, item.nodeId).catch(() => undefined)
       if (earlier) {
         log(`#${ticket.number} ${item.nodeId} 本轮无结果，但第 ${earlier.round} 轮已结算：不自动重派（需要时 alflow_dispatch(force=true)）`)
@@ -631,7 +670,9 @@ export function createWorkObligationWorker(deps: {
         if (!item) break
         try {
           const outcome = await execute(item)
-          if (outcome === 'done') await deps.service.completeWorkObligation(item.id, now())
+          if (outcome === 'done') {
+            await deps.service.completeWorkObligation(item.id, now(), closedReasonForDone ? { closedReason: closedReasonForDone } : {})
+          }
           else await deps.service.waitWorkObligation(item.id, now(), {
             manualOnly: outcome === 'waiting-env',
             ...(decisionKindForWait ? { decisionKind: decisionKindForWait } : {}),

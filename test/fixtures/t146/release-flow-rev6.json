@@ -1,0 +1,222 @@
+{
+  "templateId": "release-flow",
+  "name": "发版流程",
+  "description": "版本级发版 v2：备货（含发布落点盘点）→ 发布准备（含 OSS/公域计划）→ 用户发布审批 → 上线部署（私库/公库/更新源/按需服务与站点）→ 正式环境全落点验证 → done；含回滚恢复节点。",
+  "steps": [
+    {
+      "action": "按发版规范备货，并逐项盘点本次发布落点（GitHub 私库、GitHub 公库 OSS 镜像、更新源完整版/OSS、官网快照/站点、同步服务、外部市场核对、双端安装矩阵、回滚资产）；完成后流转到发布准备",
+      "agentPrompt": "本节点由 main 执行，不派发子代理。必须完成：1) 两仓 git branch --no-merged main + git worktree list 审计并登记在途分支 2) 确认本版装车成员票已全部合入 main 3) alflow_record_merge 记录本版 main commit 4) 在主仓 main 提交 docs/releases/<version>.md 5) 在活动流记录成员票清单与版本号。",
+      "color": "#9a6700",
+      "constraints": [
+        "本版装车成员分支已全部合入 main",
+        "在途分支已逐条登记",
+        "发版记录已落盘"
+      ],
+      "description": "main 执行，不派子代理：审计分支与 worktree、确认装车范围、记录本版 main commit、登记在途分支、写发版记录。",
+      "id": "stocking",
+      "isStart": true,
+      "name": "备货",
+      "requiresWorktree": true,
+      "timeoutMinutes": 240,
+      "title": "备货",
+      "transitionConditions": "备货清单逐条完成且发版票已记录本版 main commit 后，进入发布准备。",
+      "x": 40,
+      "y": 40,
+      "step": 1,
+      "instructions": "main 执行，不派子代理：审计分支与 worktree、确认装车范围、记录本版 main commit、登记在途分支；在发版记录冻结发布落点表，标明默认必发/按变更/外部核对及不适用原因。"
+    },
+    {
+      "action": "确定版本号、完整版与 OSS 产物、GitHub 公库镜像计划、更新源两包 SHA、官网与同步服务是否适用、成员票与回滚方式；先写入发版记录并展示给用户审批",
+      "agentPrompt": "本节点由 main 执行，不派发子代理。要求：1) 版本号高于已发布版本 2) 产物可追溯到 commit（插件包：干净 HEAD 上 npm pack + SHA-256；同步服务 / 站点：目标 commit）3) 装车成员票清单逐条列出 4) 回滚方式写明 5) 不修改任何正式环境、不翻转更新源、不安装。",
+      "color": "#8250df",
+      "constraints": [
+        "版本号已确定且高于已发布版本",
+        "产物可追溯到 commit",
+        "装车成员票清单与回滚方式已写明"
+      ],
+      "description": "main 执行，不派子代理：确定版本号、构建并核对产物、列出装车成员票与回滚方式。本节点不修改任何正式环境。",
+      "id": "release-plan",
+      "name": "发布准备",
+      "requiresWorktree": true,
+      "timeoutMinutes": 1440,
+      "title": "发布准备",
+      "transitionConditions": "版本号、产物、成员票清单与回滚方式已展示给用户后，进入发布审批。",
+      "x": 332,
+      "y": 224,
+      "step": 2,
+      "requiresReleasePlan": true,
+      "evidence": "release",
+      "instructions": "main 执行，不派子代理：在干净 HEAD 构建验证并打包；从同一 commit 导出 OSS 并验证 banned=0、npm ci/verify/pack/verify:tgz；核对私库发布 commit、公库目标镜像 commit、完整版与 OSS 两个 SHA、官网 latest/releases 是否需刷新、sync 是否变更；本节点不修改任何正式环境。"
+    },
+    {
+      "action": "等待用户批准或拒绝本版本",
+      "agentPrompt": "本节点只等待用户审批，不派发子代理。用户批准的是具体版本号与装车范围；范围或版本变化后原审批失效。main 不得用 overrideReason 跳过本节点。",
+      "approvalBy": "user",
+      "approvalKind": "release",
+      "color": "#8250df",
+      "constraints": [
+        "发布准备已完成",
+        "用户本人审批"
+      ],
+      "description": "用户本人审批本版本（版本号 + 装车范围）；Agent 不能批准。",
+      "gate": true,
+      "id": "release-approval",
+      "name": "发布审批",
+      "skippable": false,
+      "timeoutMinutes": 2880,
+      "title": "待用户发布审批",
+      "transitionConditions": "用户批准后进入上线部署；拒绝时回到发布准备。",
+      "x": 624,
+      "y": 224,
+      "step": 3
+    },
+    {
+      "action": "按发布落点总表手工上线：先推 GitHub 私库 origin/main → 从同一 commit 导出并推 GitHub 公库 OSS 镜像 → 上传完整版与 OSS 两包 → 备份并翻转 update.json（保留 bundles）→ 官网快照/站点（适用时）→ 同步服务（仅变更时）→ 双端安装；逐项记录实际 commit 与 SHA",
+      "agentPrompt": "本节点由 main 执行，不派发子代理。只有用户批准的本版本才能上线。按规范逐项执行并留证：插件包（干净 HEAD 打包、macOS / Windows × Harness 矩阵安装与重启验收、docs/releases/<version>.md 先于更新源翻转落盘）；同步服务与站点按各自部署方式。完成后：1) alflow_record_deploy 记录实际部署的 commit；2) **立即 alflow_move_ticket → production-smoke**（gate 返回 release_approval_required 时带 overrideReason 引用用户已给出的发版授权），不得停留在本节点；3) 再 alflow_dispatch production-smoke 派发 tester（跨设备不拾取时由 main 以公网产物完整性证据代签）。禁止伪造已上线；外部 / 手工目标未确认时保持等待并说明。",
+      "color": "#1a7f37",
+      "constraints": [
+        "用户已批准本版本",
+        "发版记录已先于更新源翻转落盘",
+        "实际部署的 commit 已记录"
+      ],
+      "description": "main 执行，不派子代理：按规范手工完成上线并记录实际部署的 commit。本项目未配置生产交付目标，不使用 host 发布器。",
+      "id": "production-deploy",
+      "name": "上线部署",
+      "requiresWorktree": true,
+      "timeoutMinutes": 2880,
+      "title": "上线部署",
+      "transitionConditions": "本版上线完成、实际部署 commit 已记录、且已 alflow_move_ticket 推进到正式环境验证；不允许停在 production-deploy 等待人工推进。",
+      "x": 916,
+      "y": 224,
+      "step": 4,
+      "instructions": "main 执行，不派子代理：固定顺序为验证产物、发版记录先落盘、私库 push、公库派生镜像 commit/push、上传完整版与 OSS、备份并翻转更新源、官网/同步服务（按变更）、macOS × DSH Desktop 与 Windows × DSH NEXT 安装重启。禁止手改公库或复用旧 OSS 导出；任一默认必发落点缺失则停止并标阻塞。"
+    },
+    {
+      "action": "逐项验收发布落点：私库远点、公库镜像远点/版本/内嵌版本、更新源版本与完整版+OSS 两个公网下载 SHA、官网 latest/changelog（适用时）、dsh-plugin.org 收录核对、同步服务健康与版本、双端实际加载版本与面板/关键路径；报告绑定版本、commit 与 SHA",
+      "agentPrompt": "本节点产出：绑定本版版本号与实际部署 commit 的正式环境验证报告。验证正式环境的实际版本与关键路径；失败时明确回滚或 hotfix，不得直接完成。",
+      "assigneeRole": "tester",
+      "color": "#bf3989",
+      "constraints": [
+        "本版已上线",
+        "验证报告绑定实际部署的 commit 与版本号"
+      ],
+      "description": "对已上线的正式环境执行验证；失败立即回滚或 hotfix。",
+      "gate": true,
+      "id": "production-smoke",
+      "name": "正式环境验证",
+      "requiresWorktree": true,
+      "skippable": false,
+      "timeoutMinutes": 1440,
+      "title": "正式环境验证",
+      "transitionConditions": "正式环境验证通过后任务完成（完成方式写「已发布 + 版本号」），随后由 main 回写成员票。",
+      "x": 1208,
+      "y": 224,
+      "step": 5,
+      "instructions": "tester 子代理 gate：按发版记录落点销账表逐项取证；公库未推、update.json 缺 oss、任一公网包 SHA 不符、任一受支持端未安装/未重启/版本不符均必须 fail 或标未完成，不得以更新源 200 代替全量验收。真实自动更新路径从下一版起必须覆盖。"
+    },
+    {
+      "action": "按发版记录逐项回滚已修改的正式落点：更新源换回 update.json.bak-上一版、恢复私库/公库说明、回退双端安装与按需回退同步服务/站点；外部不可撤销项保留证据并用新版本修复",
+      "agentPrompt": "本节点由 main 执行，不派发子代理。回滚已修改的正式环境并逐项留证；无可靠安装回滚的目标标 unsupported，只能暂停分发 / 功能开关 / 新版本修复。修复已验证后回到发布准备，为新版本重新准备并重新走用户审批。",
+      "color": "#c2417f",
+      "constraints": [
+        "已有上线记录",
+        "回滚结果逐项留证"
+      ],
+      "description": "上线或正式环境验证失败后的恢复节点，由 main 执行。",
+      "id": "release-rollback",
+      "name": "回滚正式发布",
+      "recoveryKind": "release-rollback",
+      "requiresWorktree": true,
+      "timeoutMinutes": 1440,
+      "title": "回滚正式发布",
+      "transitionConditions": "回滚已留证且修复已验证时回到发布准备重新准备并重新审批。",
+      "x": 916,
+      "y": 444,
+      "step": 6,
+      "instructions": "main 执行：禁止用 reset/force-push 重写私库或公库历史；公库/源站以新修复 commit 前向修正；保留历史 tgz 与回滚备份，逐项记录已回滚/不可回滚证据后回到发布准备重新审批。"
+    }
+  ],
+  "edges": [
+    {
+      "from": "stocking",
+      "id": "stocking-release-plan",
+      "kind": "forward",
+      "label": "备货完成",
+      "rules": "备货清单逐条完成：装车范围确认、发版票已记录本版 main commit、在途分支已登记；发布落点总表已冻结并写入发版记录。",
+      "to": "release-plan"
+    },
+    {
+      "from": "release-plan",
+      "id": "release-plan-release-approval",
+      "kind": "forward",
+      "label": "发布准备完成，等待用户审批",
+      "rules": "版本号、完整版与 OSS 产物及两包 SHA、公库镜像计划、成员票清单、官网/同步服务适用性、回滚方式均已写进发版记录并展示给用户。",
+      "to": "release-approval"
+    },
+    {
+      "from": "release-approval",
+      "id": "release-approval-production-deploy",
+      "kind": "forward",
+      "label": "用户批准发布",
+      "rules": "用户本人已批准本版本（版本号 + 装车范围）。",
+      "to": "production-deploy"
+    },
+    {
+      "from": "release-approval",
+      "id": "release-approval-release-plan",
+      "kind": "reject",
+      "label": "用户拒绝，重新准备",
+      "rules": "用户拒绝本版本；不修改任何正式环境，回到发布准备。",
+      "to": "release-plan"
+    },
+    {
+      "from": "production-deploy",
+      "id": "production-deploy-production-smoke",
+      "kind": "forward",
+      "label": "上线完成",
+      "rules": "GitHub 私库与公库远点、完整版与 OSS 包、update.json（含 oss 且保留 bundles）、按需同步服务/官网、双端安装均已执行并记录实际 commit/SHA。",
+      "to": "production-smoke"
+    },
+    {
+      "from": "production-deploy",
+      "id": "production-deploy-release-rollback",
+      "kind": "reject",
+      "label": "上线失败，回滚",
+      "rules": "任一上线落点失败；按落点总表回滚已修改项并保留证据，关联 hotfix，禁止隐瞒部分发布状态。",
+      "to": "release-rollback"
+    },
+    {
+      "from": "production-smoke",
+      "id": "production-smoke-done",
+      "kind": "forward",
+      "label": "正式环境验证通过",
+      "rules": "发布落点总表逐项通过：私库/公库远点正确，更新源完整版与 OSS 公网下载 SHA 一致，双端实际加载版本正确，官网/同步服务/市场核对已记录；完成方式写已发布+版本号并回写成员票。",
+      "to": "done"
+    },
+    {
+      "from": "production-smoke",
+      "id": "production-smoke-release-rollback",
+      "kind": "reject",
+      "label": "验证失败，回滚",
+      "rules": "任一项正式验证失败（公库/OSS 缺失、公网包 SHA 不符、客户端版本不符或关键路径失败）；立即回滚或 hotfix，任务不能完成。",
+      "to": "release-rollback"
+    },
+    {
+      "from": "release-rollback",
+      "id": "release-rollback-release-plan",
+      "kind": "forward",
+      "label": "已回滚并修复，重新准备",
+      "rules": "回滚已留证、修复已验证；必须为新 commit 重新准备并重新走用户审批。",
+      "to": "release-plan"
+    }
+  ],
+  "completionModes": [
+    {
+      "id": "published",
+      "name": "已发布",
+      "requiresVersion": true
+    }
+  ],
+  "version": "2",
+  "kind": "release"
+}

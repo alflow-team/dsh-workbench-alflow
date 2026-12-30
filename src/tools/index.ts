@@ -801,6 +801,51 @@ export function registerAlflowTools(
     await service.alignOwnerIdentity(identity.id, identity.ids)
   }
 
+  /** #148 F5：record_* 拒绝留证纳入的错误码（record_ticket_mismatch 明确不写：绑定关系本身没错）。 */
+  const RECORD_TOOL_DENIAL_CODES = new Set([
+    'record_actor_unbound',
+    'record_round_mismatch',
+    'round_superseded',
+    'self_review_not_allowed',
+    'main_override_forbidden',
+    'node_actor_unbound',
+    'ticket_caller_project_mismatch',
+  ])
+
+  /** 统一入口：任何 record_* 工具返回 ok:false 的错误码 → 活动流留一条 host 评论（同轮同码同调用方只记一次）。 */
+  const reportRecordToolDenial = async (toolName: string, args: unknown, exec: unknown, result: unknown): Promise<void> => {
+    const out = result as { ok?: boolean; error?: { code?: unknown } } | undefined
+    if (!out || out.ok !== false || typeof out.error?.code !== 'string') return
+    const code = out.error.code
+    if (code === 'record_ticket_mismatch' || !RECORD_TOOL_DENIAL_CODES.has(code)) return
+    const a = (args ?? {}) as { ticketId?: unknown; nodeId?: unknown; round?: unknown; onBehalfOf?: { round?: unknown } }
+    if (typeof a.ticketId !== 'string' || typeof a.nodeId !== 'string') return
+    const actor = resolveSessionId(exec, host)
+    const { state } = await service.snapshot()
+    const ticket = state.tickets.find((t) => t.id === a.ticketId)
+    if (!ticket) return
+    const binding = actor.id ? await service.sessionRoundBinding(actor.id).catch(() => undefined) : undefined
+    const ref = ticket.nodeSessions?.[a.nodeId]
+    const round = binding?.round ?? ref?.round
+    const roundRef = (ref && ref.round === round ? ref : undefined)
+      ?? ticket.nodeHistory?.find((h) => h.nodeId === a.nodeId && h.round === round)
+    const boundSessionId = roundRef?.sessionId ?? (binding?.ticketId === ticket.id ? actor.id : undefined) ?? ref?.sessionId
+    const targetRound = typeof a.round === 'number'
+      ? a.round
+      : typeof a.onBehalfOf?.round === 'number' ? a.onBehalfOf.round : undefined
+    await service.recordToolDenial(ticket.id, a.nodeId, {
+      code,
+      callerPrefix: sessionPrefix(actor.id),
+      callerSource: actor.source,
+      ...(round !== undefined ? { round } : {}),
+      ...(targetRound !== undefined ? { targetRound } : {}),
+      boundPrefix: sessionPrefix(boundSessionId),
+      hasBound: !!boundSessionId,
+      boundPending: !!roundRef?.bindPending || (!boundSessionId && !!ref && !ref.sessionId),
+      tool: toolName,
+    })
+  }
+
   // #114 P1-1：所有注册的 alflow 工具都在执行前做一次身份对齐（不改变 guard 的同步判定，
   // 也不改变各工具自身的参数 / 输出）。SDK 的 defineTool 返回普通对象，这里包一层 execute 即可。
   const rawRegister = runtime.register.bind(runtime)
@@ -825,7 +870,15 @@ export function registerAlflowTools(
           }
           // #142：项目 / 全局配置写工具一律要求宿主用户确认（面板操作），会话调用直接拒绝。
           if (def.name && HOST_CONFIRM_ONLY_TOOLS.has(def.name)) return json(hostConfirmationRequired(def.name))
-          return execute(args, exec)
+          const result = await execute(args, exec)
+          if (def.name && def.name.startsWith('alflow_record_')) {
+            try {
+              await reportRecordToolDenial(def.name, args, exec, result)
+            } catch {
+              // 留证失败不影响拒绝结果。
+            }
+          }
+          return result
         },
       })
     },
@@ -3153,6 +3206,7 @@ export function registerAlflowTools(
         'remove_step 遇到有任务停在该节点时默认 409（step_in_use）；用户确认后传 force=true，任务转为待映射。' +
         '【发版审批门禁】模板上还有未获批的在途发版票（带 release.plan / 发版身份）时，不能删除 / 改写 release 审批节点、去掉 kind=release，' +
         '也不能新增绕过审批的直连边（409 release_approval_pending；force 也不放行）；' +
+        '也不能给部署语义节点（evidence:\'deploy\' / deploymentScope）新增 requiresReleasePlan:true（同样 409，会掩盖部署语义）；' +
         'M3-A / M3-C：reject 边不整体豁免（只有目标在审批前 / 回滚侧才允许改 / 加），把审批前→审批后 / 部署 / 终态的边改成 reject 同样拒绝，' +
         '新增 evidence:\'deploy\' 等部署语义节点并从前置节点连入同样拒绝；待这些票获批或终态后按既定规则编辑。' +
         '【权限】只有登记了该流程模板的项目的 main 会话、绑定了该项目某张任务的编排会话，或创建过该项目未归档任务的会话可以编辑' +
@@ -3195,6 +3249,7 @@ export function registerAlflowTools(
         '覆盖会整体替换模板，并刷新未归档在途票的流程快照；当前节点在新模板里已不存在的票会标为待映射，并在返回值 needsMapping 里列出票 id（refreshed 为刷新张数）。' +
         '模板上有未获批在途发版票（带 release.plan / 发版身份）时，覆盖导入同样不得删除 / 改写 release 审批节点、去掉 kind=release 或新增绕过审批的直连边（409 release_approval_pending）；' +
         'reject 边按目标语义判断（指向审批后 / 部署 / 终态同样算绕过），新增部署语义节点（evidence:\'deploy\'）并绕过审批同样拒绝。' +
+        '给部署语义节点（evidence:\'deploy\' / deploymentScope）新增 requiresReleasePlan:true 同样拒绝（409 release_approval_pending，会掩盖部署语义）。' +
         '内置模板（随包模板 id 集合 ∪ builtin 标记：software-dev-standard / simple-kanban）一律禁止覆盖（workflow_builtin_protected），要改用 alflow_edit_workflow。' +
         '导入边界：字段类型不对 / 审计字段（模板 id、name、version、节点 id / name / title / assigneeRole / status、边 from / to / label、完成方式 id / name）含控制字符 → invalid_workflow（message 列出具体字段）；' +
         'steps ≤ 200、edges ≤ 1000、整份 JSON ≤ 1 MiB，模板库 ≤ 100 个 且 ≤ 2 MiB，超限 → workflow_too_large。' +

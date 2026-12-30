@@ -2,11 +2,12 @@
 // 解析 <<<ALFLOW_RESULT>>> 自动 record_result（source=fallback，幂等），解析不到就记一条「需用户决策」收件箱提醒。
 // 启动后补扫一次「已绑定子会话、未回写、已运行超过宽限期」的节点，覆盖 Harness 重启丢事件的情况。
 import type { WorkbenchService } from '../domain/service'
-import type { NodeSessionRef, Ticket } from '../domain/types'
+import { SETTLEMENT_GRACE_MS, SETTLEMENT_SWEEP_EVERY_MS, type NodeSessionRef, type Ticket } from '../domain/types'
 import { agentIsRunning, type AgentsLike, type SubagentsLike } from './platform-services'
 import { parseAlflowResult, textOfContent } from '../domain/result-parse'
 import { stepIdOf } from '../domain/workflow'
 import {
+  autoSettleOf,
   deriveRoundOutcome,
   lastAssistantText as lastAssistantTextFromEvents,
   stuckReasonOf,
@@ -122,8 +123,8 @@ export function sessionFinished(events: { type?: string }[] | undefined): boolea
 }
 
 export function createSettlementWatcher(deps: SettlementDeps) {
-  const graceMs = deps.graceMs ?? 60_000
-  const sweepEveryMs = deps.sweepEveryMs === undefined ? 60_000 : deps.sweepEveryMs
+  const graceMs = deps.graceMs ?? SETTLEMENT_GRACE_MS
+  const sweepEveryMs = deps.sweepEveryMs === undefined ? SETTLEMENT_SWEEP_EVERY_MS : deps.sweepEveryMs
   const stuckMs = deps.stuckMs === undefined ? 15 * 60_000 : deps.stuckMs
   const now = deps.now ?? (() => Date.now())
   const warn = deps.warn ?? ((message: string) => console.warn(`[alflow-workbench] ${message}`))
@@ -239,7 +240,7 @@ export function createSettlementWatcher(deps: SettlementDeps) {
       const usage = usageOf(events)
       const ticket = ticketById.get(ticketId)
       const step = ticket?.workflowSteps.find((s) => stepIdOf(s) === nodeId)
-      const gateMissingVerdict = step?.gate === true && outcome.status === 'completed' && !outcome.verdict
+      const { gateMissingVerdict, rateLimitAutoFailed, autoStatus, autoSettle } = autoSettleOf(outcome, step?.gate === true)
       // 运行时中断不是 agent 的 failed 结果：标 interrupted，保留轮次给续跑接管，不写 finishedAt / summary 当 gate 判定。
       // #80 审查 r2 M1：若本轮带结构化 429 信号（会话释放 / inactive context 也可能是限流打死的），
       // 不能先标 interrupted 就立即 auto-resume 重派——走下面的 autoSettle → recordResult(rateLimit)，
@@ -270,13 +271,6 @@ export function createSettlementWatcher(deps: SettlementDeps) {
       // 由 round-outcome 归一为 failed+rateLimit。下面统一按「限流失败」自动结算（不写缺结果提醒 / user_action_required）。
       // hasSentinel 的 blocked / conflict 保留 sentinel 结果走人工确认（不吞掉 agent 自己写的结论），
       // 但会先记一次限流 strike（同轮幂等）→ 后续 recover 带退避，不立即重派。
-      const rateLimitAutoFailed = outcome.rateLimit === true && !outcome.hasSentinel && !gateMissingVerdict
-      const autoStatus = rateLimitAutoFailed
-        ? 'failed'
-        : outcome.status === 'completed' || outcome.status === 'failed'
-          ? outcome.status
-          : undefined
-      const autoSettle = !!autoStatus && !gateMissingVerdict && (rateLimitAutoFailed || !outcome.conflict)
       if (!autoSettle && outcome.rateLimit === true && !gateMissingVerdict) {
         const struck = await deps.service.recordRateLimitStrike(ticketId, nodeId, {
           now: now(),
@@ -296,7 +290,7 @@ export function createSettlementWatcher(deps: SettlementDeps) {
           continue
         }
       }
-      if (autoSettle) {
+      if (autoSettle && autoStatus) {
         log(
           `结算 ${nodeId}(${ref.agentName})：${outcome.source} 兜底回写 status=${autoStatus}${outcome.verdict ? ` verdict=${outcome.verdict}` : ''}`,
         )

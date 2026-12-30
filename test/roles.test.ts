@@ -34,9 +34,12 @@ afterEach(async () => {
 })
 
 describe('RoleRegistry', () => {
-  it('内置角色提示词只保留角色职责，不重复输出协议，不含过期工具/状态', async () => {
+  it('内置角色提示词写明「必须自己调用 record 回写、块仅兜底」，不含过期工具/状态（#148 F4）', async () => {
     for (const r of await registry.list('software-development')) {
-      expect(r.systemPrompt).not.toMatch(/ALFLOW_RESULT/)
+      expect(r.systemPrompt).toContain('alflow_record_node_result')
+      expect(r.systemPrompt).toContain('必须先调用')
+      expect(r.systemPrompt).toContain('兜底')
+      expect(r.systemPrompt).not.toContain('编排会话据此回写结果')
       expect(r.systemPrompt).not.toMatch(/产出：/)
       expect(r.systemPrompt).not.toMatch(/getTask|transitionTask|in_review|handoff/)
     }

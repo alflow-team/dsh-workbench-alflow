@@ -614,6 +614,12 @@ export interface NodeSessionRef {
   reusedFromSessionId?: string
   reusedFromRound?: number
   /**
+   * #148 F1：首次观察到本轮绑定会话「不存活」的时间戳（ms，本机字段，不随同步）。
+   * `staleEligibleAt = max(notRunningSince, startedAt + STALE_RUNNING_EXPIRE_MS)`，
+   * 再等满 STALE_GRACE_MS 才允许判 ended_no_result；再次观察到存活即删除。
+   */
+  notRunningSince?: number
+  /**
    * 本轮声明的产出文件（#21，ResultEnvelope.outputs，≤50 条、每条 ≤1024 字）。同设备冗余：
    * 跨设备以 result Activity 的 outputs 为准（nodeSessions 不随同步下发）。
    */
@@ -1795,6 +1801,15 @@ export const UNBOUND_ROUND_EXPIRE_MS = 10 * 60_000
 export const RECOVER_BACKOFF_MS = [60_000, 300_000, 900_000] as const
 /** P1-5 / P0-1：陈旧 running 轮次（有 sessionId 但代理已不存活）判失效的阈值。 */
 export const STALE_RUNNING_EXPIRE_MS = 10 * 60_000
+/** D3 兜底结算的默认宽限期（ms）；settlement watcher 的 graceMs 缺省取它。 */
+export const SETTLEMENT_GRACE_MS = 60_000
+/** D3 兜底结算的默认补扫间隔（ms）；settlement watcher 的 sweepEveryMs 缺省取它。 */
+export const SETTLEMENT_SWEEP_EVERY_MS = 60_000
+/**
+ * #148 F1：陈旧 running 判死前的宽限 = D3 graceMs + 一个补扫周期。
+ * 从同一处常量派生（不新增设置项），保证 D3 兜底有完整窗口自动结算。
+ */
+export const STALE_GRACE_MS = SETTLEMENT_GRACE_MS + SETTLEMENT_SWEEP_EVERY_MS
 /** P2-14：同票同 kind 同节点留言的合并窗口（30 分钟）。 */
 export const NOTIFY_MERGE_WINDOW_MS = 30 * 60_000
 

@@ -9,6 +9,7 @@ import { promisify } from 'node:util'
 import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { WorkflowDef } from '../src/domain/types'
+import { STALE_GRACE_MS } from '../src/domain/types'
 import { ALFLOW_TOOLS, registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
 import type { AgentLike, SubagentsLike } from '../src/host/platform-services'
 import { NODE_AGENT_TOOLS } from '../src/host/tool-scope'
@@ -249,12 +250,14 @@ describe('P0-1 派发队列：可失效、可重派、可观测', () => {
     expect(forced.closedItems.some((c) => c.itemId === recover!.id)).toBe(true)
   })
 
-  it('AC-1-4（续）陈旧 running：有 sessionId 但代理已不存活且 state=running ≥ 10 分钟 → worker 判 ended_no_result 走 recover，不再静默 done', async () => {
+  it('AC-1-4（续）陈旧 running：#148 从首次不存活 / 轮次满 10min 较晚者起等满 STALE_GRACE_MS 才判 ended_no_result 走 recover', async () => {
     const ticket = await ticketAt('陈旧 running', 'dev-backend')
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
+      // 本轮 startedAt 早于本轮进入前 11 分钟；把票的 createdAt 也拨回，保证 currentRef 能命中本轮。
+      current.createdAt = clock.t - 20 * 60_000
       current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'ghost-session', startedAt: clock.t - 11 * 60_000, round: 1, state: 'running' } }
-      state.obligations = [{ id: 'stale-item', dedupeKey: 'x', engineVersion: 5, ticketId: ticket.id, projectId, nodeId: 'dev-backend', kind: 'recover', state: 'pending', reason: 'test', attempts: 0, availableAt: 0, createdAt: 1, updatedAt: 1 }]
+      state.obligations = []
     })
     const { subagents, activations } = fakeSubagents()
     const worker = createWorkObligationWorker({
@@ -268,8 +271,20 @@ describe('P0-1 派发队列：可失效、可重派、可观测', () => {
       log: () => undefined,
       warn: () => undefined,
     })
-    // 第 1 轮：判 ended_no_result（不再静默 done），sync 随即补 recover 项；第 2 轮：领取 recover 重派新轮次。
+    // 第 1 次：首次观察到不存活，只记 notRunningSince，不判死（宽限从这一刻起算；轮次已满 10min）。
     await worker.runOnce(1)
+    let mid = (await service.read()).state.tickets.find((t) => t.id === ticket.id)!
+    expect(mid.nodeSessions?.['dev-backend']?.state).toBe('running')
+    expect(mid.nodeSessions?.['dev-backend']?.notRunningSince).toBe(clock.t)
+    // 宽限未满：仍不判死，也不生成 recover。
+    clock.t += STALE_GRACE_MS - 1
+    await worker.runOnce(0)
+    mid = (await service.read()).state.tickets.find((t) => t.id === ticket.id)!
+    expect(mid.nodeSessions?.['dev-backend']?.state).toBe('running')
+    expect((await service.read()).state.obligations!.filter((o) => o.ticketId === ticket.id && o.kind === 'recover')).toHaveLength(0)
+    // 满宽限：sync 判 ended_no_result + 补 recover；随后领取 recover 重派新轮次。
+    clock.t += 1
+    await worker.runOnce(0)
     const marked = (await service.read()).state.tickets.find((t) => t.id === ticket.id)!
     expect(marked.nodeSessions?.['dev-backend']?.state).toBe('ended_no_result')
     expect(marked.nodeSessions?.['dev-backend']?.hostDispatchError).toContain('不存活')

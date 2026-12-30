@@ -467,3 +467,25 @@ export function deriveRoundOutcome(events: RoundEvent[] | undefined, fallbackTex
     ...(earlySentinel ? { earlySentinel: true } : {}),
   }
 }
+
+/**
+ * #148 F2：把「一个 RoundOutcome 能否自动结算」的判定收成一份。
+ * settlement watcher 的自动回写与 worker recover 前的兜底结算（service.settleRoundFromSessionIfPossible）共用，
+ * 避免两处对 gate 缺 verdict / sentinel 冲突 / 结构化 429 的口径分叉。
+ */
+export function autoSettleOf(outcome: RoundOutcome, gate = false): {
+  gateMissingVerdict: boolean
+  rateLimitAutoFailed: boolean
+  autoStatus?: 'completed' | 'failed'
+  autoSettle: boolean
+} {
+  const gateMissingVerdict = gate && outcome.status === 'completed' && !outcome.verdict
+  const rateLimitAutoFailed = outcome.rateLimit === true && !outcome.hasSentinel && !gateMissingVerdict
+  const autoStatus = rateLimitAutoFailed
+    ? 'failed'
+    : outcome.status === 'completed' || outcome.status === 'failed'
+      ? outcome.status
+      : undefined
+  const autoSettle = !!autoStatus && !gateMissingVerdict && (rateLimitAutoFailed || !outcome.conflict)
+  return { gateMissingVerdict, rateLimitAutoFailed, ...(autoStatus ? { autoStatus } : {}), autoSettle }
+}
