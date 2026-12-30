@@ -22,6 +22,8 @@ export const NODE_AGENT_TOOLS = [
   'alflow_list_inbox',
   'alflow_list_devices',
   'alflow_env_status',
+  // 设备 / 安装 / 更新类任务：只读探测当前设备的 DSH 运行时版本与 profile 状态。
+  'alflow_probe_runtime',
   // P0-3：节点子代理在所属 worktree 提交（宿主代提交）。
   'alflow_commit_worktree',
   // P1-4：节点子代理可读本票活动事件（只读，工具内限定本票）。

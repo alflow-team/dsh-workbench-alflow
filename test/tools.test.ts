@@ -74,7 +74,7 @@ afterEach(async () => {
 })
 
 describe('注册', () => {
-  it('全部 88 个工具注册（P0-3 新增 alflow_commit_worktree；#18 新增多流程 / 完成方式 / 发版回写 / 自动化 5 个；#130 新增 alflow_list_main_queue），远程验收已从产品入口移除', () => {
+  it('全部 89 个工具注册（P0-3 新增 alflow_commit_worktree；#18 新增多流程 / 完成方式 / 发版回写 / 自动化 5 个；#130 新增 alflow_list_main_queue；本票新增 alflow_probe_runtime），远程验收已从产品入口移除', () => {
     expect([...tools.registered.keys()].sort()).toEqual([...ALFLOW_TOOLS].sort())
     expect(ALFLOW_TOOLS).not.toContain('alflow_request_remote_acceptance')
     expect(ALFLOW_TOOLS).toContain('alflow_notify_user')

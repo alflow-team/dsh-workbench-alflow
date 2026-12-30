@@ -23,7 +23,7 @@ import type { HotUpdateResult } from '../runtime/hot-update'
 import type { RuntimeEffect } from '../runtime/types'
 import { usageOf, type RoundEvent } from '../host/round-outcome'
 import { isMergeNode, isReleaseNode, nodeAgentTools, restrictToolsForSession } from '../host/tool-scope'
-import type { Priority, RoundUsage, Store, Ticket } from '../domain/types'
+import type { Priority, RoundUsage, Store, TaskRuntimeSnapshot, Ticket } from '../domain/types'
 import type { TicketRouteInput } from '../domain/route'
 import type { Verdict } from '../domain/transition'
 import { findStep, isReleaseDeployNode } from '../domain/workflow'
@@ -394,6 +394,27 @@ function safeJson(text: string): unknown {
     return undefined
   }
 }
+
+function normalizeRuntimeSnapshot(value: Record<string, unknown>): TaskRuntimeSnapshot {
+  const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined)
+  return {
+    capturedAt: typeof value.capturedAt === 'number' ? value.capturedAt : Date.now(),
+    deviceId: text(value.deviceId, 120),
+    deviceName: text(value.deviceName, 200),
+    profileMode:
+      value.profileMode === 'generation' || value.profileMode === 'legacy'
+        ? value.profileMode
+        : 'unknown',
+    installedVersion: text(value.installedVersion, 100),
+    runningVersion: text(value.runningVersion, 100),
+    profilePinOk: typeof value.profilePinOk === 'boolean' ? value.profilePinOk : undefined,
+    profilePinError: text(value.profilePinError, 1000),
+    lastError: text(value.lastError, 2000),
+    reachable: value.reachable === true,
+    source: value.source === 'probe' || value.source === 'main' || value.source === 'agent' ? value.source : 'main',
+  }
+}
+
 export const OPEN_TO_ALL = new Set([
   'alflow_list_projects',
   'alflow_create_project',
@@ -430,6 +451,8 @@ export const OPEN_TO_ALL = new Set([
   'alflow_list_devices',
   // 测试环境状态只读：launch prompt 会在环境排队时让子代理查询。
   'alflow_env_status',
+  // 设备 / 安装 / 更新类任务：只读探测当前设备的 DSH 运行时版本与 profile 状态。
+  'alflow_probe_runtime',
   // 验收预览：工具内部再校验只有 main 或 requiresPreview 节点的子会话可用。
   'alflow_deploy_preview',
   // P0-3：节点子代理在所属 worktree 提交（宿主代提交，绕过 gitdir 沙箱限制）。
@@ -503,6 +526,7 @@ export const ALFLOW_TOOLS = [
   'alflow_deploy_check',
   'alflow_update_ticket',
   'alflow_update_task_context',
+  'alflow_probe_runtime',
   'alflow_move_ticket',
   'alflow_comment',
   'alflow_record_activity',
@@ -750,6 +774,8 @@ export interface HostServices {
 export interface WorkbenchToolOptions {
   worktreesRoot?: string
   runtimeUpdate?: (input: { tgzPath: string; expectedSha256?: string }) => Promise<HotUpdateResult>
+  /** 只读运行时探测：返回当前设备的 profile 模式 / 安装版本 / 运行版本 / pin 状态。 */
+  runtimeProbe?: () => Promise<TaskRuntimeSnapshot>
   /** 真实 DSH host 启用：dispatch 只持久化工作项，由宿主 worker 启动并绑定子代理。 */
   hostRunsWorkQueue?: boolean
   /** 刚收到新任务 skill、尚未结束首轮澄清的会话。turn/end 后由 host 移除。 */
@@ -1540,6 +1566,25 @@ export function registerAlflowTools(
             definitionOfDone: { type: 'string', description: '什么算完成' },
           },
         },
+        runtime: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            '设备 / 安装 / 更新类任务的运行时快照；优先用 alflow_probe_runtime 采集，替换旧快照，不 bump brief revision。',
+          properties: {
+            capturedAt: { type: 'number', description: '采集时间（ms）' },
+            deviceId: { type: 'string', description: '设备 id' },
+            deviceName: { type: 'string', description: '设备名' },
+            profileMode: { type: 'string', description: 'generation | legacy | unknown' },
+            installedVersion: { type: 'string', description: '磁盘上已安装版本' },
+            runningVersion: { type: 'string', description: '当前进程实际加载版本' },
+            profilePinOk: { type: 'boolean', description: 'profile 依赖钉是否与安装版本一致' },
+            profilePinError: { type: 'string', description: 'profile 依赖钉错误' },
+            lastError: { type: 'string', description: '最近一次更新 / 安装错误' },
+            reachable: { type: 'boolean', description: '目标设备是否可达' },
+            source: { type: 'string', description: 'probe | main | agent' },
+          },
+        },
         decision: {
           type: 'object',
           additionalProperties: false,
@@ -1578,6 +1623,18 @@ export function registerAlflowTools(
             answer: { type: 'string' },
           },
         },
+        evidence: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            '追加一条任务级证据（claim → 来源 → verified/refuted/unverified）；设备 / 发版类任务关票前至少要有 verified 证据。',
+          properties: {
+            claim: { type: 'string', description: '要证明的结论，例如「实际加载版本 = 1.36.63」' },
+            status: { type: 'string', description: 'verified | refuted | unverified' },
+            source: { type: 'string', description: '来源：log / command / file / runtime / user' },
+            detail: { type: 'string', description: '证据摘要 / 命令输出 / 文件路径' },
+          },
+        },
       },
       output: objectOutput,
       async execute(args, exec) {
@@ -1585,10 +1642,29 @@ export function registerAlflowTools(
           const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
           // #142：只有票 owner 可以维护任务级上下文（节点子代理由 guard 限制，不可调用本工具）。
           await service.assertTicketProjectCaller(args.ticketId, sessionId)
+          const runtime = args.runtime
+            ? normalizeRuntimeSnapshot(args.runtime as Record<string, unknown>)
+            : undefined
+          const brief = args.brief || runtime
+            ? { ...(args.brief ?? {}), ...(runtime ? { runtime } : {}) }
+            : undefined
           const ticket = await service.updateTaskContext(
             args.ticketId,
             {
-              ...(args.brief ? { brief: args.brief } : {}),
+              ...(brief ? { brief } : {}),
+              ...(args.evidence?.claim
+                ? {
+                    evidence: {
+                      claim: args.evidence.claim,
+                      status:
+                        args.evidence.status === 'verified' || args.evidence.status === 'refuted'
+                          ? args.evidence.status
+                          : 'unverified',
+                      source: args.evidence.source ?? 'unknown',
+                      detail: args.evidence.detail,
+                    },
+                  }
+                : {}),
               ...(args.decision?.decision
                 ? {
                     decision: {
@@ -4404,6 +4480,35 @@ export function registerAlflowTools(
             ...(typeof args.bundleId === 'string' && args.bundleId ? { bundleId: args.bundleId } : {}),
           })
           return json({ ok: true, device })
+        } catch (error) {
+          return json({ ok: false, error: toError(error) })
+        }
+      },
+    }),
+  )
+
+  tools.register(
+    defineTool({
+      name: 'alflow_probe_runtime',
+      description:
+        '只读探测当前设备的 DSH 工作台运行时：profile 模式（generation / legacy）、磁盘安装版本、当前进程运行版本、profile 依赖钉、最近更新错误。' +
+        '设备 / 安装 / 自动更新 / 重启类节点开工前先调用；传 ticketId 时把快照写入该票的 taskBrief.runtime（需要票 owner 权限）。' +
+        '跨设备任务必须在目标设备上调用，不能用本机结果冒充目标设备。',
+      parameters: {
+        ticketId: { type: 'string', description: '可选，任务 id；传入时把快照写入该票的 taskBrief.runtime' },
+      },
+      output: objectOutput,
+      async execute(args, exec) {
+        if (!options.runtimeProbe) {
+          return json({ ok: false, error: { code: 'runtime_probe_unavailable', message: '当前宿主没有接入运行时探测。' } })
+        }
+        try {
+          const runtime = await options.runtimeProbe()
+          if (args.ticketId) {
+            await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host, { resolveRoot: true }))
+            await service.updateTaskContext(args.ticketId, { brief: { runtime } }, 'main')
+          }
+          return json({ ok: true, runtime })
         } catch (error) {
           return json({ ok: false, error: toError(error) })
         }

@@ -25,6 +25,8 @@ import {
   type Store,
   type SyncTombstone,
   type Ticket,
+  type TaskEvidence,
+  type TaskRuntimeSnapshot,
   type WorkObligation,
 } from '../domain/types'
 import { normalizeMaxConcurrentDispatches } from '../domain/rate-limit'
@@ -572,14 +574,62 @@ function normalizeTaskBrief(raw: unknown): Ticket['taskBrief'] {
   const o = raw as Record<string, unknown>
   const rawRequest = text(o.rawRequest, 20_000)
   const goal = text(o.goal, 2000)
-  if (!rawRequest && !goal) return undefined
+  const runtime = normalizeTaskRuntime(o.runtime)
+  const evidence = normalizeTaskEvidence(o.evidence)
+  if (!rawRequest && !goal && !runtime && !evidence?.length) return undefined
   return {
     rawRequest,
     goal,
     constraints: list(o.constraints).map((c) => text(c, 500)).filter(Boolean),
     definitionOfDone: text(o.definitionOfDone, 4000),
     revision: num(o.revision) || 1,
+    ...(runtime ? { runtime } : {}),
+    ...(evidence?.length ? { evidence } : {}),
   }
+}
+
+function normalizeTaskRuntime(raw: unknown): TaskRuntimeSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const o = raw as Record<string, unknown>
+  const capturedAt = num(o.capturedAt)
+  if (!capturedAt) return undefined
+  return {
+    capturedAt,
+    deviceId: text(o.deviceId, 120) || undefined,
+    deviceName: text(o.deviceName, 200) || undefined,
+    profileMode:
+      o.profileMode === 'generation' || o.profileMode === 'legacy'
+        ? o.profileMode
+        : 'unknown',
+    installedVersion: text(o.installedVersion, 100) || undefined,
+    runningVersion: text(o.runningVersion, 100) || undefined,
+    profilePinOk: typeof o.profilePinOk === 'boolean' ? o.profilePinOk : undefined,
+    profilePinError: text(o.profilePinError, 1000) || undefined,
+    lastError: text(o.lastError, 2000) || undefined,
+    reachable: o.reachable === true,
+    source: o.source === 'probe' || o.source === 'main' || o.source === 'agent' ? o.source : 'probe',
+  }
+}
+
+function normalizeTaskEvidence(raw: unknown): TaskEvidence[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  return raw
+    .slice(-50)
+    .map((x) => {
+      const o = x as Record<string, unknown>
+      const claim = text(o?.claim, 1000)
+      if (!claim) return null
+      const detail = text(o?.detail, 2000) || undefined
+      const item: TaskEvidence = {
+        at: num(o?.at) || Date.now(),
+        claim,
+        status: o?.status === 'verified' || o?.status === 'refuted' ? o!.status : 'unverified',
+        source: text(o?.source, 200) || 'unknown',
+        ...(detail ? { detail } : {}),
+      }
+      return item
+    })
+    .filter((x): x is TaskEvidence => x !== null)
 }
 
 function normalizeTaskDecisions(raw: unknown): Ticket['decisionLog'] {

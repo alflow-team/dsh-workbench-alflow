@@ -6,6 +6,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { renameWithRetry } from '../utils/rename-retry'
+import type { TaskRuntimeSnapshot } from '../domain/types'
 
 export { renameWithRetry } from '../utils/rename-retry'
 
@@ -564,6 +565,51 @@ export class HotUpdateManager {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw error
+    }
+  }
+
+  /**
+   * 只读运行时探测：给 TaskEnvelope / handoff 提供“当前设备到底是什么版本”的现场事实。
+   * 不改文件、不触发安装；profile 缺失或读取失败都如实返回 unknown / lastError。
+   */
+  async probe(input: {
+    runningVersion: string
+    device?: { id?: string; name?: string }
+  }): Promise<TaskRuntimeSnapshot> {
+    const installedVersion = await this.installedVersion()
+    let profileMode: TaskRuntimeSnapshot['profileMode'] = 'unknown'
+    let profilePinOk: boolean | undefined
+    let profilePinError: string | undefined
+    let lastError: string | undefined
+    if (this.profile) {
+      try {
+        const manifest = await readManifest(join(this.profile.profileDir, MANIFEST))
+        profileMode = isGenerationManagedProfile(manifest) ? 'generation' : 'legacy'
+      } catch (error) {
+        profileMode = 'unknown'
+        lastError = `无法读取 profile 清单：${error instanceof Error ? error.message : String(error)}`
+      }
+      if (installedVersion) {
+        const pin = await this.profilePinStatus(installedVersion)
+        profilePinOk = pin.ok
+        profilePinError = pin.error
+        if (!pin.ok) lastError ??= pin.error
+      }
+    }
+    const current = await this.current().catch(() => undefined)
+    if (current?.error) lastError = current.error
+    return {
+      capturedAt: Date.now(),
+      ...(input.device?.id ? { deviceId: input.device.id } : {}),
+      ...(input.device?.name ? { deviceName: input.device.name } : {}),
+      profileMode,
+      ...(installedVersion ? { installedVersion } : {}),
+      runningVersion: input.runningVersion,
+      ...(profilePinOk !== undefined ? { profilePinOk } : {}),
+      ...(profilePinError ? { profilePinError } : {}),
+      ...(lastError ? { lastError } : {}),
+      reachable: true,
+      source: 'probe',
     }
   }
 

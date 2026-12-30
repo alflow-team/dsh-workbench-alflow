@@ -968,6 +968,34 @@ export const ENV_HOLDER_IDLE_WARN_MS = 30 * 60_000
 /** 非 gate pass 自动流转后的派发超时阈值；只影响状态徽章。 */
 export const AUTO_ADVANCE_DISPATCH_TIMEOUT_MS = 10 * 60_000
 
+/**
+ * 设备 / 安装 / 更新类任务需要的运行时快照。
+ * 由 alflow_probe_runtime 在执行设备上采集，随 brief 进入 TaskEnvelope。
+ */
+export interface TaskRuntimeSnapshot {
+  capturedAt: number
+  deviceId?: string
+  deviceName?: string
+  profileMode: 'generation' | 'legacy' | 'unknown'
+  installedVersion?: string
+  runningVersion?: string
+  profilePinOk?: boolean
+  profilePinError?: string
+  lastError?: string
+  /** 探测在当前设备本地完成即视为可达；跨设备目标不可达时不要伪造 true。 */
+  reachable: boolean
+  source: 'probe' | 'main' | 'agent'
+}
+
+/** 任务级证据：claim 必须能指向来源；verified 才能作为关票 / 发版依据。 */
+export interface TaskEvidence {
+  at: number
+  claim: string
+  status: 'verified' | 'refuted' | 'unverified'
+  source: string
+  detail?: string
+}
+
 /** 任务级上下文：内部数据，不向用户展示。 */
 export interface TaskBrief {
   rawRequest: string
@@ -976,6 +1004,10 @@ export interface TaskBrief {
   definitionOfDone: string
   /** brief 内容变化时 +1，用于提示子代理复用时目标是否可能变了。 */
   revision: number
+  /** 设备 / 安装 / 更新类任务的现场事实；随 brief 进入 TaskEnvelope。 */
+  runtime?: TaskRuntimeSnapshot
+  /** 任务级证据，按时间追加；只保留最近 50 条。 */
+  evidence?: TaskEvidence[]
 }
 
 export interface TaskDecision {

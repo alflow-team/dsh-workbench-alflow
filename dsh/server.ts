@@ -2129,6 +2129,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
           const hmr = hmrForUpdate()
           return hotUpdates.installFromPackage({ ...input, runningVersion: WORKBENCH_VERSION, ...(hmr ? { hmr } : {}) })
         },
+        runtimeProbe: async () => hotUpdates.probe({ runningVersion: WORKBENCH_VERSION }),
         hostRunsWorkQueue: true,
         intakeSessions,
         onRolesChanged: async () => {

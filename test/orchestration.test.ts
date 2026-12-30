@@ -251,6 +251,7 @@ describe('launch（D10：角色说明开头 + 任务）', () => {
     expect(cut(a.launch.prompt)).toBe(cut(b.launch.prompt))
     expect(cut(a.launch.prompt)).toContain('【给用户留言：alflow_notify_user】')
     expect(cut(a.launch.prompt)).toContain('输出约定')
+    expect(cut(a.launch.prompt)).toContain('CONTEXT_ACK')
   })
 
   it('M30：所有派发路径都带「给用户留言」指引（3 正例 / 2 反例 / main 与节点差别），只出现一次', async () => {

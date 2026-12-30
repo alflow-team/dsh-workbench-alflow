@@ -47,6 +47,10 @@ describe('RoleRegistry', () => {
     expect(main?.systemPrompt).not.toMatch(/<<<ALFLOW_RESULT>>>/)
     expect(main?.systemPrompt).toMatch(/alflow_dispatch/)
     expect(main?.systemPrompt).toContain('alflow-role-main')
+    expect(main?.systemPrompt).toContain('lead 工程师')
+    expect(main?.systemPrompt).toContain('alflow_probe_runtime')
+    expect(main?.systemPrompt).toContain('alflow_update_task_context.evidence')
+    expect(main?.systemPrompt).not.toContain('不要自己写代码、写测试或执行部署')
   })
 
   it('内置角色默认自主推进，不再用“不确定就 blocked”兜底', async () => {

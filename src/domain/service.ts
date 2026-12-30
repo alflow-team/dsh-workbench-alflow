@@ -43,6 +43,8 @@ import {
   type Project,
   type Store,
   type Ticket,
+  type TaskEvidence,
+  type TaskRuntimeSnapshot,
   type TaskEnvelope,
   type WorkbenchSettings,
   type WorkflowDef,
@@ -9285,11 +9287,25 @@ export class WorkbenchService {
   async updateTaskContext(
     ticketId: string,
     input: {
-      brief?: { rawRequest?: string; goal?: string; constraints?: string[]; definitionOfDone?: string }
+      brief?: {
+        rawRequest?: string
+        goal?: string
+        constraints?: string[]
+        definitionOfDone?: string
+        /** 设备 / 安装 / 更新类任务的运行时快照；替换旧快照，不 bump brief revision。 */
+        runtime?: TaskRuntimeSnapshot
+      }
       decision?: { decision: string; rationale?: string; rejectedAlternatives?: string[] }
       feedback?: { text: string; nodeId?: string }
       openQuestion?: { question: string; nodeId?: string; blocking?: boolean }
       resolveQuestion?: { id: string; answer: string }
+      /** 追加一条任务级证据；不替换已有证据。 */
+      evidence?: {
+        claim: string
+        status: 'verified' | 'refuted' | 'unverified'
+        source: string
+        detail?: string
+      }
     },
     actor: 'user' | 'main' | 'agent' = 'main',
   ): Promise<Ticket> {
@@ -9301,7 +9317,7 @@ export class WorkbenchService {
 
       if (input.brief) {
         const prev = current.taskBrief ?? { rawRequest: '', goal: '', constraints: [], definitionOfDone: '', revision: 1 }
-        const next = {
+        const next: NonNullable<Ticket['taskBrief']> = {
           rawRequest: input.brief.rawRequest !== undefined ? input.brief.rawRequest.trim().slice(0, 20_000) : prev.rawRequest,
           goal: input.brief.goal !== undefined ? input.brief.goal.trim().slice(0, 2000) : prev.goal,
           constraints:
@@ -9311,6 +9327,8 @@ export class WorkbenchService {
           definitionOfDone:
             input.brief.definitionOfDone !== undefined ? input.brief.definitionOfDone.trim().slice(0, 4000) : prev.definitionOfDone,
           revision: prev.revision || 1,
+          ...(prev.runtime ? { runtime: prev.runtime } : {}),
+          ...(prev.evidence?.length ? { evidence: prev.evidence } : {}),
         }
         const changed =
           next.rawRequest !== prev.rawRequest ||
@@ -9318,8 +9336,12 @@ export class WorkbenchService {
           next.definitionOfDone !== prev.definitionOfDone ||
           JSON.stringify(next.constraints) !== JSON.stringify(prev.constraints)
         if (changed) next.revision = (prev.revision || 1) + 1
+        if (input.brief.runtime !== undefined) {
+          next.runtime = input.brief.runtime
+          changes.push('runtime')
+        }
         current.taskBrief = next
-        changes.push('brief')
+        if (changed) changes.push('brief')
       }
 
       if (input.decision) {
@@ -9360,6 +9382,22 @@ export class WorkbenchService {
           blocking: input.openQuestion.blocking !== false,
         })
         changes.push('openQuestion')
+      }
+
+      if (input.evidence) {
+        const claim = input.evidence.claim.trim().slice(0, 1000)
+        if (!claim) throw new ServiceError('evidence.claim 不能为空。', 422, 'empty_evidence')
+        current.taskBrief ??= { rawRequest: '', goal: '', constraints: [], definitionOfDone: '', revision: 1 }
+        current.taskBrief.evidence ??= []
+        current.taskBrief.evidence.push({
+          at: this.now(),
+          claim,
+          status: input.evidence.status,
+          source: input.evidence.source.trim().slice(0, 200) || 'unknown',
+          detail: input.evidence.detail?.trim().slice(0, 2000) || undefined,
+        })
+        current.taskBrief.evidence = current.taskBrief.evidence.slice(-50)
+        changes.push('evidence')
       }
 
       if (input.resolveQuestion) {

@@ -311,3 +311,41 @@ describe('AutoUpdateManager × profile 依赖同步', () => {
     expect((await hotUpdates.current())?.state).toBe('installed')
   })
 })
+
+describe('HotUpdateManager.probe', () => {
+  it('legacy profile：返回安装版本 / 运行版本 / pin 状态', async () => {
+    const { root, packageRoot, profile } = await profileFixture('1.0.0')
+    const hotUpdates = new HotUpdateManager(root, packageRoot, profile)
+    const snapshot = await hotUpdates.probe({ runningVersion: '0.9.0' })
+    expect(snapshot).toMatchObject({
+      profileMode: 'legacy',
+      installedVersion: '1.0.0',
+      runningVersion: '0.9.0',
+      profilePinOk: true,
+      reachable: true,
+      source: 'probe',
+    })
+  })
+
+  it('generation profile：识别 generation，不按 legacy tgz 规则判 pin 失败', async () => {
+    const { root, packageRoot, profile, profileDir } = await profileFixture('1.0.0')
+    const manifestPath = join(profileDir, 'package.json')
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, any>
+    manifest.dependencies = { 'dsh-workbench-alflow': '1.0.0' }
+    manifest.pnpm = {
+      overrides: { 'dsh-workbench-alflow': 'link:../.generations/live/dsh-workbench-alflow' },
+    }
+    manifest.dsh = {
+      desktop: {
+        generationProjection: {
+          plugins: { 'dsh-workbench-alflow': { generationId: 'g1' } },
+        },
+      },
+    }
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+    const hotUpdates = new HotUpdateManager(root, packageRoot, profile)
+    const snapshot = await hotUpdates.probe({ runningVersion: '1.0.0' })
+    expect(snapshot.profileMode).toBe('generation')
+    expect(snapshot.profilePinOk).toBe(true)
+  })
+})
