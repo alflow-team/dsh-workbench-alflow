@@ -1,6 +1,6 @@
 {
   "name": "dsh-workbench-alflow",
-  "version": "1.36.56",
+  "version": "1.36.63",
   "private": true,
   "description": "AlFlow 开源版：本地工单 + workflow 节点驱动状态 + main 会话协调的 DSH 工作台插件（不含登录与跨设备能力）。",
   "type": "module",

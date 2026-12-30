@@ -487,6 +487,8 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
   let ledger: RuntimeStore
   let recovery: ReturnType<typeof createHostRuntimeRecovery>
   let clock: number
+  /** #142：finish_side_effect 普通会话按 operationId 解析所属票后校验 owner；测试里指向一张 MAIN 拥有的票。 */
+  let finishOwnerTicketId: string | undefined
   const MAIN = 'main-p'
 
   beforeEach(async () => {
@@ -495,7 +497,6 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
     service = new WorkbenchService(jsonStore)
     await service.importWorkflow(confirmFlow)
     projectP = (await service.createProject({ name: 'P', defaultWorkflowId: 't-confirm' })).id
-    await service.setMainSession(projectP, MAIN, { hostAuthorized: true })
     ledger = new RuntimeStore(await tmp('alflow-effect-tool-ledger-'))
     clock = 1_000
     const agent = { id: MAIN, status: 'idle', steer() {}, followup() {} }
@@ -530,7 +531,7 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
   const confirm = (args: Record<string, unknown>, sessionId = MAIN) => call('alflow_confirm_side_effect', args, sessionId)
 
   async function setup(input: { kind?: RuntimeEffectKind; title?: string } = {}) {
-    const ticket = await service.createTicket({ projectId: projectP, title: input.title ?? '#2 合并 Star 按钮' })
+    const ticket = await service.createTicket({ creatorSessionId: MAIN, projectId: projectP, title: input.title ?? '#2 合并 Star 按钮' })
     const run = await ledger.ensureRun({ kind: 'main', ticketId: ticket.id, sessionId: MAIN, now: 1 })
     const effect = await unknownEffect(ledger, run, { kind: input.kind, ticketId: ticket.id })
     await ledger.setRunPhase(run.id, 'waiting_confirmation', 4)
@@ -599,11 +600,12 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
 
   it('AC-T-06 未绑定会话 / 绑定别的票的 main / 本票节点子会话 → 拒绝，账本不变', async () => {
     const { ticket, effect } = await setup()
-    const other = await service.createTicket({ projectId: projectP, title: '另一张票' })
+    const other = await service.createTicket({ creatorSessionId: MAIN, projectId: projectP, title: '另一张票' })
     await service.bindSession(other.id, 'bound-other', { hostAuthorized: true })
 
     const unbound = await confirm({ ticketId: ticket.id, effectId: effect.id, outcome: 'executed', evidence: 'x' }, 'stranger')
-    expect(unbound).toMatchObject({ ok: false, error: { code: 'confirm_actor_unbound' } })
+    expect(unbound).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
+    expect(unbound.error.message).toContain('只有这张票的 owner')
 
     const nodeChild = 'node-child'
     await jsonStore.update((state: { tickets: Ticket[] }) => {
@@ -614,12 +616,12 @@ describe('#35 AC-T：alflow_confirm_side_effect 工具层端到端（真实 serv
     })
     const child = await confirm({ ticketId: ticket.id, effectId: effect.id, outcome: 'executed', evidence: 'child says ok' }, nodeChild)
     expect(child).toMatchObject({ ok: false, error: { code: 'confirm_actor_forbidden' } })
-    expect(child.error.message).toContain('节点子会话不能替 main 下结论')
+    expect(child.error.message).toContain('节点子会话不能替票 owner 下结论')
 
     // 绑定在别的票上的编排会话：工具表登记为 main 类会话，但不是本票 owner。
     const wrongTicket = await confirm({ ticketId: ticket.id, effectId: effect.id, outcome: 'executed', evidence: 'x' }, 'main-q')
-    expect(wrongTicket).toMatchObject({ ok: false, error: { code: 'confirm_actor_forbidden' } })
-    expect(wrongTicket.error.message).toContain('绑定在另一张任务')
+    expect(wrongTicket).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
+    expect(wrongTicket.error.message).toContain('只有这张票的 owner')
 
     expect(await effectOf(effect.id)).toMatchObject({ state: 'unknown' })
     expect((await activities(ticket.id)).some((item) => item.text.includes('确认') && item.actor === 'main')).toBe(false)
@@ -659,7 +661,7 @@ describe('#35 AC-UI-04/08 活动流与收件箱', () => {
     service = new WorkbenchService(createStore(root))
     await service.importWorkflow(confirmFlow)
     const projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-confirm' })).id
-    ticketId = (await service.createTicket({ projectId, title: '#2' })).id
+    ticketId = (await service.createTicket({ creatorSessionId: 'MAIN', projectId, title: '#2' })).id
   })
 
   it('委派：comment(actor=host) + host info 留言，同票同 effect 去重，不写 user_action_required', async () => {
@@ -853,7 +855,7 @@ describe('#35 宿主接线：投递通道、兜底与面板路径', () => {
     expect((await idle.store.read()).effects[idle.effect.id]?.delegation).toMatchObject({ sessionId: 'main-1', method: 'queue', attempts: 1 })
 
     // main 正在运行 + 子 Run 有 unknown：steer 到 main（会话通道成功）；兜底链第 2 优先级 project.mainSessionId。
-    const running = await fixture({ projectMain: 'main-1', live: 'running', child: true })
+    const running = await fixture({ ticketSession: 'main-1', projectMain: 'main-1', live: 'running', child: true })
     const second = await running.runtime.runOnce()
     running.runtime.dispose()
     expect(second.delegated).toEqual([running.run.id])

@@ -288,18 +288,6 @@ export interface WorkflowDef {
   kind?: WorkflowKind
 }
 
-/** #70：项目级 main 租约（随 Project 对象同步；服务端零改动）。 */
-export interface MainLease {
-  sessionId: string
-  deviceId: string
-  deviceName?: string
-  acquiredAt: number
-  heartbeatAt: number
-  ttlMs: number
-  /** #86 S8：force 接管理由（≤500 字，服务端校验并持久化；同主续期保留）。 */
-  forceReason?: string
-}
-
 /** 流程类别（显式标记）：目前只有 'release' = 发版流程。 */
 export type WorkflowKind = 'release'
 
@@ -330,18 +318,6 @@ export interface Project {
   workflowIds?: string[]
   /** 自动化绑定：宿主定时任务 → 本项目 + 触发后建票用哪套流程。 */
   automations?: ProjectAutomation[]
-  /**
-   * #70：项目 main 租约。同一时刻只有一个会话是项目指挥者；有效 = now - heartbeatAt < ttlMs。
-   * mainSessionId 保留为派生只读（= mainLease.sessionId），旧数据没有 mainLease 时仍兼容读取。
-   */
-  mainLease?: MainLease
-  mainSessionId?: string
-  /**
-   * #114：同一对话在宿主会话恢复 / 续接后出现过的新旧会话 id（例如 rewind 子会话继承父会话身份）。
-   * 只用于把「同一对话」的新旧 id 认作同一个 main（幂等确认 / 对齐），不是第二个 main。
-   * 本机字段，不随项目同步；换 main（换对话）时清空。
-   */
-  mainSessionAliases?: string[]
   setupCommands?: string[]
   /** M13 测试环境模板：端口池 / 服务 / 库 / 设备 / 线上（01 §20）。 */
   envTemplate?: EnvTemplate
@@ -1245,13 +1221,19 @@ export interface Ticket {
   releaseVerification?: TicketReleaseVerification
   agentOutput?: string
   labels: string[]
-  /** 任务编排会话 id。 */
+  /**
+   * 票 owner 会话 id（建票即绑定，一张票只有一个 owner；可跨设备同步）。
+   * 会话 resume / rewind 后由宿主改写为新 id，旧 id 进入 sessionAliases。
+   * 为空 = 孤儿票（可经面板改绑 / 接手）。
+   */
   sessionId?: string
-  /** #55 R3-2：编排会话缺失 / 不可达标记；被 claim_main / claim_ticket 继承后清除。 */
+  /** 同一对话恢复 / rewind 后的旧 owner 会话 id 别名表（同步字段，服务端白名单校验）。 */
+  sessionAliases?: string[]
+  /** #55 R3-2：编排会话（owner）缺失 / 不可达标记；绑定 / 改绑后清除。 */
   orchestratorOrphaned?: OrchestratorOrphanMark
   /** #80：同票同节点连续限流计数（跨轮次、跨重启持久）；blockedAt 存在 = 已熔断为 blocked(waiting_host)。 */
   rateLimit?: { nodeId: string; strikes: number; firstAt: number; lastAt: number; blockedAt?: number }
-  /** 创建这张票的 main 会话（不可变）：用户回复只投给它，不随项目 main 变化。 */
+  /** 创建这张票的会话（不可变，本机字段）：用户回复优先投给它；owner 以 sessionId 为准。 */
   creatorSessionId?: string
   /** 任务级上下文：内部数据，不向用户展示。 */
   taskBrief?: TaskBrief
@@ -1488,8 +1470,10 @@ export type ActivityType =
   | 'side_effect_blocked'
   | 'side_effect_reconciled'
   | 'error'
-  /** #77：main 会话归属变更（项目级 main 变更 / 任务级宿主改绑）。 */
+  /** #77：历史活动类型（旧 main 会话归属变更）；新记录用 owner_rebound。 */
   | 'main'
+  /** 票 owner 改绑（面板 / 宿主改写会话身份）。 */
+  | 'owner_rebound'
 
 export interface Activity {
   id: string
@@ -1664,7 +1648,7 @@ export interface WorkbenchSettings {
   orchestratorProbeIntervalMs?: number
   /** #55 R4-2：派发 / 恢复 / 推进工作项排队多久写一条告警（毫秒）；缺省 10 分钟。 */
   dispatchQueueAlertAfterMs?: number
-  /** #55 R3-5：隐式继承开关；false = 关闭「项目 main 可达时新无主票直接派发」，回到只看 ticket.sessionId。缺省 true。 */
+  /** 历史字段（已废弃）：项目级 main 废除后无隐式继承，保留落盘兼容读取。 */
   implicitOrchestratorInherit?: boolean
   /** #80：本机同时运行的 AlFlow 节点子代理上限（1–32 的整数）；缺省 6。只挡新派发，不中断在跑的。 */
   maxConcurrentDispatches?: number
@@ -1681,8 +1665,6 @@ export type InboxType =
   | 'env_failed'
   /** agent（main / 节点子代理）写给用户的留言：非阻塞，不改任务状态。 */
   | 'agent_message'
-  /** #77：项目 main 会话被替换（项目级收件箱；同项目 30 分钟窗口合并）。 */
-  | 'main_changed'
 
 /** agent 留言的意图：请评价 / 请确认方向 / 进展通知。 */
 export type AgentMessageKind = 'review' | 'feedback' | 'info'
@@ -1706,12 +1688,11 @@ export type MessageStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 
 export type MessageActionTarget =
   | { surface: 'ticket'; ticketId: string; focus: 'reply' | 'acceptance' | 'release-approval' | 'effect-confirm' | 'deliverable' | 'release-record' | 'confirm' }
-  | { surface: 'project'; projectId: string; focus: 'main-settings' }
   | { surface: 'external'; url: string }
 
 /** 用户消息恰好一个主操作（label 取界面白名单，target 直达处理位置）。 */
 export interface MessageAction {
-  /** 动作种类（与 target.focus 一致；project 为 main-settings）。 */
+  /** 动作种类（与 target.focus 一致）。 */
   kind: string
   label: string
   target: MessageActionTarget

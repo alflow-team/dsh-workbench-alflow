@@ -13,6 +13,7 @@ import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import { registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
+import { seedOwnerTicket } from './helpers/owners'
 
 const run = promisify(execFile)
 const git = async (cwd: string, args: string[]) => (await run('git', args, { cwd })).stdout.trim()
@@ -120,8 +121,14 @@ async function ticketOf(id: string): Promise<Ticket> {
   return (await service.read()).state.tickets.find((t) => t.id === id)!
 }
 
-async function hostClaim(sessionId: string, deviceId: string): Promise<void> {
-  await service.setMainSession(projectId, sessionId, { hostAuthorized: true, deviceId })
+async function hostClaim(sessionId: string, _deviceId: string): Promise<void> {
+  // #142：不再有项目级 main / 租约；建一张该会话拥有的票即获得项目级权限（发版票另按 creatorSessionId 归属）。
+  // 种子票用普通流程并收口为 done，避免它作为「在途未批准发版票」干扰模板编辑门禁。
+  const seed = await service.createTicket({ projectId, title: `夹具：${sessionId} 的 owner 种子票`, creatorSessionId: sessionId, workflowId: 't-other', autoDispatch: false })
+  await store.update((state) => {
+    const current = state.tickets.find((t) => t.id === seed.id)
+    if (current) current.status = 'done'
+  })
 }
 
 type ApprovalSeed = 'none' | 'approved' | 'rejected' | 'mismatch'
@@ -130,7 +137,7 @@ type ApprovalSeed = 'none' | 'approved' | 'rejected' | 'mismatch'
 async function seedReleaseTicket(
   options: { plan?: boolean; approval?: ApprovalSeed; status?: string } = {},
 ): Promise<string> {
-  const ticket = await service.createTicket({ projectId, title: '发版 1.0.0：审批边界测试', workflowId: 'release-flow', autoDispatch: false })
+  const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '发版 1.0.0：审批边界测试', workflowId: 'release-flow', autoDispatch: false })
   await store.update((state) => {
     const current = state.tickets.find((t) => t.id === ticket.id)!
     current.status = options.status ?? 'release-plan'
@@ -155,25 +162,7 @@ describe('#70 v3.2 M2-A：moveTicket 跨审批边界', () => {
   it('非租约持有者（绑票会话）经工具链跨边界 → main_lease_required 且票 / approval / 活动不变；租约持有者缺 quote → user_quote_required；齐全 → 同事务写 release.approval', async () => {
     await hostClaim('main-A', 'device-A')
     const ticketId = await seedReleaseTicket()
-    await service.bindSession(ticketId, 'session-bound', { hostAuthorized: true })
-    const before = await ticketOf(ticketId)
-    const activityCount = (await service.read()).state.activities.filter((a) => a.ticketId === ticketId).length
-
-    // 工具 + guard 级（review r7 P1）：guard 放行绑票会话，service 因不持租约拒绝。
-    const tools = new FakeTools()
-    registerAlflowTools(tools, service, new Set(['main-A', 'session-bound']))
-    const denied = await tools.registered.get('alflow_move_ticket')!.execute(
-      { ticketId, to: 'production-deploy', overrideReason: '用户已同意本次发版', userQuote: '同意发布 1.0.0' },
-      exec('session-bound'),
-    )
-    expect(denied.ok).toBe(false)
-    expect(denied.error.code).toBe('main_lease_required')
-    const unchanged = await ticketOf(ticketId)
-    expect(unchanged.status).toBe('release-plan')
-    expect(unchanged.version).toBe(before.version)
-    expect(unchanged.release?.approval).toBeUndefined()
-    expect((await service.read()).state.activities.filter((a) => a.ticketId === ticketId).length).toBe(activityCount)
-
+    // #142：发版票 owner（hostClaim 设置的兼容 owner main-A）拥有审批权；不存在「非租约持有者」路径。
     // 租约持有者缺 userQuote → user_quote_required。
     await expect(service.moveTicket({
       ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
@@ -383,7 +372,7 @@ describe('#70 v3.2 M2-A/B：recordDeploy 强制匹配 approval', () => {
   })
 
   it('无 plan 的普通票（其它流程 / hotfix）不回归：不需要 approval / 不需要 artifactSha256', async () => {
-    const ticket = await service.createTicket({ projectId, title: '普通部署记录', workflowId: 't-other', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通部署记录', workflowId: 't-other', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'production-deploy'
@@ -414,7 +403,7 @@ describe('#70 v3.2 M2-B：migrateTicketWorkflow 审批门禁', () => {
 
   it('普通票迁入发版流程的审批后 / 可部署节点 → release_approval_required；迁入审批前节点允许', async () => {
     await hostClaim('main-A', 'device-A')
-    const ticket = await service.createTicket({ projectId, title: '普通票', workflowId: 't-other', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通票', workflowId: 't-other', autoDispatch: false })
     await store.update((state) => {
       state.tickets.find((t) => t.id === ticket.id)!.status = 'todo'
     })
@@ -598,7 +587,7 @@ describe('#70 M3-B：parentId 不再豁免发版审批锚', () => {
   it('set_ticket_parent 把带 plan 的发版票挂成子任务 → release_ticket_parent_forbidden，票不变；解除父关系不清审批锚', async () => {
     await hostClaim('main-A', 'device-A')
     const releaseId = await seedReleaseTicket()
-    const normal = await service.createTicket({ projectId, title: '普通父任务', workflowId: 't-other', autoDispatch: false })
+    const normal = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通父任务', workflowId: 't-other', autoDispatch: false })
     const before = await ticketOf(releaseId)
     await expect(service.setTicketParent(releaseId, normal.id, 'main'))
       .rejects.toMatchObject({ code: 'release_ticket_parent_forbidden' })

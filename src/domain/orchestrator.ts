@@ -2,7 +2,7 @@
 // 「谁来推进」从「活着的 main 会话」换成「宿主 + 任一可接管会话」：
 //   R1-2 等待中的事项归谁处理（decisionKind）；
 //   R2   替代证据放行策略（节点 > 项目 > 默认 ask）；
-//   R3   编排会话候选（票 sessionId ?? 项目 main）与无主票聚合收件箱；
+//   R3   编排会话候选（票 owner = ticket.sessionId）与无主票聚合收件箱；
 //   R4   排队 / 等待中的工作项在快照里的原因分类。
 // 这里不做 IO、不读平台服务；探测与标记由 host worker / service 调这些原语完成。
 import { randomUUID } from 'node:crypto'
@@ -25,17 +25,15 @@ export type OrchestratorReachability = 'live' | 'cold' | 'unreachable'
 export type OrchestratorProbe = (sessionId: string) => Promise<OrchestratorReachability>
 
 /**
- * R3-1：编排会话候选 = 票 sessionId ?? 项目 main（与 dispatch() 的回退口径一致）。
- * implicitInherit=false（settings.implicitOrchestratorInherit）时关闭隐式继承，只认票自己的会话。
+ * #142：编排会话候选 = 票自己的 owner（ticket.sessionId）。项目级 main 已废除，不再有项目兜底；
+ * 参数 project / options 保留兼容旧调用签名（忽略）。
  */
 export function orchestratorCandidate(
   ticket: Pick<Ticket, 'sessionId'>,
-  project: Pick<Project, 'mainSessionId'> | undefined | null,
-  options: { implicitInherit?: boolean } = {},
+  _project?: unknown,
+  _options: { implicitInherit?: boolean } = {},
 ): string | undefined {
-  if (ticket.sessionId) return ticket.sessionId
-  if (options.implicitInherit === false) return undefined
-  return project?.mainSessionId || undefined
+  return ticket.sessionId || undefined
 }
 
 /** 读设置：隐式继承默认开启，只有显式 false 才关闭。 */
@@ -186,7 +184,7 @@ export function classifyQueueReason(input: {
     return {
       reason: 'waiting_human',
       suggestedAction: kind === 'orchestration'
-        ? '等待编排会话处理：alflow_move_ticket(overrideReason) / alflow_dispatch(force=true)，或由任一会话 alflow_claim_main 接管。'
+        ? '等待编排会话处理：alflow_move_ticket(overrideReason) / alflow_dispatch(force=true)，或由票 owner 处理；owner 失联时由用户在面板改绑。'
         : '等待用户处理：alflow_ask_user / 用户在任务详情里操作。',
     }
   }
@@ -219,7 +217,7 @@ export function classifyQueueReason(input: {
   if (orchestratorUnreachableFor(item, ticket)) {
     return {
       reason: 'orchestrator_unreachable',
-      suggestedAction: 'alflow_claim_main / alflow_claim_ticket 接管。',
+      suggestedAction: 'owner 失联 / 孤儿票：由用户在工作台面板「改绑给当前会话」显式确认后改绑（会话不能自助认领）。',
     }
   }
   if (item.availableAt > now) {
@@ -291,7 +289,7 @@ function orphanDetail(tickets: Ticket[]): string {
     .map((ticket) => `#${ticket.number}（${ticket.status}）`)
     .join(' ')
   const more = tickets.length > 20 ? ` 等 ${tickets.length} 张` : ''
-  return `${tickets.length} 张票等待接管：${listed}${more}。在任意会话调用 alflow_claim_main 即自动继承。`
+  return `${tickets.length} 张票等待接管：${listed}${more}。owner 失联 / 孤儿票由用户在面板「改绑给当前会话」显式确认后改绑（会话不能自助认领）。`
 }
 
 /**

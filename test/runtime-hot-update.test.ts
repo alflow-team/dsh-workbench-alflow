@@ -194,6 +194,71 @@ async function profileFixture(version = '1.0.0', marker = 'old'): Promise<{
   return { root, profileDir, importsDir, packageRoot, profile, state }
 }
 
+/**
+ * 模拟 DSH Desktop / NEXT 的 generation-managed profile：package.json 是版本号依赖，
+ * pnpm.overrides link 到 .generations/live，并由 generationProjection 登记。
+ */
+async function generationProfileFixture(version = '1.0.0', marker = 'old'): Promise<{
+  root: string
+  profileDir: string
+  packageRoot: string
+  profile: HotUpdateProfileSync
+  state: {
+    failNext: boolean
+    installs: Array<{ tgzPath: string; version: string; expectedHash?: string }>
+  }
+}> {
+  const root = await temp(`alflow-hot-generation-${version}-`)
+  const profileDir = join(root, 'profile')
+  const packageRoot = join(root, 'installed')
+  await put(join(packageRoot, 'package.json'), JSON.stringify({ name: 'dsh-workbench-alflow', version }))
+  await put(join(packageRoot, 'dsh/server.js'), `export const marker = ${JSON.stringify(marker)}\n`)
+  await put(join(packageRoot, 'lib/client.js'), `window.marker = ${JSON.stringify(marker)}\n`)
+  await put(join(packageRoot, 'roles/default.json'), `{"marker":${JSON.stringify(marker)}}\n`)
+  await put(join(packageRoot, 'roles/skills/main.md'), `old ${marker}\n`)
+  await put(join(packageRoot, 'templates/software-dev.json'), `{"marker":${JSON.stringify(marker)}}\n`)
+  const generationId = `dsh-workbench-alflow+${version}+abc123`
+  await put(join(profileDir, 'package.json'), `${JSON.stringify({
+    name: 'dsh-profile-test',
+    private: true,
+    dependencies: { 'dsh-workbench-alflow': version },
+    pnpm: {
+      overrides: {
+        'dsh-workbench-alflow': `link:../.generations/live/${generationId}/node_modules/dsh-workbench-alflow`,
+      },
+    },
+    dsh: {
+      desktop: {
+        generationProjection: {
+          version: 1,
+          plugins: {
+            'dsh-workbench-alflow': { generationId, visibleVersion: version },
+          },
+        },
+      },
+    },
+  }, null, 2)}\n`)
+  const state = {
+    failNext: false,
+    installs: [] as Array<{ tgzPath: string; version: string; expectedHash?: string }>,
+  }
+  const profile: HotUpdateProfileSync = {
+    profileDir,
+    async install() {
+      throw new Error('generation profile 不应走旧式 file:*.tgz install')
+    },
+    async installGeneration(input) {
+      state.installs.push({
+        tgzPath: input.tgzPath,
+        version: input.version,
+        ...(input.expectedHash === undefined ? {} : { expectedHash: input.expectedHash }),
+      })
+      return state.failNext ? { ok: false, error: 'generation backend failed' } : { ok: true }
+    },
+  }
+  return { root, profileDir, packageRoot, profile, state }
+}
+
 /** 模拟下一次 pnpm install / 安装别的插件：按 profile 清单重新装工作台。 */
 async function installWorkbenchFromProfile(profileDir: string, packageRoot: string): Promise<void> {
   const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8')) as {
@@ -541,6 +606,26 @@ describe('HotUpdateManager', () => {
       expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('running')
     })
 
+    it('旧 applied 清单被旁路安装的新版本取代 → 清单版本归一到实际运行版本，后续对账不再显示旧版', async () => {
+      const { root, packageRoot } = await fixture('1.1.0', 'running')
+      const manager = new HotUpdateManager(root, packageRoot)
+      await mkdir(manager.updateRoot, { recursive: true })
+      await writeFile(manager.currentPath, JSON.stringify({
+        id: 'old-auto-update', packageName: 'dsh-workbench-alflow', version: '1.0.0', packageHash: 'old-hash', packagePath: '',
+        stageDir: '', state: 'applied', requestedAt: 1, updatedAt: 2, appliedAt: 2,
+        warnings: ['启动对账：运行版本 1.1.0 已高于 1.0.0。'],
+      }))
+      const logs: string[] = []
+      const report = await manager.reconcileOnStartup({ runningVersion: '1.1.0', now: () => 300, log: (line) => logs.push(line) })
+      expect(report).toMatchObject({ action: 'applied', version: '1.1.0' })
+      expect(logs.join('\n')).toContain('已归一到实际运行版本 1.1.0')
+      expect(await manager.current()).toMatchObject({
+        version: '1.1.0', state: 'applied', warnings: [expect.stringContaining('旧清单 1.0.0 已被手动/旁路安装的运行版本 1.1.0 取代')],
+      })
+      expect(await manager.verifyApplied('1.1.0', '1.1.0')).toBe(true)
+      expect(await manager.reconcileOnStartup({ runningVersion: '1.1.0', now: () => 400 })).toMatchObject({ action: 'none', version: '1.1.0' })
+    })
+
     it('清单为 failed → 不重试、不回滚，只刷新 incident；没有清单 → none', async () => {
       const { root, packageRoot } = await fixture('1.0.0', 'old')
       const manager = new HotUpdateManager(root, packageRoot)
@@ -798,6 +883,74 @@ describe('HotUpdateManager', () => {
       expect(await readFile(manifestPath, 'utf8')).toBe(manifestBefore)
       expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
       expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('generation-managed profile：走 installGeneration，不再按 file:*.tgz 规则拒绝', async () => {
+      const { root, packageRoot, profile, state } = await generationProfileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      const result = await manager.installFromPackage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      expect(result).toMatchObject({ ok: true, application: 'restart-required', version: '1.1.0' })
+      expect(state.installs).toEqual([{
+        tgzPath: tgz,
+        version: '1.1.0',
+        expectedHash: await sha256File(tgz),
+      }])
+      expect(await manager.current()).toMatchObject({
+        state: 'installed',
+        profileSynced: true,
+        profileTgz: tgz,
+      })
+      // 重启后 runningVersion 已是新版：generation profile 的 pin 检查放行，
+      // 启动对账应把 installed 收口为 applied。
+      expect((await manager.reconcileOnStartup({ runningVersion: '1.1.0', now: () => 200 })).action).toBe('applied')
+      expect((await manager.current())?.state).toBe('applied')
+    })
+
+    it('generation-managed profile：installGeneration 失败时回滚并标记 failed', async () => {
+      const { root, packageRoot, profile, state } = await generationProfileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, profile)
+      state.failNext = true
+      const result = await manager.installFromPackage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('profile 依赖更新失败')
+      expect(result.error).toContain('generation backend failed')
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
+      expect(await manager.current()).toMatchObject({ state: 'failed' })
+    })
+
+    it('generation-managed profile：宿主缺少 installBundle 时明确失败，不回退旧式 pnpm add', async () => {
+      const { root, profileDir, packageRoot } = await generationProfileFixture('1.0.0', 'old')
+      const source = await temp('alflow-hot-source-')
+      const tgz = await packCandidate(source, '1.1.0', 'new')
+      const manager = new HotUpdateManager(root, packageRoot, {
+        profileDir,
+        async install() {
+          throw new Error('不应回退旧式 install')
+        },
+      })
+      const result = await manager.installFromPackage({
+        tgzPath: tgz,
+        expectedSha256: await sha256File(tgz),
+        runningVersion: '1.0.0',
+        now: () => 100,
+      })
+      expect(result).toMatchObject({ ok: false, application: 'failed', errorCode: 'update_install_failed' })
+      expect(result.error).toContain('installBundle')
+      expect(await readFile(join(packageRoot, 'dsh/server.js'), 'utf8')).toContain('old')
     })
 
     it('profile 缺失工作台依赖时同样明确失败（不猜测安装方式）', async () => {

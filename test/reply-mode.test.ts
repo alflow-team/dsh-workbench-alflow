@@ -334,8 +334,7 @@ describe('ticket-session：任务级回复与模式', () => {
     service = new WorkbenchService(createStore(root))
     await service.importWorkflow(flow)
     const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-reply' })
-    await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
-    const ticket = await service.createTicket({ projectId: project.id, title: '登录页', description: '要能扫码登录' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId: project.id, title: '登录页', description: '要能扫码登录' })
     ticketId = ticket.id
     await service.dispatch({ ticketId, nodeId: 'spec', orchestratorSessionId: 'main-1' })
     agents = {}
@@ -375,7 +374,7 @@ describe('ticket-session：任务级回复与模式', () => {
   })
 
   it('回复任务会话：写一条 reply 活动，投到编排会话', async () => {
-    const r = await replyToTicket(deps(), { ticketId, text: '先做扫码', target: 'ticket' })
+    const r = await replyToTicket(deps(), { ticketId, text: '先做扫码', target: 'ticket', actor: { kind: 'user' } })
     expect(r).toMatchObject({ sessionId: 'main-1', via: 'sessionController', method: 'queue' })
     const { state } = await service.read()
     const activity = state.activities.filter((a) => a.ticketId === ticketId && a.type === 'reply').at(-1)
@@ -416,7 +415,7 @@ describe('ticket-session：任务级回复与模式', () => {
   it('回复节点：优先直投仍在运行的子代理，带上节点 / 轮次上下文', async () => {
     await service.bindNodeChild(ticketId, 'spec', 'cr-node')
     agents['uuid-spec'] = fakeAgent('uuid-spec', 'running')
-    const r = await replyToTicket(deps(), { ticketId, text: 'PRD 里加上验证码', target: 'node', nodeId: 'spec', round: 1 })
+    const r = await replyToTicket(deps(), { ticketId, text: 'PRD 里加上验证码', target: 'node', nodeId: 'spec', round: 1, actor: { kind: 'user' } })
     expect(r.sessionId).toBe('cr-node')
     expect(r.via).toBe('subagents')
     expect(prompts).toHaveLength(1)
@@ -432,20 +431,18 @@ describe('ticket-session：任务级回复与模式', () => {
   it('没有会话 / 没有编排会话 / 空回复都给出明确错误', async () => {
     const freshProject = await service.createProject({ name: 'P2', defaultWorkflowId: 't-reply' })
     const fresh = await service.createTicket({ projectId: freshProject.id, title: '新票' })
-    await expect(replyToTicket(deps(), { ticketId: fresh.id, text: 'x', target: 'ticket' })).rejects.toMatchObject({ code: 'no_orchestrator' })
-    await expect(replyToTicket(deps(), { ticketId, text: '  ', target: 'ticket' })).rejects.toBeInstanceOf(ServiceError)
+    await expect(replyToTicket(deps(), { ticketId: fresh.id, text: 'x', target: 'ticket', actor: { kind: 'user' } })).rejects.toMatchObject({ code: 'no_orchestrator' })
+    await expect(replyToTicket(deps(), { ticketId, text: '  ', target: 'ticket', actor: { kind: 'user' } })).rejects.toBeInstanceOf(ServiceError)
   })
 
-  it('回复只投给创建这张票的 main，不退到项目当前 main', async () => {
-    const { state } = await service.read()
-    const project = state.projects[0]!
-    await service.setMainSession(project.id, 'main-2', { hostAuthorized: true })
+  it('#142 回复投给当前 owner：改绑后投新 owner，旧创建者不再收到', async () => {
+    await service.rebindTicket(ticketId, 'main-2')
     agents['main-2'] = fakeAgent('main-2', 'running')
-    const r = await replyToTicket(deps(), { ticketId, text: '换人了', target: 'ticket' })
-    expect(r.sessionId).toBe('main-1')
+    const r = await replyToTicket(deps(), { ticketId, text: '换人了', target: 'ticket', actor: { kind: 'user' } })
+    expect(r.sessionId).toBe('main-2')
   })
 
-  it('派发会改编排会话，但不会改掉创建会话', async () => {
+  it('#142 派发不再改票 owner（owner 与创建会话保持）', async () => {
     // #23 r6：dispatch 只接受属于本票项目的 orchestratorSessionId——main-9 绑了本项目的另一张票。
     const project = (await service.read()).state.projects[0]!
     const other = await service.createTicket({ projectId: project.id, title: 'main-9 的票' })
@@ -453,28 +450,25 @@ describe('ticket-session：任务级回复与模式', () => {
     await service.dispatch({ ticketId, nodeId: 'spec', orchestratorSessionId: 'main-9', force: true })
     const { state } = await service.read()
     const ticket = state.tickets.find((t) => t.id === ticketId)!
-    expect(ticket.sessionId).toBe('main-9')
+    expect(ticket.sessionId).toBe('main-1')
     expect(ticket.creatorSessionId).toBe('main-1')
-    const r = await replyToTicket(deps(), { ticketId, text: '还是发给创建者', target: 'ticket' })
+    const r = await replyToTicket(deps(), { ticketId, text: '还是发给创建者', target: 'ticket', actor: { kind: 'user' } })
     expect(r.sessionId).toBe('main-1')
   })
 
-  it('建票时用调用方会话作为创建者，而不是项目当前 main', async () => {
+  it('建票时用调用方会话作为创建者（建票即 owner）', async () => {
     const { state } = await service.read()
     const project = state.projects[0]!
-    await service.setMainSession(project.id, 'main-2', { hostAuthorized: true })
     const created = await service.createTicket({ projectId: project.id, title: '工具建的票', creatorSessionId: 'main-1' })
     expect(created.creatorSessionId).toBe('main-1')
-    const r = await replyToTicket(deps(), { ticketId: created.id, text: '发给创建者', target: 'ticket' })
+    expect(created.sessionId).toBe('main-1')
+    const r = await replyToTicket(deps(), { ticketId: created.id, text: '发给 owner', target: 'ticket', actor: { kind: 'user' } })
     expect(r.sessionId).toBe('main-1')
   })
 
-  it('PTC 模式（exec.agent 为空）建票与派发：通过 agents.currentInitiator() 拿到真实调用方会话，不被 project.mainSessionId 污染', async () => {
+  it('PTC 模式（exec.agent 为空）建票与派发：通过 agents.currentInitiator() 拿到真实调用方会话（建票即 owner）', async () => {
     const p2 = await service.createProject({ name: 'P-PTC', defaultWorkflowId: 't-reply' })
-    // 模拟面板当前停在另一个无关会话（如安装插件会话），把 project.mainSessionId 顶成了 main-other
-    await service.setMainSession(p2.id, 'main-other', { hostAuthorized: true })
-    // #23 阻断-1 后 create_ticket 校验调用方归属：给 main-real-creator 种一张它建的票，
-    // 让它成为 p2 的「绑定了该项目票的编排会话」——项目 main 仍是无关的 main-other，本用例的测试点不变。
+    // #142：项目级 main 已废除；main-real-creator 已有一张 p2 的 owner 票（项目级权限来源）。
     await service.createTicket({ projectId: p2.id, title: 'PTC 归属种子票', creatorSessionId: 'main-real-creator' })
     const reg = new Map<string, { execute(args: any, exec: any): Promise<any> }>()
     const ptcHost = {
@@ -504,7 +498,7 @@ describe('ticket-session：任务级回复与模式', () => {
     expect(dispatched.ok).toBe(true)
     expect(dispatched.ticket.sessionId).toBe('main-real-creator')
 
-    const r = await replyToTicket(deps(), { ticketId: created.ticket.id, text: 'PTC 回复验证', target: 'ticket' })
+    const r = await replyToTicket(deps(), { ticketId: created.ticket.id, text: 'PTC 回复验证', target: 'ticket', actor: { kind: 'user' } })
     expect(r.sessionId).toBe('main-real-creator')
   })
 
@@ -616,14 +610,13 @@ describe('goalObjective', () => {
 })
 
 describe('alflow_* 工具：回复任务与执行模式', () => {
-  it('两个工具都注册了，只有 main 会话能调；非法模式直接拒绝', async () => {
+  it('两个工具都注册了；任意普通会话可读/回复，写票类按 owner 校验；非法模式直接拒绝', async () => {
     const root = await mkdtemp(join(tmpdir(), 'alflow-reply-tools-'))
     try {
       const service = new WorkbenchService(createStore(root))
       await service.importWorkflow(flow)
       const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-reply' })
-      await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
-      const ticket = await service.createTicket({ projectId: project.id, title: '登录页' })
+      const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId: project.id, title: '登录页' })
       await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
 
       const registered = new Map<string, { name: string; execute(args: Record<string, unknown>, exec: unknown): Promise<unknown> }>()
@@ -657,14 +650,17 @@ describe('alflow_* 工具：回复任务与执行模式', () => {
       expect(ALFLOW_TOOLS).toContain('alflow_set_ticket_mode')
       expect(registered.has('alflow_reply_ticket')).toBe(true)
       expect(registered.has('alflow_set_ticket_mode')).toBe(true)
-      expect(guardFn?.({ name: 'alflow_reply_ticket', agent: { sessionId: 'other' } })).toContain('main 会话')
+      expect(guardFn?.({ name: 'alflow_reply_ticket', agent: { sessionId: 'other' } })).toBeUndefined()
       expect(guardFn?.({ name: 'alflow_set_ticket_mode', agent: { sessionId: 'main-1' } })).toBeUndefined()
 
       const exec = { agent: { sessionId: 'main-1' }, signal: new AbortController().signal }
       const reply = (await registered.get('alflow_reply_ticket')!.execute({ ticketId: ticket.id, text: '先做扫码' }, exec)) as { ok: boolean; via: string }
       expect(reply).toMatchObject({ ok: true, via: 'sessionController' })
       expect(sent).toHaveLength(1)
-      expect(sent[0]).toContain('[AlFlow 用户回复]')
+      // #142 安全审查 B-1：工具调用是「会话消息」，不能冒充用户回复。
+      expect(sent[0]).toContain('[会话消息 · 来自会话')
+      expect(sent[0]).toContain('非用户本人指令')
+      expect(sent[0]).not.toContain('[AlFlow 用户回复]')
       expect(sent[0]).toContain('任务：#1「登录页」')
       expect(sent[0]).toContain('先做扫码')
       const created = (await registered.get('alflow_create_ticket')!.execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: project.id, title: '工具建的票' }, exec)) as {

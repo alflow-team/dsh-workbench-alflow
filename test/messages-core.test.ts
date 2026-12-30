@@ -769,7 +769,7 @@ describe('#130 AC-130-11 合成场景（端到端数据层）', () => {
         { id: 'a-env-ready', type: 'env_ready', ticketId, projectId, actor: 'host', detail: '环境就绪', createdAt: clock, read: false } as InboxEvent,
         { id: 'a-disk', type: 'disk_usage', projectId, actor: 'host', detail: 'worktree 超阈值', createdAt: clock, read: false } as InboxEvent,
         { id: 'a-env-failed', type: 'env_failed', ticketId, projectId, actor: 'host', detail: '环境开通失败', createdAt: clock, read: false } as InboxEvent,
-        { id: 'a-main-changed', type: 'main_changed', projectId, actor: 'host', detail: 'main 已变更', createdAt: clock, read: false } as InboxEvent,
+        { id: 'a-main-changed', type: 'main_changed', projectId, actor: 'host', detail: 'main 已变更', createdAt: clock, read: false } as unknown as InboxEvent,
         { id: 'a-review-read', type: 'agent_message', kind: 'review', actor: 'main', ticketId, projectId, title: '旧留言', detail: '旧内容', createdAt: clock - 10, read: true } as InboxEvent,
         { id: 'a-question', type: 'user_action_required', ticketId, projectId, actor: 'host', detail: '等待用户决策：选 A 还是 B？', createdAt: clock, read: true } as InboxEvent,
         { id: 'a-acceptance', type: 'user_action_required', ticketId, projectId, actor: 'host', detail: '任务等待用户验收', reason: 'user_acceptance', createdAt: clock, read: false } as InboxEvent,

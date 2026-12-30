@@ -110,6 +110,8 @@ export function createHostRuntimeRecovery(input: {
   bootAfterMs?: number | null
   retryAfterMs?: number
   heartbeatMs?: number | null
+  /** 终态 Run / 已结清 effect 的保留期清理间隔；null 关闭定时器（测试可关闭）。 */
+  pruneEveryMs?: number | null
   autoRecovery?: boolean
   /** 启动恢复每波最多加载/恢复 2 个 session，避免多个大日志同时进入 V8 旧生代。 */
   maxResumePerWave?: number
@@ -226,12 +228,11 @@ export function createHostRuntimeRecovery(input: {
     log: (message: string) => log(message),
   })
 
-  /** #35 兜底链：ticket.sessionId（→ creatorSessionId）→ project.mainSessionId。 */
+  /** #35 兜底链（#142 起无项目 main 兜底）：ticket.sessionId（→ creatorSessionId）。 */
   const resolveMain = async (run: RuntimeRun) => {
     const { state } = await readSnapshot()
     const ticket = state.tickets.find((item) => item.id === run.ticketId)
-    const project = state.projects.find((item) => item.id === ticket?.projectId)
-    const sessionId = ticket?.sessionId || ticket?.creatorSessionId || project?.mainSessionId || undefined
+    const sessionId = ticket?.sessionId || ticket?.creatorSessionId || undefined
     const label = ticket ? `#${ticket.number}「${ticket.title}」` : undefined
     return { ...(sessionId ? { sessionId } : {}), ...(label ? { label } : {}) }
   }
@@ -568,6 +569,19 @@ export function createHostRuntimeRecovery(input: {
     }, heartbeatMs)
     heartbeat.unref?.()
     intervals.add(heartbeat)
+  }
+
+  const pruneRuntime = () => input.store.prune(now()).catch((error: unknown) => {
+    warn(`运行账本过期清理失败：${error instanceof Error ? error.message : String(error)}`)
+  })
+  const pruneEveryMs = input.pruneEveryMs === undefined ? 24 * 60 * 60_000 : input.pruneEveryMs
+  if (pruneEveryMs !== null) {
+    void pruneRuntime()
+    if (pruneEveryMs > 0) {
+      const pruneTimer = setInterval(() => { void pruneRuntime() }, pruneEveryMs)
+      pruneTimer.unref?.()
+      intervals.add(pruneTimer)
+    }
   }
 
   const bootAfterMs = input.bootAfterMs === undefined ? 8_000 : input.bootAfterMs

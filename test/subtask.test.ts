@@ -54,7 +54,6 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-sub' })
   projectId = project.id
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set())
 })
@@ -65,8 +64,8 @@ afterEach(async () => {
 
 describe('service：子任务', () => {
   it('建子任务：parentId / 继承父任务会话 / 继承父任务流程快照', async () => {
-    const parent = await service.createTicket({ projectId, title: '宠物养成系统' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '答题模块' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '宠物养成系统' })
+    const child = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '答题模块' })
     expect(child.parentId).toBe(parent.id)
     expect(child.sessionId).toBe(parent.sessionId)
     expect(child.workflowId).toBe(parent.workflowId)
@@ -78,44 +77,44 @@ describe('service：子任务', () => {
   })
 
   it('父任务不存在 / 已归档 / 跨项目都拒绝', async () => {
-    await expect(service.createTicket({ projectId, parentId: 'no-such', title: 'x' })).rejects.toMatchObject({ code: 'parent_not_found' })
-    const parent = await service.createTicket({ projectId, title: '父' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: 'no-such', title: 'x' })).rejects.toMatchObject({ code: 'parent_not_found' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
     await service.setTicketArchived(parent.id, true)
-    await expect(service.createTicket({ projectId, parentId: parent.id, title: 'x' })).rejects.toMatchObject({ code: 'parent_archived' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: 'x' })).rejects.toMatchObject({ code: 'parent_archived' })
     const other = await service.createProject({ name: 'Q', defaultWorkflowId: 't-sub' })
-    const foreign = await service.createTicket({ projectId: other.id, title: '别的项目' })
-    await expect(service.createTicket({ projectId, parentId: foreign.id, title: 'x' })).rejects.toMatchObject({ code: 'parent_project_mismatch' })
+    const foreign = await service.createTicket({ creatorSessionId: 'main-1', projectId: other.id, title: '别的项目' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: foreign.id, title: 'x' })).rejects.toMatchObject({ code: 'parent_project_mismatch' })
   })
 
   it('父任务已经 done / cancelled 时不能再挂子任务（建子任务和改父都拒绝）', async () => {
-    const parent = await service.createTicket({ projectId, title: '父' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
     await service.moveTicket({ ticketId: parent.id, to: 'done', actor: 'user', skipRemaining: true, skipReason: '测试' })
-    await expect(service.createTicket({ projectId, parentId: parent.id, title: '子' })).rejects.toMatchObject({ code: 'parent_finished' })
-    const orphan = await service.createTicket({ projectId, title: '孤儿' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })).rejects.toMatchObject({ code: 'parent_finished' })
+    const orphan = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '孤儿' })
     await expect(service.setTicketParent(orphan.id, parent.id)).rejects.toMatchObject({ code: 'parent_finished' })
   })
 
   it('父链有环时拒绝建子任务', async () => {
-    const a = await service.createTicket({ projectId, title: 'A' })
-    const b = await service.createTicket({ projectId, parentId: a.id, title: 'B' })
+    const a = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'A' })
+    const b = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: a.id, title: 'B' })
     await store.update((state) => {
       state.tickets.find((t) => t.id === a.id)!.parentId = b.id // 人造 A → B → A
     })
-    await expect(service.createTicket({ projectId, parentId: a.id, title: 'C' })).rejects.toMatchObject({ code: 'parent_cycle' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: a.id, title: 'C' })).rejects.toMatchObject({ code: 'parent_cycle' })
   })
 
   it('删除：还有子任务时拒绝；子任务删掉后父任务能删', async () => {
-    const parent = await service.createTicket({ projectId, title: '父' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })
     await expect(service.deleteTicket(parent.id)).rejects.toMatchObject({ code: 'ticket_has_children' })
     await service.deleteTicket(child.id)
     expect((await service.deleteTicket(parent.id)).deleted).toBe(true)
   })
 
   it('改父任务：换父 / 解除 / 会话不变 / 校验与防环', async () => {
-    const a = await service.createTicket({ projectId, title: 'A' })
-    const b = await service.createTicket({ projectId, title: 'B' })
-    const c = await service.createTicket({ projectId, parentId: a.id, title: 'C' })
+    const a = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'A' })
+    const b = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'B' })
+    const c = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: a.id, title: 'C' })
     const sessionId = c.sessionId
     const moved = await service.setTicketParent(c.id, b.id)
     expect(moved.parentId).toBe(b.id)
@@ -126,7 +125,7 @@ describe('service：子任务', () => {
     await expect(service.setTicketParent(a.id, a.id)).rejects.toMatchObject({ code: 'parent_cycle' })
     await expect(service.setTicketParent(c.id, 'no-such')).rejects.toMatchObject({ code: 'parent_not_found' })
     const other = await service.createProject({ name: 'Q', defaultWorkflowId: 't-sub' })
-    const foreign = await service.createTicket({ projectId: other.id, title: 'F' })
+    const foreign = await service.createTicket({ creatorSessionId: 'main-1', projectId: other.id, title: 'F' })
     await expect(service.setTicketParent(c.id, foreign.id)).rejects.toMatchObject({ code: 'parent_project_mismatch' })
     // 环：B 的父是 A，再把 A 挂到 B 下面 → A → B → A。
     await service.setTicketParent(b.id, a.id)
@@ -134,8 +133,8 @@ describe('service：子任务', () => {
   })
 
   it('完成门禁：子任务未完成时父任务不能 done / cancelled；子任务终态后可以', async () => {
-    const parent = await service.createTicket({ projectId, title: '父' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })
     await expect(service.moveTicket({ ticketId: parent.id, to: 'done', actor: 'user', skipRemaining: true, skipReason: '测试' })).rejects.toMatchObject({ code: 'children_not_finished' })
     await expect(service.moveTicket({ ticketId: parent.id, to: 'cancelled', actor: 'user' })).rejects.toMatchObject({ code: 'children_not_finished' })
     await service.moveTicket({ ticketId: child.id, to: 'cancelled', actor: 'user' })
@@ -145,8 +144,8 @@ describe('service：子任务', () => {
   })
 
   it('parentId 重放 store 后还在（sanitize 白名单）', async () => {
-    const parent = await service.createTicket({ projectId, title: '父' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })
     const { WorkbenchService: Again } = await import('../src/domain/service')
     const replay = new Again(createStore(root))
     const { state } = await replay.read()
@@ -157,15 +156,15 @@ describe('service：子任务', () => {
 describe('工具：子任务', () => {
   it('alflow_create_subtask 注册且只有 main 会话能调', async () => {
     expect(ALFLOW_TOOLS).toContain('alflow_create_subtask')
-    expect(tools.guardFn!({ name: 'alflow_create_subtask', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_create_subtask', agent: { sessionId: 's-other' } })).toBeUndefined()
     expect(ALFLOW_TOOLS).toContain('alflow_set_ticket_parent')
-    expect(tools.guardFn!({ name: 'alflow_set_ticket_parent', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_set_ticket_parent', agent: { sessionId: 's-other' } })).toBeUndefined()
   })
 
   it('alflow_set_ticket_parent：换父 / 解除', async () => {
-    const a = await service.createTicket({ projectId, title: 'A' })
-    const b = await service.createTicket({ projectId, title: 'B' })
-    const c = await service.createTicket({ projectId, parentId: a.id, title: 'C' })
+    const a = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'A' })
+    const b = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'B' })
+    const c = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: a.id, title: 'C' })
     const moved = await tool('alflow_set_ticket_parent').execute({ ticketId: c.id, parentId: b.id }, exec('main-1'))
     expect(moved.ok).toBe(true)
     expect(moved.ticket.parentId).toBe(b.id)
@@ -175,7 +174,7 @@ describe('工具：子任务', () => {
   })
 
   it('建子任务返回 ticket + parent；列表可按 parentId / rootOnly 过滤', async () => {
-    const parent = await service.createTicket({ projectId, title: '宠物养成系统' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '宠物养成系统' })
     const r = await tool('alflow_create_subtask').execute({ parentTicketId: parent.id, title: '宝箱模块' }, exec('main-1'))
     expect(r.ok).toBe(true)
     expect(r.ticket.parentId).toBe(parent.id)
@@ -188,8 +187,8 @@ describe('工具：子任务', () => {
   })
 
   it('一个会话挂着父 + 子时，list_projects 的 currentTicket 给顶层任务', async () => {
-    const parent = await service.createTicket({ projectId, title: '父' })
-    await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父' })
+    await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })
     await store.update((state) => {
       state.tickets.find((t) => t.id === parent.id)!.sessionId = 'main-1'
       state.tickets.find((t) => t.parentId === parent.id)!.sessionId = 'main-1'

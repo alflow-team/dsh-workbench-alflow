@@ -70,12 +70,10 @@ describe('工作区菜单的 AlFlow 项目', () => {
       id: 'workbench',
       name: 'AlFlow 工作台',
       repoPath: '/repo/example-docs/example-workbench',
-      mainSessionId: 'session-workbench',
     }
     const projects = [docs, workbench]
     expect(pickWorkspaceProject(projects, 'ws-1', { preferredId: 'workbench' })?.id).toBe('workbench')
     expect(pickWorkspaceProject(projects, 'ws-1', { openTicketProjectId: 'workbench' })?.id).toBe('workbench')
-    expect(pickWorkspaceProject(projects, 'ws-1', { currentSessionId: 'session-workbench' })?.id).toBe('workbench')
     expect(pickWorkspaceProject(projects, 'ws-1', { workspacePath: workbench.repoPath })?.id).toBe('workbench')
     expect(findWorkspaceProject(state(projects).state, 'ws-1', workbench.repoPath)?.id).toBe('workbench')
   })

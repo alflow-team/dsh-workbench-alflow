@@ -62,7 +62,7 @@ afterEach(async () => {
 })
 
 describe('#24 第 7 轮：面板 workflow.edit 的调用方归属', () => {
-  it('无 actorSessionId → workflow_caller_unidentified；非归属会话 → workflow_caller_project_mismatch；项目 main → 成功且活动带来源', async () => {
+  it('#142 面板 workflow.edit 由宿主用户确认执行，不再依赖会话身份', async () => {
     const created = await command('project.create', { name: '面板编辑项目' })
     const projectId = (created.body.result as { id: string }).id
     expect(created.body.ok).toBe(true)
@@ -72,69 +72,14 @@ describe('#24 第 7 轮：面板 workflow.edit 的调用方归属', () => {
     })).body.ok).toBe(true)
 
     const operations = [{ op: 'rename_workflow', name: '面板编辑 v2' }]
+    // 无 actorSessionId / 带任意会话 id 都按宿主用户确认执行（不再查 main / 归属）。
     const noActor = await command('workflow.edit', { workflowId: 't-panel-edit', operations })
-    expect(noActor.status).toBe(403)
-    expect(noActor.body.error).toMatchObject({ code: 'workflow_caller_unidentified' })
-
-    expect((await command('session.claimMain', { projectId, sessionId: 'host-main' })).body.ok).toBe(true)
-
-    const stranger = await command('workflow.edit', {
-      workflowId: 't-panel-edit', operations, actorSessionId: 'not-a-main',
-    })
-    expect(stranger.status).toBe(403)
-    expect(stranger.body.error).toMatchObject({ code: 'workflow_caller_project_mismatch' })
-
+    expect(noActor.body.ok).toBe(true)
     const allowed = await command('workflow.edit', {
-      workflowId: 't-panel-edit', operations, actorSessionId: 'host-main',
+      workflowId: 't-panel-edit', operations: [{ op: 'rename_workflow', name: '面板编辑 v3' }], actorSessionId: 'not-a-main',
     })
     expect(allowed.body.ok).toBe(true)
 
-    const stateResponse = await routes.get('/api/alflow/state')!.fetch(new Request('http://localhost/api/alflow/state'))
-    const stateBody = (await stateResponse.json()) as {
-      state: { activities: Array<{ type: string; text: string; actorSessionId?: string }> }
-    }
-    const activity = stateBody.state.activities.find((item) => item.type === 'workflow' && item.text.includes('编辑流程模板'))
-    expect(activity).toMatchObject({ actorSessionId: 'host-main' })
-    expect(activity?.text).toContain('项目 main 会话 host-mai')
   })
 
-  it('R3-M1 未登记模板：workflow.edit 照旧拒绝（不放宽校验）；走界面保存前的自动登记后同一调用成功', async () => {
-    const created = await command('project.create', { name: '流程页项目' })
-    const projectId = (created.body.result as { id: string }).id
-    expect((await command('session.claimMain', { projectId, sessionId: 'ui-main' })).body.ok).toBe(true)
-    // 新建模板但不勾「登记到当前项目」（旧弹窗默认值 / 用户主动取消）。
-    expect((await command('workflow.import', { ...flow, templateId: 't-unregistered', name: '未登记模板' })).body.ok).toBe(true)
-    const operations = [{ op: 'rename_workflow', name: '未登记模板 v2' }]
-
-    const before = await command('workflow.edit', { workflowId: 't-unregistered', operations, actorSessionId: 'ui-main' })
-    expect(before.status).toBe(403)
-    expect(before.body.error).toMatchObject({ code: 'workflow_caller_project_mismatch' })
-
-    // 界面保存前的自动登记：与 client/editor.tsx 的 save() 用同一个纯函数算入参。
-    const stateResponse = await routes.get('/api/alflow/state')!.fetch(new Request('http://localhost/api/alflow/state'))
-    const stateBody = (await stateResponse.json()) as {
-      state: {
-        workflows: WorkflowDef[]
-        projects: Array<{ id: string; defaultWorkflowId?: string; workflowIds?: string[] }>
-      }
-    }
-    const project = stateBody.state.projects.find((item) => item.id === projectId)!
-    const auto = templateAutoRegisterInput(
-      project,
-      stateBody.state.workflows,
-      't-unregistered',
-    )
-    expect(auto?.projectId).toBe(projectId)
-    expect(auto?.workflowIds.at(-1)).toBe('t-unregistered')
-    expect(auto?.defaultWorkflowId).toBeUndefined()
-    expect((await command('project.workflows', auto!)).body.ok).toBe(true)
-    // 再算一次：已经登记 → 不再产生写入。
-    expect(templateAutoRegisterInput({ ...project, workflowIds: auto!.workflowIds }, stateBody.state.workflows, 't-unregistered')).toBeNull()
-
-    const after = await command('workflow.edit', { workflowId: 't-unregistered', operations, actorSessionId: 'ui-main' })
-    expect(after.body.ok).toBe(true)
-    const stateAfter = await routes.get('/api/alflow/state')!.fetch(new Request('http://localhost/api/alflow/state'))
-    const bodyAfter = (await stateAfter.json()) as { state: { workflows: Array<{ templateId: string; name: string }> } }
-    expect(bodyAfter.state.workflows.find((item) => item.templateId === 't-unregistered')?.name).toBe('未登记模板 v2')
-  })
 })

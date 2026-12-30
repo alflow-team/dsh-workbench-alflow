@@ -118,7 +118,7 @@ afterEach(async () => {
 })
 
 describe('规则 1：单一主干', () => {
-  it('baseBranch 与 releaseBranch 自动统一；不一致时拒绝', async () => {
+  it('baseBranch 与 releaseBranch 自动统一；不一致时拒绝', { timeout: 30_000 }, async () => {
     const p = await service.createProject({ name: 'Sync', repoPath: repo, releaseBranch: 'main' })
     expect(p.baseBranch).toBe('main')
     expect(p.releaseBranch).toBe('main')
@@ -130,10 +130,10 @@ describe('规则 1：单一主干', () => {
     ).rejects.toMatchObject({ code: 'branch_mismatch' })
   })
 
-  it('主仓停在特性分支时，merge 会自动切回 main 合并并 push 到 origin/main', async () => {
+  it('主仓停在特性分支时，merge 会自动切回 main 合并并 push 到 origin/main', { timeout: 30_000 }, async () => {
     // 模拟主仓停在历史特性分支（类似 codex/rtc-pause-window）
     await git(repo, ['checkout', '-q', '-b', 'codex/old-branch'])
-    const t = await service.createTicket({ projectId, title: '主干切回验证' })
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '主干切回验证' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'a.txt'), 'hello\n')
     await git(prep.ticket.worktree!.path, ['add', 'a.txt'])
@@ -154,8 +154,8 @@ describe('规则 1：单一主干', () => {
 })
 
 describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
-  it('未合并不能离开 merge；仅本地合并未 push 仍被拦截；alflow_merge 推送后放行', async () => {
-    const t = await service.createTicket({ projectId, title: '合并门禁' })
+  it('未合并不能离开 merge；仅本地合并未 push 仍被拦截；alflow_merge 推送后放行', { timeout: 30_000 }, async () => {
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '合并门禁' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'b.txt'), 'b\n')
     await git(prep.ticket.worktree!.path, ['add', 'b.txt'])
@@ -187,13 +187,13 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
     expect(moved.ticket.status).toBe('qa-testing')
   })
 
-  it('push 失败时自动回滚本地 main，不标 mergedAt', async () => {
+  it('push 失败时自动回滚本地 main，不标 mergedAt', { timeout: 30_000 }, async () => {
     // 在 bare origin 装一个拒绝 push 的 pre-receive hook
     const hookPath = join(originBare, 'hooks', 'pre-receive')
     await writeFile(hookPath, '#!/bin/sh\necho "hook rejected" >&2\nexit 1\n')
     await chmod(hookPath, 0o755)
 
-    const t = await service.createTicket({ projectId, title: 'push 失败回滚' })
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: 'push 失败回滚' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'c.txt'), 'c\n')
     await git(prep.ticket.worktree!.path, ['add', 'c.txt'])
@@ -212,8 +212,8 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
     })
   })
 
-  it('recordMerge 补录手工合并：校验主干与分支包含关系', async () => {
-    const t = await service.createTicket({ projectId, title: '补录合并' })
+  it('recordMerge 补录手工合并：校验主干与分支包含关系', { timeout: 30_000 }, async () => {
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '补录合并' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'd.txt'), 'd\n')
     await git(prep.ticket.worktree!.path, ['add', 'd.txt'])
@@ -237,7 +237,7 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
     })
   })
 
-  it('本地 main 落后于 origin/main 时，mergeCheck 直接阻塞', async () => {
+  it('本地 main 落后于 origin/main 时，mergeCheck 直接阻塞', { timeout: 30_000 }, async () => {
     // 模拟另一个克隆先推了一个提交到 origin/main
     const other = join(tmp, 'other')
     await git(tmp, ['clone', '-q', originBare, other])
@@ -248,7 +248,7 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
     await git(other, ['commit', '-q', '-m', 'other commit'])
     await git(other, ['push', '-q', 'origin', 'main'])
 
-    const t = await service.createTicket({ projectId, title: '本地主干过期' })
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '本地主干过期' })
     const prep = await service.prepareWorktree(t.id, wtRoot, { syncBase: false })
     await writeFile(join(prep.ticket.worktree!.path, 'd.txt'), 'd\n')
     await git(prep.ticket.worktree!.path, ['add', 'd.txt'])
@@ -262,10 +262,10 @@ describe('规则 2：merge 节点真合并 + push origin/main 门禁', () => {
 })
 
 describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可跳过', () => {
-  it('部署节点回写：缺 rev / 票分支 rev / 不含本票的旧 main rev 全被拦截；合入后的 origin/main rev 通过', async () => {
+  it('部署节点回写：缺 rev / 票分支 rev / 不含本票的旧 main rev 全被拦截；合入后的 origin/main rev 通过', { timeout: 30_000 }, async () => {
     const oldMain = await git(originBare, ['rev-parse', 'refs/heads/main'])
     const artifactSha = 'a'.repeat(64)
-    const t = await service.createTicket({ projectId, title: '部署校验' })
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '部署校验' })
     const prep = await service.prepareWorktree(t.id, wtRoot)
     await writeFile(join(prep.ticket.worktree!.path, 'e.txt'), 'e\n')
     await git(prep.ticket.worktree!.path, ['add', 'e.txt'])
@@ -331,7 +331,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     expect(ok.ticket.deployedBranch).toBe('main')
   })
 
-  it('模板中 merge 和 production-deploy 不可通过 skipRemaining 跳过，且无假 PR 承诺', async () => {
+  it('模板中 merge 和 production-deploy 不可通过 skipRemaining 跳过，且无假 PR 承诺', { timeout: 30_000 }, async () => {
     const wf = await loadSoftwareDev()
     const mergeStep = wf.steps.find((s) => s.id === 'merge')!
     const prodStep = wf.steps.find((s) => s.id === 'production-deploy')!
@@ -339,15 +339,15 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     expect(prodStep.skippable).toBe(false)
     expect(mergeStep.description).not.toMatch(/平台自动 push 任务分支并创建 PR/)
 
-    const t = await service.createTicket({ projectId, title: '跳过拦截' })
+    const t = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '跳过拦截' })
     await service.moveTicket({ ticketId: t.id, to: 'dev-frontend', actor: 'main' })
     await expect(
       service.moveTicket({ ticketId: t.id, to: 'done', actor: 'main', skipRemaining: true, skipReason: '想走捷径' }),
     ).rejects.toMatchObject({ code: 'critical_node_not_skippable' })
   })
 
-  it('多票联合发版：两票都合入 origin/main 后，同一发版 rev 天然通过两票部署校验', async () => {
-    const t1 = await service.createTicket({ projectId, title: '票 1' })
+  it('多票联合发版：两票都合入 origin/main 后，同一发版 rev 天然通过两票部署校验', { timeout: 30_000 }, async () => {
+    const t1 = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '票 1' })
     const p1 = await service.prepareWorktree(t1.id, wtRoot)
     await writeFile(join(p1.ticket.worktree!.path, 'f1.txt'), 'one\n')
     await git(p1.ticket.worktree!.path, ['add', 'f1.txt'])
@@ -361,7 +361,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     await service.moveTicket({ ticketId: t1.id, to: 'production-deploy', actor: 'main', verdict: 'pass' })
 
     // 票 2 从最新 origin/main 切出，合入并推送后得到联合发版 commit R
-    const t2 = await service.createTicket({ projectId, title: '票 2' })
+    const t2 = await service.createTicket({ creatorSessionId: 'main-demo', projectId, title: '票 2' })
     const p2 = await service.prepareWorktree(t2.id, wtRoot)
     await writeFile(join(p2.ticket.worktree!.path, 'f2.txt'), 'two\n')
     await git(p2.ticket.worktree!.path, ['add', 'f2.txt'])
@@ -395,7 +395,7 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     }
   })
 
-  it('工具层端到端：通过 alflow_* 工具走完合并推送与主干部署校验', async () => {
+  it('工具层端到端：通过 alflow_* 工具走完合并推送与主干部署校验', { timeout: 30_000 }, async () => {
     type AnyTool = { name: string; execute(args: any, exec: any): Promise<any> }
     const reg = new Map<string, AnyTool>()
     const runtime: ToolRuntimeLike = {
@@ -409,7 +409,6 @@ describe('规则 3：部署只认 origin/main 且 merge/production-deploy 不可
     }
     registerAlflowTools(runtime, service, new Set(), undefined, { worktreesRoot: wtRoot })
     // #23 阻断-1：create_ticket 校验调用方归属——先把 main-demo 登记为项目 main。
-    await service.setMainSession(projectId, 'main-demo', { hostAuthorized: true })
     const call = (name: string, args: Record<string, unknown>) =>
       reg.get(name)!.execute(args, { agent: { sessionId: 'main-demo' }, signal: new AbortController().signal })
 

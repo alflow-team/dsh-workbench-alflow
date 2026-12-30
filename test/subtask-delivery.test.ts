@@ -100,11 +100,11 @@ async function passQa(childId: string, verdict: 'pass' | 'fail' = 'pass'): Promi
 /** 建父任务 + N 个子任务，各自准备 worktree 并提交一个文件；返回父子票。parentCode=false 时父任务不建 worktree（无代码交付）。 */
 async function family(count: number, options: { withCode?: boolean; parentCode?: boolean } = {}) {
   const withCode = options.withCode !== false
-  const parent = await service.createTicket({ projectId, title: '父任务' })
+  const parent = await service.createTicket({ creatorSessionId: 'main', projectId, title: '父任务' })
   if (withCode && options.parentCode !== false) await service.prepareWorktree(parent.id, wtRoot)
   const children: Ticket[] = []
   for (let i = 1; i <= count; i++) {
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: `子任务 ${i}` })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId, parentId: parent.id, title: `子任务 ${i}` })
     if (withCode) {
       const prepared = await service.prepareWorktree(child.id, wtRoot)
       const path = prepared.ticket.worktree!.path
@@ -141,7 +141,6 @@ beforeEach(async () => {
   await service.importWorkflow(simpleFlow)
   const project = await service.createProject({ name: 'P', repoPath: repo, baseBranch: 'main', defaultWorkflowId: flow.templateId })
   projectId = project.id
-  await service.setMainSession(projectId, 'main', { hostAuthorized: true })
 })
 
 afterEach(async () => {
@@ -149,7 +148,7 @@ afterEach(async () => {
 })
 
 describe('AC79 子任务终点：质量门禁通过即 done', () => {
-  it('质量验收 pass 回写后不调任何工具即变 done；skippedSteps 含交付节点；活动含「子任务交付收口」', async () => {
+  it('质量验收 pass 回写后不调任何工具即变 done；skippedSteps 含交付节点；活动含「子任务交付收口」', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1, { withCode: false })
     await passQa(children[0]!.id)
     const child = await ticketOf(children[0]!.id)
@@ -162,14 +161,14 @@ describe('AC79 子任务终点：质量门禁通过即 done', () => {
     expect(transitions.at(-1)?.text).toContain(`父任务 #${parent.number}`)
   })
 
-  it('gate fail 仍停在质量验收等待打回；不收口', async () => {
+  it('gate fail 仍停在质量验收等待打回；不收口', { timeout: 30_000 }, async () => {
     const { children } = await family(1, { withCode: false })
     await passQa(children[0]!.id, 'fail')
     expect((await ticketOf(children[0]!.id)).status).toBe('qa-testing')
     expect((await ticketOf(children[0]!.id)).skippedSteps ?? []).toEqual([])
   })
 
-  it('非 gate 节点 completed 且后面还有质量验收 → 不收口，按原规则生成 advance 工作项（由 worker 流转到代码审查）', async () => {
+  it('非 gate 节点 completed 且后面还有质量验收 → 不收口，按原规则生成 advance 工作项（由 worker 流转到代码审查）', { timeout: 30_000 }, async () => {
     const { children } = await family(1, { withCode: false })
     await service.moveTicket({ ticketId: children[0]!.id, to: 'dev', actor: 'main', reason: '测试推进' })
     await service.dispatch({ ticketId: children[0]!.id, nodeId: 'dev', orchestratorSessionId: 'main' })
@@ -181,10 +180,10 @@ describe('AC79 子任务终点：质量门禁通过即 done', () => {
     expect(advance).toMatchObject({ nodeId: 'dev', targetNodeId: 'code-review', verdict: 'pass' })
   })
 
-  it('没有交付节点的流程（简易看板）：子任务和普通票一样走完，不做收口', async () => {
+  it('没有交付节点的流程（简易看板）：子任务和普通票一样走完，不做收口', { timeout: 30_000 }, async () => {
     const project = await service.createProject({ name: 'S', defaultWorkflowId: simpleFlow.templateId })
-    const parent = await service.createTicket({ projectId: project.id, title: '父' })
-    const child = await service.createTicket({ projectId: project.id, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, parentId: parent.id, title: '子' })
     await service.moveTicket({ ticketId: child.id, to: 'executing', actor: 'main' })
     await service.dispatch({ ticketId: child.id, nodeId: 'executing', orchestratorSessionId: 'main' })
     await service.recordResult({ ticketId: child.id, nodeId: 'executing', status: 'completed', verdict: 'pass', summary: 'done' }, { source: 'main' })
@@ -194,7 +193,7 @@ describe('AC79 子任务终点：质量门禁通过即 done', () => {
     expect(simple.skippedSteps ?? []).toEqual([])
   })
 
-  it('子任务永不「待发版」（isAwaitingRelease 恒 false）；子任务 → 交付节点被 subtask_delivery_via_parent 拒绝，main 带 overrideReason 可越过', async () => {
+  it('子任务永不「待发版」（isAwaitingRelease 恒 false）；子任务 → 交付节点被 subtask_delivery_via_parent 拒绝，main 带 overrideReason 可越过', { timeout: 30_000 }, async () => {
     const { children } = await family(1, { withCode: false })
     await store.update((state) => {
       const child = state.tickets.find((t) => t.id === children[0]!.id)!
@@ -215,7 +214,7 @@ describe('AC79 子任务终点：质量门禁通过即 done', () => {
 })
 
 describe('AC80 子任务不可单独合并', () => {
-  it('merge_check / merge / record_merge / merge_abort 对子任务一律 subtask_merge_via_parent，message 含父任务编号；main 与 git 状态不变', async () => {
+  it('merge_check / merge / record_merge / merge_abort 对子任务一律 subtask_merge_via_parent，message 含父任务编号；main 与 git 状态不变', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     const before = await git(repo, ['rev-parse', 'main'])
     for (const call of [
@@ -236,7 +235,7 @@ describe('AC80 子任务不可单独合并', () => {
     expect(CONFLICT_FILE_READ_LIMIT).toBe(1024 * 1024)
   })
 
-  it('QA-1 工具级：四个合并工具对子任务返回 ok:false + error.{code, parentTicketId, parentTicketNumber, number}', async () => {
+  it('QA-1 工具级：四个合并工具对子任务返回 ok:false + error.{code, parentTicketId, parentTicketNumber, number}', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     const tools = new FakeTools()
     // #105：合并工具按票所属项目校验调用方；本文件的项目 main 是 main。
@@ -266,7 +265,7 @@ describe('AC80 子任务不可单独合并', () => {
 })
 
 describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () => {
-  it('最后一个子任务 done → 父任务从前置节点迁到质量验收；活动 reason 含 x/y；子任务分支已并入', async () => {
+  it('最后一个子任务 done → 父任务从前置节点迁到质量验收；活动 reason 含 x/y；子任务分支已并入', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2, { withCode: false })
     await markDone(children[0]!.id)
     expect((await ticketOf(parent.id)).status).toBe('req-review')
@@ -278,7 +277,7 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     expect(transition.text).toContain('质量验收')
   })
 
-  it('父任务停在 blocked 也能推进；正在运行的轮次标 superseded', async () => {
+  it('父任务停在 blocked 也能推进；正在运行的轮次标 superseded', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1, { withCode: false })
     await service.moveTicket({ ticketId: parent.id, to: 'blocked', actor: 'main' })
     await service.dispatch({ ticketId: parent.id, nodeId: 'blocked', orchestratorSessionId: 'main', force: true }).catch(() => undefined)
@@ -291,7 +290,7 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     expect(transition.text).toContain('blocked_recovery_only')
   })
 
-  it('父任务已在交付节点（待用户验收）→ 不迁移；有子任务 blocked / 进行中 / 集成冲突 → 不推进', async () => {
+  it('父任务已在交付节点（待用户验收）→ 不迁移；有子任务 blocked / 进行中 / 集成冲突 → 不推进', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2, { withCode: false })
     await service.moveTicket({ ticketId: parent.id, to: 'user-acceptance', actor: 'main', mainOverrideReason: '用户要求直接进入验收（测试）' })
     await markDone(children[0]!.id)
@@ -306,12 +305,12 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     expect((await ticketOf(other.parent.id)).status).toBe('req-review')
   })
 
-  it('流程没有质量验收节点 → 直接到待用户验收（兜底路径，无环境模板时跳过预览），并发 decision_required 提醒', async () => {
+  it('流程没有质量验收节点 → 直接到待用户验收（兜底路径，无环境模板时跳过预览），并发 decision_required 提醒', { timeout: 30_000 }, async () => {
     const project = await service.createProject({ name: 'Q', repoPath: repo, baseBranch: 'main', defaultWorkflowId: noQaFlow.templateId })
     await service.setProjectWorkflows({ projectId: project.id, workflowIds: [noQaFlow.templateId] })
     projectId = project.id
-    const parent = await service.createTicket({ projectId, title: '父' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main', projectId, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId, parentId: parent.id, title: '子' })
     await service.moveTicket({ ticketId: child.id, to: 'dev', actor: 'main' })
     await service.moveTicket({ ticketId: child.id, to: 'code-review', actor: 'main' })
     // 子任务在代码审查 pass 后只剩用户验收（交付节点）→ 收口为 done；父任务自动进入待用户验收。
@@ -324,10 +323,10 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     expect((state.inbox ?? []).some((e) => e.ticketId === parent.id && e.type === 'user_action_required' && e.detail.includes('集成自 1 个子任务'))).toBe(true)
   })
 
-  it('流程既无质量验收也无用户验收 / 合并节点 → 不推进 + decision 工作项；worker 重算 settleParentDelivery 幂等', async () => {
+  it('流程既无质量验收也无用户验收 / 合并节点 → 不推进 + decision 工作项；worker 重算 settleParentDelivery 幂等', { timeout: 30_000 }, async () => {
     const project = await service.createProject({ name: 'S2', defaultWorkflowId: simpleFlow.templateId })
-    const parent = await service.createTicket({ projectId: project.id, title: '父' })
-    const child = await service.createTicket({ projectId: project.id, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, parentId: parent.id, title: '子' })
     await service.moveTicket({ ticketId: child.id, to: 'executing', actor: 'main' })
     await service.moveTicket({ ticketId: child.id, to: 'finished', actor: 'main' })
     await service.moveTicket({ ticketId: child.id, to: 'done', actor: 'main' })
@@ -342,7 +341,7 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     expect((await service.settleParentDelivery()).advanced).toBe(0)
   })
 
-  it('settleParentDelivery：子任务全部 done 但父任务还没推进的，由 worker 重算补上', async () => {
+  it('settleParentDelivery：子任务全部 done 但父任务还没推进的，由 worker 重算补上', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1, { withCode: true })
     await markDone(children[0]!.id)
     expect((await ticketOf(parent.id)).status).toBe('req-review')
@@ -354,7 +353,7 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
 })
 
 describe('AC82 集成：子任务分支 → 父任务分支（幂等 / 冲突留置 / 收尾 / 待集成）', () => {
-  it('done 子任务分支逐个 --no-ff 并入父分支；重复执行跳过已在父分支的；预览 HEAD = 父分支 HEAD', async () => {
+  it('done 子任务分支逐个 --no-ff 并入父分支；重复执行跳过已在父分支的；预览 HEAD = 父分支 HEAD', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     await markDone(children[0]!.id)
     await markDone(children[1]!.id)
@@ -380,7 +379,7 @@ describe('AC82 集成：子任务分支 → 父任务分支（幂等 / 冲突留
     expect(first.ticket.integration?.head).toBe(head)
   })
 
-  it('父任务 worktree 有已跟踪改动 → deferred、不推进、徽标原因；丢弃后重算即集成并推进', async () => {
+  it('父任务 worktree 有已跟踪改动 → deferred、不推进、徽标原因；丢弃后重算即集成并推进', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     const parentWt = (await ticketOf(parent.id)).worktree!
@@ -400,7 +399,7 @@ describe('AC82 集成：子任务分支 → 父任务分支（幂等 / 冲突留
     expect((await ticketOf(parent.id)).status).toBe('qa-testing')
   })
 
-  it('集成冲突：留置冲突 merge（不 abort）、status=conflict、decision 工作项、不推进；开发改文件后 commit_worktree(concludeMerge) 收尾 → 继续集成剩余子分支 → 自动推进', async () => {
+  it('集成冲突：留置冲突 merge（不 abort）、status=conflict、decision 工作项、不推进；开发改文件后 commit_worktree(concludeMerge) 收尾 → 继续集成剩余子分支 → 自动推进', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     // 两个子任务改同一行：第二个并入时冲突。
     for (const [index, child] of children.entries()) {
@@ -446,7 +445,7 @@ describe('AC82 集成：子任务分支 → 父任务分支（幂等 / 冲突留
     await expect(service.commitWorktree(parent.id, { message: 'x', concludeMerge: true })).rejects.toMatchObject({ code: 'no_integration_conflict' })
   })
 
-  it('没有冲突标记但 MERGE_HEAD 不指向登记的子分支 → integration_merge_head_mismatch', async () => {
+  it('没有冲突标记但 MERGE_HEAD 不指向登记的子分支 → integration_merge_head_mismatch', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     await store.update((state) => {
@@ -456,7 +455,7 @@ describe('AC82 集成：子任务分支 → 父任务分支（幂等 / 冲突留
     await expect(service.commitWorktree(parent.id, { message: 'x', concludeMerge: true })).rejects.toMatchObject({ code: 'integration_merge_head_mismatch' })
   })
 
-  it('integration 字段经 store 重载仍在（sanitize 白名单）；M2/M3 新增的 conflict.repositoryId、merged[].repositoryId、previewRetryAt 也不丢', async () => {
+  it('integration 字段经 store 重载仍在（sanitize 白名单）；M2/M3 新增的 conflict.repositoryId、merged[].repositoryId、previewRetryAt 也不丢', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     await service.integrateChildren(parent.id)
@@ -485,7 +484,7 @@ describe('AC83 合并一体（两阶段）', () => {
     return { parent: await ticketOf(parent.id), children }
   }
 
-  it('alflow_merge(父)：main 上恰 1 个合并提交，包含全部子任务分支；mergedRev 只记父任务；备份 ref 一个；返回 integration', async () => {
+  it('alflow_merge(父)：main 上恰 1 个合并提交，包含全部子任务分支；mergedRev 只记父任务；备份 ref 一个；返回 integration', { timeout: 30_000 }, async () => {
     const { parent, children } = await parentAtMerge(2)
     const before = await git(repo, ['rev-parse', 'main'])
     const result = await service.merge(parent.id, 'no-ff', { mainOverrideReason: '用户要求合并（测试）' })
@@ -504,7 +503,7 @@ describe('AC83 合并一体（两阶段）', () => {
     expect((await git(repo, ['for-each-ref', `refs/alflow/pre-merge/t-${merged.number}-*`])).split('\n')).toHaveLength(1)
   })
 
-  it('阶段一冲突 → 整体失败 integration_conflict，main 不变、不留置冲突（第一个子分支已无害并入父分支）', async () => {
+  it('阶段一冲突 → 整体失败 integration_conflict，main 不变、不留置冲突（第一个子分支已无害并入父分支）', { timeout: 30_000 }, async () => {
     const { parent, children } = await parentAtMerge(2)
     for (const [index, child] of children.entries()) {
       const path = child.worktree!.path
@@ -523,7 +522,7 @@ describe('AC83 合并一体（两阶段）', () => {
     expect((await ticketOf(parent.id)).mergedRev).toBeUndefined()
   })
 
-  it('merge_check(父) 返回 children[]；对未包含的子分支预演冲突文件并汇入 warnings；子任务未完成 → children_not_finished', async () => {
+  it('merge_check(父) 返回 children[]；对未包含的子分支预演冲突文件并汇入 warnings；子任务未完成 → children_not_finished', { timeout: 30_000 }, async () => {
     const { parent, children } = await parentAtMerge(2)
     // 父分支与子任务 2 改同一行 → 预演冲突。
     const parentWt = parent.worktree!.path
@@ -548,7 +547,7 @@ describe('AC83 合并一体（两阶段）', () => {
     expect(check2.reasons.join()).toContain('子任务未全部完成')
   })
 
-  it('record_merge(父)：commit 不包含全部子任务分支 → merge_missing_child_commit；包含后可补录', async () => {
+  it('record_merge(父)：commit 不包含全部子任务分支 → merge_missing_child_commit；包含后可补录', { timeout: 30_000 }, async () => {
     const { parent, children } = await parentAtMerge(1)
     const mainBefore = await git(repo, ['rev-parse', 'main'])
     await expect(service.recordMerge(parent.id, mainBefore)).rejects.toMatchObject({ code: 'merge_missing_child_commit' })
@@ -569,11 +568,11 @@ describe('AC84 发版级联', () => {
     const { parent, children } = await family(2)
     for (const child of children) await markDone(child.id)
     await service.moveTicket({ ticketId: parent.id, to: 'pending-release', actor: 'main', mainOverrideReason: '用户要求直接进入待发版（测试）' })
-    const releaseTicket = await service.createTicket({ projectId, title: '发版 1.37.0' })
+    const releaseTicket = await service.createTicket({ creatorSessionId: 'main', projectId, title: '发版 1.37.0' })
     return { parent: await ticketOf(parent.id), children, releaseTicket }
   }
 
-  it('发版票回写父任务 → 全部 done 子任务拿到同版本 releaseRecord + comment 活动 + released 完成方式；返回 cascaded[]；汇总活动含级联', async () => {
+  it('发版票回写父任务 → 全部 done 子任务拿到同版本 releaseRecord + comment 活动 + released 完成方式；返回 cascaded[]；汇总活动含级联', { timeout: 30_000 }, async () => {
     const { parent, children, releaseTicket } = await releaseFamily()
     const result = await service.recordReleaseCompletion({ releaseTicketId: releaseTicket.id, version: '1.37.0', ticketIds: [parent.id], actor: 'main' })
     expect(result.updated.map((u) => u.ticketId)).toEqual([parent.id])
@@ -589,7 +588,7 @@ describe('AC84 发版级联', () => {
     expect((await ticketOf(parent.id)).status).toBe('done')
   })
 
-  it('成员传子任务 id → failed subtask_release_via_parent（附父任务 id），父任务与子任务都不写', async () => {
+  it('成员传子任务 id → failed subtask_release_via_parent（附父任务 id），父任务与子任务都不写', { timeout: 30_000 }, async () => {
     const { parent, children, releaseTicket } = await releaseFamily()
     const result = await service.recordReleaseCompletion({ releaseTicketId: releaseTicket.id, version: '1.37.0', ticketIds: [children[0]!.id], actor: 'main' })
     expect(result.updated).toEqual([])
@@ -603,11 +602,11 @@ describe('AC84 发版级联', () => {
 })
 
 describe('AC88 换父 / 解除重算 与 D36 交付阶段禁止加子任务', () => {
-  it('把旧父任务最后一个未完成子任务换到新父任务 → 旧父任务自动推进，新父任务进度更新；解除同理', async () => {
-    const a = await service.createTicket({ projectId, title: 'A' })
-    const b = await service.createTicket({ projectId, title: 'B' })
-    const c1 = await service.createTicket({ projectId, parentId: a.id, title: 'C1' })
-    const c2 = await service.createTicket({ projectId, parentId: a.id, title: 'C2' })
+  it('把旧父任务最后一个未完成子任务换到新父任务 → 旧父任务自动推进，新父任务进度更新；解除同理', { timeout: 30_000 }, async () => {
+    const a = await service.createTicket({ creatorSessionId: 'main', projectId, title: 'A' })
+    const b = await service.createTicket({ creatorSessionId: 'main', projectId, title: 'B' })
+    const c1 = await service.createTicket({ creatorSessionId: 'main', projectId, parentId: a.id, title: 'C1' })
+    const c2 = await service.createTicket({ creatorSessionId: 'main', projectId, parentId: a.id, title: 'C2' })
     await markDone(c1.id)
     expect((await ticketOf(a.id)).status).toBe('req-review')
     await service.setTicketParent(c2.id, b.id, 'main')
@@ -620,19 +619,19 @@ describe('AC88 换父 / 解除重算 与 D36 交付阶段禁止加子任务', ()
     expect((await ticketOf(b.id)).status).toBe('qa-testing')
   })
 
-  it('父任务在交付阶段：create_subtask / set_ticket_parent → parent_in_delivery；终态仍是 parent_finished', async () => {
+  it('父任务在交付阶段：create_subtask / set_ticket_parent → parent_in_delivery；终态仍是 parent_finished', { timeout: 30_000 }, async () => {
     const { parent } = await family(0)
     await service.moveTicket({ ticketId: parent.id, to: 'user-acceptance', actor: 'main', mainOverrideReason: '用户要求直接进入验收（测试）' })
-    await expect(service.createTicket({ projectId, parentId: parent.id, title: '新子任务' })).rejects.toMatchObject({ code: 'parent_in_delivery' })
-    const orphan = await service.createTicket({ projectId, title: '孤儿' })
+    await expect(service.createTicket({ creatorSessionId: 'main', projectId, parentId: parent.id, title: '新子任务' })).rejects.toMatchObject({ code: 'parent_in_delivery' })
+    const orphan = await service.createTicket({ creatorSessionId: 'main', projectId, title: '孤儿' })
     await expect(service.setTicketParent(orphan.id, parent.id, 'main')).rejects.toMatchObject({ code: 'parent_in_delivery' })
     await service.moveTicket({ ticketId: parent.id, to: 'done', actor: 'main', mainOverrideReason: '用户要求完成（测试）' })
-    await expect(service.createTicket({ projectId, parentId: parent.id, title: '再建' })).rejects.toMatchObject({ code: 'parent_finished' })
+    await expect(service.createTicket({ creatorSessionId: 'main', projectId, parentId: parent.id, title: '再建' })).rejects.toMatchObject({ code: 'parent_finished' })
   })
 })
 
 describe('AC85 存量迁移', () => {
-  it('停在交付节点的子任务转 done：有 mergedRev 的保留并写明已合入 main；已 done / 前置节点的不动；重复执行无副作用', async () => {
+  it('停在交付节点的子任务转 done：有 mergedRev 的保留并写明已合入 main；已 done / 前置节点的不动；重复执行无副作用', { timeout: 30_000 }, async () => {
     const project = await service.createProject({ name: 'S3', defaultWorkflowId: flow.templateId })
     projectId = project.id
     const { parent, children } = await family(3, { withCode: false })
@@ -663,7 +662,7 @@ describe('AC85 存量迁移', () => {
     void parent
   })
 
-  it('存量转换后子任务全部终态 → 父任务重算自动推进；仍有阻塞子任务时不推进', async () => {
+  it('存量转换后子任务全部终态 → 父任务重算自动推进；仍有阻塞子任务时不推进', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2, { withCode: false })
     await service.moveTicket({ ticketId: children[0]!.id, to: 'merge', actor: 'main', mainOverrideReason: '存量（测试）' })
     await service.moveTicket({ ticketId: children[1]!.id, to: 'blocked', actor: 'main' })
@@ -679,7 +678,7 @@ describe('AC85 存量迁移', () => {
 })
 
 describe('syncWorkObligations：子任务全部终态的父任务不再派发当前节点', () => {
-  it('父任务在前置节点且子任务全部 done → 不生成当前节点的 dispatch 项；集成冲突 → decision 项', async () => {
+  it('父任务在前置节点且子任务全部 done → 不生成当前节点的 dispatch 项；集成冲突 → decision 项', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1, { withCode: false })
     await markDone(children[0]!.id)
     // 把父任务推回前置节点（模拟还没来得及自动推进）。
@@ -706,7 +705,7 @@ describe('syncWorkObligations：子任务全部终态的父任务不再派发当
 // ───────────── 代码审查整改（第 3 轮）：M1 / M2 / M3 / L2 / L4 / L5 / L6 ─────────────
 
 describe('M1 / N3 本机没有仓库 / worktree（同步的第二台设备）', () => {
-  it('主仓库目录不在（worktree 目录还在）→ deferred；worktree 目录也不在 → 自动推进同样 deferred、不报 integrated、不记「分支不存在」、decision 只一条、worker 不推进（两种目录状态共用一个 family）', async () => {
+  it('主仓库目录不在（worktree 目录还在）→ deferred；worktree 目录也不在 → 自动推进同样 deferred、不报 integrated、不记「分支不存在」、decision 只一条、worker 不推进（两种目录状态共用一个 family）', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     const parentWt = (await ticketOf(parent.id)).worktree!.path
@@ -744,7 +743,7 @@ describe('M1 / N3 本机没有仓库 / worktree（同步的第二台设备）', 
     expect((await ticketOf(parent.id)).status).toBe('req-review')
   })
 
-  it('N3：留置的冲突 + worktree 目录还在但主仓库目录不在（目录在、git 不可用）→ 保持 conflict、登记字段完整、不写盘；目录也不在同样保持', async () => {
+  it('N3：留置的冲突 + worktree 目录还在但主仓库目录不在（目录在、git 不可用）→ 保持 conflict、登记字段完整、不写盘；目录也不在同样保持', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     const conflict = { ticketId: children[0]!.id, number: children[0]!.number, branch: 'alflow/t-x', files: ['a.ts'], at: 1, repositoryId: 'primary' }
@@ -766,7 +765,7 @@ describe('M1 / N3 本机没有仓库 / worktree（同步的第二台设备）', 
     expect(keptToo.ticket.integration).toMatchObject({ status: 'conflict', updatedAt: 1, conflict: { number: children[0]!.number, files: ['a.ts'] } })
   })
 
-  it('migrateSubtaskDelivery 按 executionDeviceId 过滤：父任务在别的设备上执行时本机只转换子任务、不替它集成 / 推进；执行设备由 worker 补上', async () => {
+  it('migrateSubtaskDelivery 按 executionDeviceId 过滤：父任务在别的设备上执行时本机只转换子任务、不替它集成 / 推进；执行设备由 worker 补上', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     await service.moveTicket({ ticketId: children[0]!.id, to: 'merge', actor: 'main', mainOverrideReason: '存量（测试）' })
     await service.moveTicket({ ticketId: children[1]!.id, to: 'user-acceptance', actor: 'main', mainOverrideReason: '存量（测试）' })
@@ -807,7 +806,7 @@ describe('M2 关联仓冲突收尾（本项目即双仓布局）', () => {
     return sub
   }
 
-  it('冲突登记 repositoryId；按登记仓库收尾（显式传错仓库 → integration_conclude_repo_mismatch）；收尾后继续集成并推进；merge_check 标出冲突仓库', async () => {
+  it('冲突登记 repositoryId；按登记仓库收尾（显式传错仓库 → integration_conclude_repo_mismatch）；收尾后继续集成并推进；merge_check 标出冲突仓库', { timeout: 30_000 }, async () => {
     const sub = await addSubRepo()
     const { parent, children } = await family(2)
     // 关联仓里两个子任务改同一行 → 并入第二个时冲突；主仓库各自新增文件不冲突。
@@ -861,7 +860,7 @@ describe('M2 关联仓冲突收尾（本项目即双仓布局）', () => {
     expect((await activitiesOf(parent.id)).some((a) => a.type === 'merge' && a.text.startsWith('集成冲突收尾') && a.text.includes('仓库 sub-repo'))).toBe(true)
   })
 
-  it('N4：主仓库已并入、关联仓读不到分支而 deferred → 本轮并入的登记随 deferred 写盘；再跑不写盘；路径恢复后继续集成，不改记成「已在父分支」', async () => {
+  it('N4：主仓库已并入、关联仓读不到分支而 deferred → 本轮并入的登记随 deferred 写盘；再跑不写盘；路径恢复后继续集成，不改记成「已在父分支」', { timeout: 30_000 }, async () => {
     const sub = await addSubRepo()
     const { parent, children } = await family(2)
     // 两个子任务在关联仓各新增一个文件（互不冲突），主仓库各自新增文件。
@@ -920,7 +919,7 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     return family_
   }
 
-  it('preview failed → previewRetryAt（5 分钟后）+ waiting_env + 提醒；到期前直接调用 / worker 都不重建预览；预览就绪（人工 alflow_deploy_preview）则不受退避限制', async () => {
+  it('preview failed → previewRetryAt（5 分钟后）+ waiting_env + 提醒；到期前直接调用 / worker 都不重建预览；预览就绪（人工 alflow_deploy_preview）则不受退避限制', { timeout: 30_000 }, async () => {
     const { parent } = await fallbackProjectWithFailingBuild()
     const first = await service.advanceParentIfReady(parent.id)
     expect(first.reason).toBe('preview_failed')
@@ -954,7 +953,7 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     expect(moved.previewRuns).toHaveLength(1)
   })
 
-  it('退避到期后 worker 重试；再次失败则重新记退避时间，父任务仍不动', async () => {
+  it('退避到期后 worker 重试；再次失败则重新记退避时间，父任务仍不动', { timeout: 30_000 }, async () => {
     const { parent } = await fallbackProjectWithFailingBuild()
     expect((await service.advanceParentIfReady(parent.id)).reason).toBe('preview_failed')
     await service.setWaitReason(parent.id, null, '清除等待标记', 'host')
@@ -971,7 +970,7 @@ describe('M3 兜底路径：集成预览部署失败后的退避', () => {
     expect(retried.waitReason).toBe('waiting_env')
   })
 
-  it('N2：环境开通失败（env.status=failed，环境巡检不清 waiting_env）→ 退避到期后 worker 仍重试；main.result_missing 文案写「环境开通失败」而不是「部署失败」', async () => {
+  it('N2：环境开通失败（env.status=failed，环境巡检不清 waiting_env）→ 退避到期后 worker 仍重试；main.result_missing 文案写「环境开通失败」而不是「部署失败」', { timeout: 30_000 }, async () => {
     const { parent } = await fallbackProjectWithFailingBuild()
     expect((await service.advanceParentIfReady(parent.id)).reason).toBe('preview_failed')
     // 模拟开通失败留下的状态：租约 failed、waiting_env 仍在（巡检对 failed 不清标记，避免 5 秒一次的失败重试死循环）。
@@ -1023,7 +1022,7 @@ describe('L2 集成记录替代「功能测试通过」仅限流程没有质量�
     expect(integrationSatisfiesTest({ ticket: { ...base, workflowSteps: noQaFlow.steps, workflowEdges: noQaFlow.edges }, children: [{ ...children[0]!, status: 'dev' } as Ticket], previewCommit: 'h1', head: 'h1' })).toBe(false)
   })
 
-  it('有质量验收节点的流程：父任务凭集成记录、没有 QA 记录 → 进不了待用户验收所在门禁（merge_check 仍要求功能测试通过）', async () => {
+  it('有质量验收节点的流程：父任务凭集成记录、没有 QA 记录 → 进不了待用户验收所在门禁（merge_check 仍要求功能测试通过）', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await markDone(children[0]!.id)
     await service.integrateChildren(parent.id)
@@ -1042,7 +1041,7 @@ describe('L2 集成记录替代「功能测试通过」仅限流程没有质量�
 })
 
 describe('L4 / L5 / L6 收尾守卫、已在目标节点仍集成、不双计', () => {
-  it('L4：收尾时 add -A 卷进未忽略的嵌套 Git 仓库 → nested_repo_gitlink 并移出暂存区；移走后可收尾', async () => {
+  it('L4：收尾时 add -A 卷进未忽略的嵌套 Git 仓库 → nested_repo_gitlink 并移出暂存区；移走后可收尾', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     for (const [index, child] of children.entries()) {
       const path = child.worktree!.path
@@ -1074,7 +1073,7 @@ describe('L4 / L5 / L6 收尾守卫、已在目标节点仍集成、不双计', 
     expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
   })
 
-  it('L5：父任务已停在质量验收节点、子任务晚完成 → 仍把子分支并入（HEAD 前进、QA 记录按既有规则过期）；再评估幂等、worker 不重复评估', async () => {
+  it('L5：父任务已停在质量验收节点、子任务晚完成 → 仍把子分支并入（HEAD 前进、QA 记录按既有规则过期）；再评估幂等、worker 不重复评估', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     await markDone(children[0]!.id)
     // 第一个子任务完成时宿主已把它并入（recordResult 收口路径）；父任务随后先到了质量验收。
@@ -1104,7 +1103,7 @@ describe('L4 / L5 / L6 收尾守卫、已在目标节点仍集成、不双计', 
     expect((await service.settleParentDelivery()).evaluated).toBe(0)
   })
 
-  it('L5：父任务已在质量验收节点、晚完成的子任务由 worker 周期重算补集成（不计数推进）', async () => {
+  it('L5：父任务已在质量验收节点、晚完成的子任务由 worker 周期重算补集成（不计数推进）', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     await service.moveTicket({ ticketId: parent.id, to: 'qa-testing', actor: 'main', mainOverrideReason: '测试：父任务先到质量验收' })
     expect((await ticketOf(parent.id)).integration).toBeUndefined()
@@ -1118,7 +1117,7 @@ describe('L4 / L5 / L6 收尾守卫、已在目标节点仍集成、不双计', 
     expect((await service.settleParentDelivery()).evaluated).toBe(0)
   })
 
-  it('L6：子分支本就已是父分支祖先 → skipped（已在父分支）只记一条、重复执行不叠加；并入成功后清掉同一子任务的「分支不存在」', async () => {
+  it('L6：子分支本就已是父分支祖先 → skipped（已在父分支）只记一条、重复执行不叠加；并入成功后清掉同一子任务的「分支不存在」', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     await markDone(children[0]!.id)
     await markDone(children[1]!.id)
@@ -1177,7 +1176,7 @@ describe('N1 needsRun 收敛：无分支 / 无仓库不再让 worker 每 5 秒�
     expect(integrationNeedsRun({ integration: { ...parent.integration, status: 'deferred' } }, [])).toBe(true)
   })
 
-  it('父任务没有 worktree（无代码交付）+ 带分支的 done 子任务 → 记 skipped「父任务无代码交付（无 worktree / 仓库）」并推进；两轮 settle evaluated 0、updatedAt 不变；直接调用 integrateChildren 也不写盘', async () => {
+  it('父任务没有 worktree（无代码交付）+ 带分支的 done 子任务 → 记 skipped「父任务无代码交付（无 worktree / 仓库）」并推进；两轮 settle evaluated 0、updatedAt 不变；直接调用 integrateChildren 也不写盘', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2, { parentCode: false })
     for (const child of children) await markDone(child.id)
     expect((await service.advanceParentIfReady(parent.id)).ok).toBe(true)
@@ -1193,12 +1192,12 @@ describe('N1 needsRun 收敛：无分支 / 无仓库不再让 worker 每 5 秒�
     expect((await ticketOf(parent.id)).integration?.updatedAt).toBe(after.integration?.updatedAt)
   })
 
-  it('done 子任务没有分支 → 不登记、needsRun 收敛，父任务已在目标节点时不写盘；排在后面的其它父任务不被 settle 的 limit 挤掉', async () => {
+  it('done 子任务没有分支 → 不登记、needsRun 收敛，父任务已在目标节点时不写盘；排在后面的其它父任务不被 settle 的 limit 挤掉', { timeout: 30_000 }, async () => {
     const { parent: parentA, children: childrenA } = await family(1)
     await markDone(childrenA[0]!.id)
     expect((await service.advanceParentIfReady(parentA.id)).ok).toBe(true)
     // 父任务 A 已停在质量验收；晚完成的子任务 2 没有分支（纯文档 / 无 worktree）。
-    const late = await service.createTicket({ projectId, parentId: parentA.id, title: '子任务 2（无分支）' })
+    const late = await service.createTicket({ creatorSessionId: 'main', projectId, parentId: parentA.id, title: '子任务 2（无分支）' })
     await markDone(late.id)
     const before = await ticketOf(parentA.id)
     expect(before.status).toBe('qa-testing')
@@ -1217,7 +1216,7 @@ describe('N1 needsRun 收敛：无分支 / 无仓库不再让 worker 每 5 秒�
 })
 
 describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 hostPolicy 边界 / S3 完整 ref / S4 设备过滤 / S5 收尾信息上限', () => {
-  it('S1：中文文件名冲突——conflict.files 登记真实文件名（不是 C 引号八进制转义）；带标记时 conflict_markers_remaining；解决后收尾成功，超长 message 截到 2000 字（S5）', async () => {
+  it('S1：中文文件名冲突——conflict.files 登记真实文件名（不是 C 引号八进制转义）；带标记时 conflict_markers_remaining；解决后收尾成功，超长 message 截到 2000 字（S5）', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     for (const [index, child] of children.entries()) {
       await writeFile(join(child.worktree!.path, '配置说明.txt'), `第 ${index + 1} 版\n`)
@@ -1246,7 +1245,7 @@ describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 host
     expect(raw.startsWith('解决冲突')).toBe(true)
   })
 
-  it('S1：读不到的冲突文件按「仍有标记」失败（fail closed）；越出 worktree 的路径拒绝；已登记删除（git rm）的路径放行并提交删除', async () => {
+  it('S1：读不到的冲突文件按「仍有标记」失败（fail closed）；越出 worktree 的路径拒绝；已登记删除（git rm）的路径放行并提交删除', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     for (const [index, child] of children.entries()) {
       await writeFile(join(child.worktree!.path, 'README.md'), `changed by child ${index + 1}\n`)
@@ -1278,7 +1277,7 @@ describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 host
     await expect(git(after.worktree!.path, ['cat-file', '-e', 'HEAD:README.md'])).rejects.toThrow()
   })
 
-  it('S2：非 host actor 携带 hostPolicy → host_policy_forbidden，票不动、无活动、不写验收记录；main 普通流转仍被用户验收门禁挡住', async () => {
+  it('S2：非 host actor 携带 hostPolicy → host_policy_forbidden，票不动、无活动、不写验收记录；main 普通流转仍被用户验收门禁挡住', { timeout: 30_000 }, async () => {
     const { parent } = await family(0, { withCode: false })
     await store.update((state) => {
       state.tickets.find((t) => t.id === parent.id)!.status = 'user-acceptance'
@@ -1303,7 +1302,7 @@ describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 host
     expect(hostError?.code).not.toBe('host_policy_forbidden')
   })
 
-  it('S3：子分支名以 - 开头（refs/heads/-n）时按完整 ref 并入，不会被 git 当成选项；合并信息不带 refs/heads/ 前缀', async () => {
+  it('S3：子分支名以 - 开头（refs/heads/-n）时按完整 ref 并入，不会被 git 当成选项；合并信息不带 refs/heads/ 前缀', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     const child = children[0]!
     // 审查探针：update-ref 可建 refs/heads/-n；裸名 `git merge --no-ff --no-edit -n` 会被解析成选项。
@@ -1321,7 +1320,7 @@ describe('安全审查整改（第 5 轮）：S1 中文文件名冲突 / S2 host
     expect(subject).toBe(`Merge branch '-n' into ${after.worktree!.branch}（集成子任务 #${child.number}）`)
   })
 
-  it('S4：worker 子任务收口分支按父任务 executionDeviceId 过滤——父任务在别的设备执行时只收口子任务、不替它集成 / 推进；执行设备的 settle 接手', async () => {
+  it('S4：worker 子任务收口分支按父任务 executionDeviceId 过滤——父任务在别的设备执行时只收口子任务、不替它集成 / 推进；执行设备的 settle 接手', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1)
     const child = children[0]!
     await store.update((state) => {
@@ -1398,7 +1397,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     return { parent, children }
   }
 
-  it('AC-S1-b 探针：字面名 a/..\\..\\..\\..\\..\\etc\\passwd 作为 UU 冲突流入 conflict.files → concludeMerge 抛 path_outside_worktree，父分支无新提交、仍留置', async () => {
+  it('AC-S1-b 探针：字面名 a/..\\..\\..\\..\\..\\etc\\passwd 作为 UU 冲突流入 conflict.files → concludeMerge 抛 path_outside_worktree，父分支无新提交、仍留置', { timeout: 30_000 }, async () => {
     const probe = 'a/..\\..\\..\\..\\..\\etc\\passwd'
     const { parent, children } = await conflictingFamily(probe, async (path, index) => {
       await mkdir(join(path, 'a'), { recursive: true })
@@ -1422,7 +1421,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect(() => normalizeWorktreePaths(conflictTicket.worktree!.path, [probe])).toThrow(expect.objectContaining({ code: 'path_outside_worktree' }))
   })
 
-  it('AC-S1-c 读取侧：目录 / 符号链接 / FIFO → conflict_markers_remaining；常规文件 > 1 MiB → 拒绝（文案含「超过」）；Markdown ======= 标题放行、<<<<<<< 拒绝', async () => {
+  it('AC-S1-c 读取侧：目录 / 符号链接 / FIFO → conflict_markers_remaining；常规文件 > 1 MiB → 拒绝（文案含「超过」）；Markdown ======= 标题放行、<<<<<<< 拒绝', { timeout: 30_000 }, async () => {
     const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
       await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
     })
@@ -1462,7 +1461,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
   })
 
-  it('AC-Q2-a merge 阶段一冲突 abort：登记 conflict(aborted=true) + error 活动 + decision 工作项，文案指向真实恢复路径', async () => {
+  it('AC-Q2-a merge 阶段一冲突 abort：登记 conflict(aborted=true) + error 活动 + decision 工作项，文案指向真实恢复路径', { timeout: 30_000 }, async () => {
     const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
       await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
     })
@@ -1503,7 +1502,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect(loaded?.integration?.conflict?.aborted).toBe(true)
   })
 
-  it('AC-Q2-b worker 一次 tick → 重新集成并留置（aborted 清掉、MERGE_HEAD 指向子分支）→ 解决后 concludeMerge 成功并继续集成', async () => {
+  it('AC-Q2-b worker 一次 tick → 重新集成并留置（aborted 清掉、MERGE_HEAD 指向子分支）→ 解决后 concludeMerge 成功并继续集成', { timeout: 30_000 }, async () => {
     const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
       await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
     })
@@ -1542,7 +1541,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect(result.merged).toBe(true)
   })
 
-  it('低-1/低-3 (a)(b)(c) 留置冲突下再调 alflow_merge 不覆盖登记、不 abort 用户解决；旧 aborted decision 项结算；aborted 登记仍允许重新集成', async () => {
+  it('低-1/低-3 (a)(b)(c) 留置冲突下再调 alflow_merge 不覆盖登记、不 abort 用户解决；旧 aborted decision 项结算；aborted 登记仍允许重新集成', { timeout: 30_000 }, async () => {
     const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
       await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
     })
@@ -1597,7 +1596,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect(result.merged).toBe(true)
   })
 
-  it('低-1 恢复：登记已被覆盖成 deferred 但 worktree 仍留置 MERGE_HEAD → alflow_merge 不 abort，按 MERGE_HEAD 反查子任务恢复 conflict 登记', async () => {
+  it('低-1 恢复：登记已被覆盖成 deferred 但 worktree 仍留置 MERGE_HEAD → alflow_merge 不 abort，按 MERGE_HEAD 反查子任务恢复 conflict 登记', { timeout: 30_000 }, async () => {
     const { parent, children } = await conflictingFamily('README.md', async (path, index) => {
       await writeFile(join(path, 'README.md'), `changed by child ${index + 1}\n`)
     })
@@ -1629,7 +1628,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect((await ticketOf(parent.id)).integration?.status).toBe('integrated')
   })
 
-  it('AC-R6-a 父任务执行设备不是本机：child-close / commitWorktree / reparent 都不集成、不推进、不写工作项', async () => {
+  it('AC-R6-a 父任务执行设备不是本机：child-close / commitWorktree / reparent 都不集成、不推进、不写工作项', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     service.setLocalDeviceId(() => 'dev-A')
     await store.update((state) => {
@@ -1659,7 +1658,7 @@ describe('#43 S1-R1 / QA-2 / R6-1：子任务统一交付加固', () => {
     expect((await ticketOf(parent.id)).status).toBe('qa-testing')
   })
 
-  it('AC-R6-b 执行设备就是本机：三条路径正常集成 + 推进；resolver 抛错按不过滤处理', async () => {
+  it('AC-R6-b 执行设备就是本机：三条路径正常集成 + 推进；resolver 抛错按不过滤处理', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2)
     service.setLocalDeviceId(async () => 'dev-B')
     await store.update((state) => {

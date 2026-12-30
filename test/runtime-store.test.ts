@@ -153,6 +153,67 @@ describe('RuntimeStore', () => {
     expect((await store.read()).runs['child:t1:qa:2:child-new']).toMatchObject({ phase: 'interrupted' })
   })
 
+  it('heartbeat only renews active/recovering Runs and does not rewrite the ledger when nothing is running', async () => {
+    const dir = await root()
+    const store = new RuntimeStore(dir)
+    const active = await store.ensureRun({ kind: 'main', ticketId: 't-active', sessionId: 's-active', now: 100 })
+    const closed = await store.ensureRun({ kind: 'main', ticketId: 't-closed', sessionId: 's-closed', now: 100 })
+    await store.claim(active.id, 'plugin-a', 200, 10)
+    await store.checkpoint('s-active', { turnOpen: true, lastEventType: 'step/start' }, 201)
+    await store.claim(closed.id, 'plugin-a', 200, 10)
+    await store.checkpoint('s-closed', { turnOpen: false, lastEventType: 'turn/end' }, 201)
+    const before = await store.read()
+    const closedLease = before.runs[closed.id]!.owner!.leaseUntil
+
+    expect(await store.heartbeat('plugin-a', 1_000)).toBe(1)
+    const after = await store.read()
+    expect(after.runs[active.id]!.owner!.leaseUntil).toBeGreaterThan(closedLease)
+    expect(after.runs[closed.id]!.owner!.leaseUntil).toBe(closedLease)
+    expect(after.revision).toBe(before.revision + 1)
+
+    // No active/recovering Run owned by this instance: return 0 without an atomic rewrite.
+    await store.setRunPhase(active.id, 'completed', 1_001, { completed: true })
+    const revisionBeforeIdle = (await store.read()).revision
+    expect(await store.heartbeat('plugin-a', 1_010)).toBe(0)
+    expect((await store.read()).revision).toBe(revisionBeforeIdle)
+  })
+
+  it('keeps only the current main Run active when several legacy Runs share one session', async () => {
+    const dir = await root()
+    const store = new RuntimeStore(dir)
+    const old = await store.ensureRun({ kind: 'main', ticketId: 't-old', sessionId: 'shared', now: 100 })
+    const current = await store.ensureRun({ kind: 'main', ticketId: 't-new', sessionId: 'shared', now: 200 })
+    await store.claim(old.id, 'old-plugin', 210, 10)
+    await store.claim(current.id, 'old-plugin', 220, 10)
+
+    await store.checkpoint('shared', { turnOpen: true, lastEventType: 'step/start', turn: 2 }, 300)
+    let state = await store.read()
+    expect(state.runs[current.id]).toMatchObject({ phase: 'active', checkpoint: { turnOpen: true, turn: 2 } })
+    expect(state.runs[old.id]!.checkpoint.turn).not.toBe(2)
+
+    await store.checkpoint('shared', { turnOpen: false, lastEventType: 'turn/end', turn: 2 }, 400)
+    state = await store.read()
+    expect(state.runs[current.id]).toMatchObject({ phase: 'interrupted', checkpoint: { turnOpen: false } })
+  })
+
+  it('prune is a no-op without expired terminal data and removes only terminal records past retention', async () => {
+    const dir = await root()
+    const store = new RuntimeStore(dir)
+    const dayMs = 24 * 60 * 60_000
+    const old = await store.ensureRun({ kind: 'child', ticketId: 't-old', nodeId: 'dev', round: 1, sessionId: 'child-old', now: 1 })
+    const recent = await store.ensureRun({ kind: 'child', ticketId: 't-recent', nodeId: 'dev', round: 1, sessionId: 'child-recent', now: 2 })
+    await store.setRunPhase(old.id, 'completed', 10, { completed: true })
+    await store.setRunPhase(recent.id, 'completed', 10 + 20 * dayMs, { completed: true })
+    const before = (await store.read()).revision
+    await store.prune(20 + dayMs)
+    expect((await store.read()).revision).toBe(before)
+    await store.prune(10 + 30 * dayMs + 1)
+    const pruned = await store.read()
+    expect(pruned.runs[old.id]).toBeUndefined()
+    expect(pruned.runs[recent.id]).toBeDefined()
+    expect(pruned.revision).toBe(before + 1)
+  })
+
   it('fails closed when the durable state file is corrupt', async () => {
     const dir = await root()
     const path = runtimeStorePath(dir)

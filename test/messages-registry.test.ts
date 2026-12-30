@@ -13,11 +13,11 @@ import {
 } from '../src/domain/messages'
 
 describe('#130 注册表完整性', () => {
-  it('覆盖附录 A 的 34 个条目（user 11 含 local 1、main 11 含 dsh 2、log 12）', () => {
+  it('#142 注册表去掉 main_changed / lease 条目后的条目数（user 10、main 9 含 dsh 2、log 10、local 1；R-8 新增 user.owner_rebound）', () => {
     const counts = { user: 0, main: 0, log: 0, local: 0, dsh: 0 }
     for (const e of MESSAGE_REGISTRY_LIST) counts[e.recipient] += 1
-    expect(counts).toEqual({ user: 10, main: 9, log: 12, local: 1, dsh: 2 })
-    expect(MESSAGE_TYPES).toHaveLength(34)
+    expect(counts).toEqual({ user: 10, main: 9, log: 10, local: 1, dsh: 2 })
+    expect(MESSAGE_TYPES).toHaveLength(32)
     expect(registryIntegrityErrors()).toEqual([])
   })
 
@@ -125,7 +125,7 @@ describe('#130 legacy 分类（附录 B）', () => {
     expect(classifyLegacyInbox({ ...base, type: 'env_ready' })).toMatchObject({ messageType: 'log.env_ready', recipient: 'log' })
     expect(classifyLegacyInbox({ ...base, type: 'env_failed' })).toMatchObject({ messageType: 'main.env_failed', recipient: 'main', status: 'pending' })
     expect(classifyLegacyInbox({ ...base, type: 'disk_usage' })).toMatchObject({ messageType: 'main.disk_usage', recipient: 'main' })
-    expect(classifyLegacyInbox({ ...base, type: 'main_changed' })).toMatchObject({ messageType: 'log.main_changed', recipient: 'log' })
+    expect(classifyLegacyInbox({ ...base, type: 'main_changed' })).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log' })
     expect(classifyLegacyInbox({ ...base, type: 'task_stuck', degradedFrom: 'main_changed' })).toMatchObject({
       messageType: 'log.unknown_legacy', recipient: 'log', degradedFrom: 'main_changed',
     })

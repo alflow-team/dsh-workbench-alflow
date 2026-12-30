@@ -39,7 +39,7 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-msg' })
   projectId = project.id
-  ticketId = (await service.createTicket({ projectId, title: '发留言' })).id
+  ticketId = (await service.createTicket({ creatorSessionId: 'proj-main', projectId, title: '发留言' })).id
   // #130：review/feedback 只有 main 能直接给用户；节点/匿名调用落 main 队列。
   await service.bindSession(ticketId, 'main-s', { hostAuthorized: true })
 })
@@ -243,7 +243,8 @@ describe('事实键幂等、合并更新与上限', () => {
     const host = (await rawInbox()).find((e) => e.messageType === 'log.auto_resume')!
     expect(host).toBeDefined()
     expect(host).toMatchObject({ recipient: 'log', status: 'resolved' })
-    expect(await service.listInbox({ recipient: 'log', scope: 'all' })).toEqual([expect.objectContaining({ messageType: 'log.auto_resume' })])
+    expect((await service.listInbox({ recipient: 'log', scope: 'all' })).filter((e) => e.messageType === 'log.auto_resume'))
+      .toEqual([expect.objectContaining({ messageType: 'log.auto_resume' })])
 
     // 用与 host 留言完全相同的标题 / 正文由 main 发 review：不复用 log 事实，也不占用户额度。
     const third = await notify({ title: host.title!, message: host.detail })
@@ -269,8 +270,10 @@ describe('事实键幂等、合并更新与上限', () => {
     const main = await notify({ title: '主线', message: 'b' })
     expect(main.inbox).toMatchObject({ actor: 'main', messageType: 'user.review', recipient: 'user' })
 
-    await service.setMainSession(projectId, 'proj-main', { hostAuthorized: true })
-    expect((await notify({ title: '项目主线', message: 'c' }, 'proj-main')).inbox).toMatchObject({ actor: 'main', messageType: 'user.review' })
+    // #142：改绑 / 换 owner 后旧创建者不是 owner，只能发给当前 owner（落 main 队列，不直接打扰用户）。
+    expect((await notify({ title: '旧创建者', message: 'c' }, 'proj-main')).inbox).toMatchObject({
+      actor: 'agent', messageType: 'main.child_question', recipient: 'main',
+    })
 
     await service.recordNodeSession(ticketId, 'dev', { agentName: 'dev-agent', sessionId: 'child-1', round: 1 })
     expect((await notify({ title: '本节点', message: 'd' }, 'child-1')).inbox).toMatchObject({

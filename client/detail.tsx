@@ -608,7 +608,7 @@ export function Detail(props: {
   const [bindBusy, setBindBusy] = useState(false)
   const [bindNotice, setBindNotice] = useState('')
   const currentSessionId = service?.currentSession?.()
-  const boundToCurrent = !!currentSessionId && ticket.creatorSessionId === currentSessionId
+  const boundToCurrent = !!currentSessionId && (ticket.sessionId === currentSessionId || (ticket.sessionAliases ?? []).includes(currentSessionId))
   const sessionBridge = sessionBridgePolicy(ticket, localDeviceId ?? ticket.executionDeviceId)
   // 回复任务：统一投给任务 main；host 会自动带上任务 / 节点上下文。
   // 未发送的回复按 ticket 存 localStorage，离开详情再回来不丢。
@@ -687,7 +687,7 @@ export function Detail(props: {
   }, [ticket.id, replyText, attachments, replyQuote, replyNode])
 
   // 正文里的本地文档链接走 DSH document preview；http(s) 走右侧内置浏览器。
-  const docSessionId = ticket.creatorSessionId ?? ticket.sessionId ?? project?.mainSessionId ?? service?.currentSession?.()
+  const docSessionId = ticket.sessionId ?? ticket.creatorSessionId ?? service?.currentSession?.()
   const docWorkspacePath = docSessionId ? service?.workspaceFor?.(docSessionId)?.path : undefined
   useEffect(() => {
     setDocTarget({ sessionId: docSessionId, workspacePath: docWorkspacePath })
@@ -897,7 +897,7 @@ export function Detail(props: {
         }
       }
       const curOwned = owned(cur)
-      const home = ticket.creatorSessionId ?? ticket.sessionId
+      const home = ticket.sessionId ?? ticket.creatorSessionId
       const homeOwned = owned(home)
       if (service && home && homeOwned && !curOwned) {
         // 与 selectTicket 提交侧共用同一套归档 / 未知会话守卫（#16 §3.3）。
@@ -1497,7 +1497,6 @@ export function Detail(props: {
         const tone = userBadge.todo.messageType
         if (tone === 'user.acceptance' || tone === 'user.release_approval') return 'var(--af-warn)'
         if (tone === 'user.release_result') return 'var(--af-ok)'
-        if (tone === 'user.main_permission_lost') return 'var(--af-danger)'
         return 'var(--af-accent)'
       })()
     : undefined
@@ -1600,28 +1599,29 @@ export function Detail(props: {
         ) : (
           <>
             <span
-              title="回复会发给创建这张任务的主会话（main）；不对时点右边按钮重新绑定"
+              title="这张票的 owner 会话拥有全部写权限；其它会话只读，可发消息"
               style={{ fontSize: 12, opacity: 0.8, border: '1px solid var(--af-border-soft)', background: 'var(--af-surface-2)', borderRadius: 999, padding: '2px 10px', whiteSpace: 'nowrap' }}
             >
-              创建会话 {ticket.creatorSessionId ? (boundToCurrent ? '当前会话' : '已绑定') : '未绑定'}
+              票 owner：{ticket.sessionId ? (boundToCurrent ? '当前会话' : '已绑定') : '孤儿 · 可改绑'}
             </span>
             <button
               type="button"
-              style={{ ...ghostBtn, ...(bindBusy ? { opacity: 0.55, cursor: 'default' } : {}) }}
-              disabled={bindBusy}
-              title="把这张票的回复绑定到当前会话（创建它的 main）"
+              style={{ ...ghostBtn, ...(bindBusy || boundToCurrent || !currentSessionId ? { opacity: 0.55, cursor: 'default' } : {}) }}
+              disabled={bindBusy || boundToCurrent || !currentSessionId}
+              title="把这张票改绑给当前会话（需要确认；原 owner 将失去写权限）"
               onClick={() => {
                 const sid = service?.currentSession?.()
-                if (!sid) return onError('当前会话不可用，无法绑定创建者。')
+                if (!sid) return onError('当前会话不可用，无法改绑。')
+                if (!window.confirm('确定把这张票改绑给当前会话？原 owner 会话将失去写权限（仍可读取与发消息）。')) return
                 setBindBusy(true)
                 setBindNotice('')
-                void command({ op: 'ticket.bindCreator', input: { ticketId: ticket.id, sessionId: sid } })
+                void command({ op: 'ticket.rebind', input: { ticketId: ticket.id, sessionId: sid } })
                   .then((r) => {
                     if (!r.ok) {
-                      onError(r.error?.message ?? '绑定创建者失败')
+                      onError(r.error?.message ?? '改绑失败')
                       return
                     }
-                    setBindNotice('已绑定当前会话')
+                    setBindNotice('已改绑给当前会话')
                     window.setTimeout(() => setBindNotice(''), 2000)
                     void onChanged()
                   })
@@ -1629,7 +1629,7 @@ export function Detail(props: {
                   .finally(() => setBindBusy(false))
               }}
             >
-              {bindBusy ? '绑定中…' : boundToCurrent ? '当前会话已绑定' : '绑定当前会话'}
+              {bindBusy ? '改绑中…' : boundToCurrent ? '当前会话已验证' : '改绑给当前会话'}
             </button>
             {bindNotice && <span style={{ fontSize: 12, color: 'var(--af-ok)' }}>{bindNotice}</span>}
           </>

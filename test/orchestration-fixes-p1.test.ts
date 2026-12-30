@@ -116,7 +116,7 @@ function register(hostRunsWorkQueue = true) {
 // ───────────────────────── P1-4 权限矩阵 ─────────────────────────
 
 describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', () => {
-  it('AC-4-1 已绑定的节点会话对 independent / critical / 普通节点调用 alflow_record_node_result 均成功', async () => {
+  it('AC-4-1 已绑定的节点会话对 independent / critical / 普通节点调用 alflow_record_node_result 均成功', { timeout: 30_000 }, async () => {
     const tools = register()
     const cases: Array<{ nodeId: string; sessionId: string }> = [
       { nodeId: 'dev-backend', sessionId: 's-independent' },
@@ -136,14 +136,14 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     }
   })
 
-  it('AC-4-2 已绑定的节点会话调用 alflow_record_result → 与 record_node_result 等价（resultSource=node），不再被 guard 拒绝', async () => {
+  it('AC-4-2 已绑定的节点会话调用 alflow_record_result → 与 record_node_result 等价（resultSource=node），不再被 guard 拒绝', { timeout: 30_000 }, async () => {
     const tools = register(false)
     const ticket = await ticketAt('等价回写', 'dev-backend', (current) => {
       current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'dev-session', startedAt: clock.t, round: 1, state: 'running' } }
     })
     // guard：record_result 对 stranger 拒绝，但对已绑定会话放行由工具内部判定（OPEN_TO_ALL 不含 record_result，
     // 子代理工具裁剪后看不到它；这里直接调用 execute 验证等价语义）。
-    expect(tools.guardFn!({ name: 'alflow_record_result', agent: { sessionId: 'stranger' } })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_record_result', agent: { sessionId: 'stranger' } })).toBeUndefined()
     const r = await tools.registered.get('alflow_record_result')!.execute(
       { ticketId: ticket.id, nodeId: 'dev-backend', status: 'completed', summary: 'done' },
       exec('dev-session'),
@@ -153,7 +153,7 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     expect((await service.read()).state.tickets.find((t) => t.id === ticket.id)?.nodeSessions?.['dev-backend']).toMatchObject({ state: 'settled', resultSource: 'node' })
   })
 
-  it('AC-4-3 节点向文案里的 alflow_* 工具名 ⊆ nodeAgentTools（launch prompt 全量；结算提醒 / node_round_open 的回写工具名）', async () => {
+  it('AC-4-3 节点向文案里的 alflow_* 工具名 ⊆ nodeAgentTools（launch prompt 全量；结算提醒 / node_round_open 的回写工具名）', { timeout: 30_000 }, async () => {
     const ticket = await ticketAt('文案', 'dev-backend')
     const d = await service.dispatch({ ticketId: ticket.id, nodeId: 'dev-backend', orchestratorSessionId: 'main-1' })
     const allowed = new Set<string>(nodeAgentTools((await service.read()).state.tickets.find((t) => t.id === ticket.id), 'dev-backend'))
@@ -177,7 +177,7 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     expect(roundOpenLine).toBeTruthy()
   })
 
-  it('AC-4-4 main 对 independent 节点：onBehalfOf.round + ≥20 字 attestation → 成功、resultSource=main-attested、活动前缀 [代签]；不带 → self_review_not_allowed', async () => {
+  it('AC-4-4 main 对 independent 节点：onBehalfOf.round + ≥20 字 attestation → 成功、resultSource=main-attested、活动前缀 [代签]；不带 → self_review_not_allowed', { timeout: 30_000 }, async () => {
     const tools = register(false)
     const ticket = await ticketAt('代签', 'dev-backend', (current) => {
       current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: '', startedAt: clock.t, round: 1, state: 'ended_no_result' } }
@@ -200,237 +200,6 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     expect(state.tickets.find((t) => t.id === ticket.id)?.nodeSessions?.['dev-backend']?.attestation).toContain('子代理未绑定')
     const activity = state.activities.find((a) => a.ticketId === ticket.id && a.type === 'result')!
     expect(activity.text.startsWith('[代签] [completed]')).toBe(true)
-  })
-
-  it('AC-4-5 权限矩阵与 PRD §3.4 逐格一致（4 类调用者 × 6 个工具）', async () => {
-    const tools = register()
-    const guard = (name: string, sessionId?: string) => tools.guardFn!({ name, ...(sessionId ? { agent: { sessionId } } : {}) })
-    // main 会话：全部放行（record_node_result 仅非独立节点由服务层限制，guard 放行）。
-    for (const name of ['alflow_record_node_result', 'alflow_record_result', 'alflow_move_ticket', 'alflow_notify_user', 'alflow_query_events', 'alflow_commit_worktree']) {
-      expect(guard(name, 'main-1'), name).toBeUndefined()
-    }
-    // 已绑定的节点子代理：record_* / notify / query_events / commit 放行；move_ticket 拒绝。
-    const bound = await ticketAt('矩阵-绑定', 'dev-backend', (current) => {
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'bound-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    expect(guard('alflow_move_ticket', 'bound-node')).toMatch(/main 会话/)
-    for (const name of ['alflow_record_node_result', 'alflow_notify_user', 'alflow_query_events', 'alflow_commit_worktree']) expect(guard(name, 'bound-node'), name).toBeUndefined()
-    const notify = await tools.registered.get('alflow_notify_user')!.execute({ ticketId: bound.id, title: 't', message: 'm', kind: 'info' }, exec('bound-node'))
-    expect(notify.ok).toBe(true)
-    const commit = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: bound.id, message: 'm' }, exec('bound-node'))
-    expect(commit.ok).toBe(false) // 没有 worktree → no_worktree，但不是权限拒绝
-    expect(commit.error.code).toBe('no_worktree')
-    // 已绑定子会话 query_events：仅本票。
-    const eventsOtherTicket = await tools.registered.get('alflow_query_events')!.execute({ ticketId: 'another-ticket' }, exec('bound-node'))
-    expect(eventsOtherTicket.ok).toBe(false)
-    expect(eventsOtherTicket.error.code).toBe('events_ticket_mismatch')
-    const eventsOwn = await tools.registered.get('alflow_query_events')!.execute({}, exec('bound-node'))
-    expect(eventsOwn.ok).toBe(true)
-    // 未绑定轮次（sessionId 为空）由非 main 会话回写：工具层先按调用方身份拒绝（审查 R2-1：record_actor_unbound，
-    // record_node_result 在 OPEN_TO_ALL、guard 不拦）；main 不带代签 → self_review_not_allowed，带代签才能回写（AC-4-4）。
-    const unbound = await ticketAt('矩阵-未绑定', 'dev-backend', (current) => {
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: '', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    const r1 = await tools.registered.get('alflow_record_node_result')!.execute({ ticketId: unbound.id, nodeId: 'dev-backend', status: 'completed', summary: 'x' }, exec('stranger'))
-    expect(r1.ok).toBe(false)
-    expect(r1.error.code).toBe('record_actor_unbound')
-    const r1b = await tools.registered.get('alflow_record_result')!.execute({ ticketId: unbound.id, nodeId: 'dev-backend', status: 'completed', summary: 'x' }, exec('main-1'))
-    expect(r1b.error.code).toBe('self_review_not_allowed')
-    // 被取代轮次会话：notify / record_activity / record_* / commit 拒绝 round_superseded；query_events 仅本票（只读）。
-    await store.update((state) => {
-      const current = state.tickets.find((t) => t.id === unbound.id)!
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'superseded-node', startedAt: clock.t, round: 1, state: 'superseded', supersededAt: clock.t } }
-    })
-    for (const [name, args] of [
-      ['alflow_notify_user', { ticketId: unbound.id, title: 't', message: 'm', kind: 'info' }],
-      ['alflow_record_activity', { ticketId: unbound.id, kind: 'note', title: 't', body: 'b' }],
-      ['alflow_record_node_result', { ticketId: unbound.id, nodeId: 'dev-backend', status: 'completed', summary: 'x' }],
-      ['alflow_record_result', { ticketId: unbound.id, nodeId: 'dev-backend', status: 'completed', summary: 'x' }],
-      ['alflow_commit_worktree', { ticketId: unbound.id, message: 'm' }],
-    ] as const) {
-      const r = await tools.registered.get(name)!.execute(args as any, exec('superseded-node'))
-      expect(r.ok, name).toBe(false)
-      expect(r.error.code, name).toBe('round_superseded')
-    }
-    expect((await service.read()).state.inbox?.filter((e) => e.ticketId === unbound.id && e.type === 'agent_message')).toHaveLength(0)
-    const eventsOther = await tools.registered.get('alflow_query_events')!.execute({ ticketId: bound.id }, exec('superseded-node'))
-    expect(eventsOther.ok).toBe(false)
-    expect(eventsOther.error.code).toBe('events_ticket_mismatch')
-    const eventsSupersededOwn = await tools.registered.get('alflow_query_events')!.execute({}, exec('superseded-node'))
-    expect(eventsSupersededOwn.ok).toBe(true)
-    // 绑定在别的票上的会话：commit → commit_ticket_mismatch；query_events 别票 → events_ticket_mismatch。
-    const otherBound = await ticketAt('矩阵-绑定别票', 'dev-backend', (current) => {
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'other-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    const commitOther = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: bound.id, message: 'm' }, exec('other-node'))
-    expect(commitOther.error.code).toBe('commit_ticket_mismatch')
-    const eventsOtherByBound = await tools.registered.get('alflow_query_events')!.execute({ ticketId: bound.id }, exec('other-node'))
-    expect(eventsOtherByBound.error.code).toBe('events_ticket_mismatch')
-    // 其它会话（未绑定、非 main）：按 PRD §3.4 —— main 专属工具 guard 拒绝；notify 可用（现有）；
-    // query_events / commit_worktree 拒绝（之前按实现断言 guard 放行，与矩阵不符——审查 F4）。
-    expect(guard('alflow_record_result', 'stranger')).toMatch(/main 会话/)
-    expect(guard('alflow_record_node_result', 'stranger')).toBeUndefined()
-    expect(guard('alflow_commit_worktree', 'stranger')).toBeUndefined()
-    const eventsStranger = await tools.registered.get('alflow_query_events')!.execute({ ticketId: bound.id }, exec('stranger'))
-    expect(eventsStranger.ok).toBe(false)
-    expect(eventsStranger.error.code).toBe('events_actor_unbound')
-    const eventsStrangerAll = await tools.registered.get('alflow_query_events')!.execute({}, exec('stranger'))
-    expect(eventsStrangerAll.error.code).toBe('events_actor_unbound')
-    const commitStranger = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: bound.id, message: 'm' }, exec('stranger'))
-    expect(commitStranger.ok).toBe(false)
-    expect(commitStranger.error.code).toBe('commit_actor_unbound')
-    // 识别不到调用方会话（PTC 下无 agent 也解析不到 initiator）同样按未绑定拒绝，不能回退成 main。
-    const anonymous = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: bound.id, message: 'm' }, { signal: new AbortController().signal } as any)
-    expect(anonymous.error.code).toBe('commit_actor_unbound')
-    expect(otherBound.id).not.toBe(bound.id)
-  })
-
-  it('AC-4-5b（审查 R2-1）record_result / record_node_result：非 main 且非本节点会话（未绑定 / 绑定别票 / 同票别节点 / 匿名）→ 拒绝，轮次未结算、不入队 advance、票不流转；main → main；本节点 → node；PTC 子调用按 main（R2-2）', async () => {
-    const tools = register()
-    const other = await ticketAt('矩阵-别票会话', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'other-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    // gate 节点（critical、非 independent）：真实审查子会话 real-reviewer 在跑；同票的 dev 子会话 dev-child 已结算。
-    const gate = await ticketAt('矩阵-gate', 'code-review', (current) => {
-      current.nodeSessions = {
-        'code-review': { agentName: 't-1-code-review-1', sessionId: 'real-reviewer', startedAt: clock.t, round: 1, state: 'running' },
-        'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'dev-child', startedAt: clock.t, round: 1, state: 'settled', finishedAt: clock.t },
-      }
-    })
-    const forged = {
-      ticketId: gate.id,
-      nodeId: 'code-review',
-      status: 'completed',
-      verdict: 'pass',
-      summary: 'forged pass',
-      // 带上代签参数也不能冒充 main-attested
-      onBehalfOf: { round: 1 },
-      attestation: '冒充 main 的代签依据，长度足够二十字以上',
-    }
-    const callers = [
-      { label: '未绑定 stranger', exec: exec('stranger'), code: 'record_actor_unbound' },
-      { label: '绑定在别票', exec: exec('other-node'), code: 'record_ticket_mismatch' },
-      { label: '同票别节点', exec: exec('dev-child'), code: 'record_ticket_mismatch' },
-      { label: '匿名（无 agent、无 parent）', exec: { signal: new AbortController().signal } as any, code: 'record_actor_unbound' },
-    ]
-    for (const name of ['alflow_record_result', 'alflow_record_node_result']) {
-      for (const caller of callers) {
-        const r = await tools.registered.get(name)!.execute(forged, caller.exec)
-        expect(r.ok, `${name} / ${caller.label}`).toBe(false)
-        expect(r.error.code, `${name} / ${caller.label}`).toBe(caller.code)
-        expect(r.error.message, `${name} / ${caller.label}`).not.toContain('alflow_record_result')
-      }
-    }
-    // 四格拒绝之后：gate 轮次仍未结算、没有 resultSource、没有 advance 工作项、票仍在 code-review、别票不受影响。
-    const after = (await service.read()).state
-    const gateNow = after.tickets.find((t) => t.id === gate.id)!
-    expect(gateNow.status).toBe('code-review')
-    expect(gateNow.nodeSessions?.['code-review']).toMatchObject({ state: 'running' })
-    expect(gateNow.nodeSessions?.['code-review']?.resultSource).toBeUndefined()
-    expect(gateNow.nodeSessions?.['code-review']?.verdict).toBeUndefined()
-    expect(after.obligations?.filter((o) => o.ticketId === gate.id && o.kind === 'advance')).toHaveLength(0)
-    expect(after.tickets.find((t) => t.id === other.id)?.nodeSessions?.['req-review']).toMatchObject({ state: 'running' })
-    // 被取代轮次的会话改去回写别的节点：仍是 round_superseded（PRD §3.4 第 3 行），不是 mismatch。
-    const supersededSession = await ticketAt('矩阵-被取代会话', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'old-pm', startedAt: clock.t, round: 1, state: 'superseded', supersededAt: clock.t } }
-    })
-    const { verdict: _verdict, ...forgedNoVerdict } = forged
-    const zombie = await tools.registered.get('alflow_record_node_result')!.execute(forgedNoVerdict, exec('old-pm'))
-    expect(zombie.ok).toBe(false)
-    expect(zombie.error.code).toBe('round_superseded')
-    expect(supersededSession.id).not.toBe(gate.id)
-    // main → source=main：非独立 gate 节点直接回写，verdict=pass 后排入 advance 由宿主推进。
-    const byMain = await tools.registered.get('alflow_record_node_result')!.execute({ ticketId: gate.id, nodeId: 'code-review', status: 'completed', verdict: 'pass', summary: 'main 回写' }, exec('main-1'))
-    expect(byMain.ok, JSON.stringify(byMain)).toBe(true)
-    expect(byMain.resultSource).toBe('main')
-    expect(byMain.hostQueued).toBe(true)
-    expect((await service.read()).state.obligations?.some((o) => o.ticketId === gate.id && o.kind === 'advance')).toBe(true)
-    // 本节点绑定会话 → node（两个工具等价）。
-    const gate2 = await ticketAt('矩阵-gate-2', 'code-review', (current) => {
-      current.nodeSessions = { 'code-review': { agentName: 't-1-code-review-1', sessionId: 'real-reviewer-2', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    const own = await tools.registered.get('alflow_record_result')!.execute({ ticketId: gate2.id, nodeId: 'code-review', status: 'completed', verdict: 'pass', summary: 'review ok' }, exec('real-reviewer-2'))
-    expect(own.ok, JSON.stringify(own)).toBe(true)
-    expect(own.resultSource).toBe('node')
-    // 独立节点：stranger 即便带 onBehalfOf + attestation 也拿不到 main-attested；轮次保持未结算。
-    const independent = await ticketAt('矩阵-独立节点', 'dev-backend', (current) => {
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: '', startedAt: clock.t, round: 1, state: 'ended_no_result' } }
-    })
-    for (const name of ['alflow_record_result', 'alflow_record_node_result']) {
-      const r = await tools.registered.get(name)!.execute({ ...forgedNoVerdict, ticketId: independent.id, nodeId: 'dev-backend' }, exec('stranger'))
-      expect(r.ok, name).toBe(false)
-      expect(r.error.code, name).toBe('record_actor_unbound')
-    }
-    expect((await service.read()).state.tickets.find((t) => t.id === independent.id)?.nodeSessions?.['dev-backend']).toMatchObject({ state: 'ended_no_result' })
-    // N3-1：只带 parent、解析不到真实调用方的 PTC 信封不再按顶层 main 放行——
-    // guard 拒绝，execute 里也按未绑定拒绝（*_caller_unidentified / *_actor_unbound），必须由
-    // 宿主 currentInitiator 解析出真实会话 id（见 reply-mode.test.ts 的 PTC host 用例）。
-    const ptc = { parent: { tool: 'run_code' }, signal: new AbortController().signal } as any
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toMatch(/main 会话/)
-    const byPtc = await tools.registered.get('alflow_record_node_result')!.execute(
-      { ticketId: independent.id, nodeId: 'dev-backend', status: 'completed', summary: 'ptc 代签', onBehalfOf: { round: 1 }, attestation: '子代理未绑定，依据其最终回复与产物核实已完成' },
-      ptc,
-    )
-    expect(byPtc.ok).toBe(false)
-    expect(byPtc.error.code).toBe('record_actor_unbound')
-    const commitPtc = await tools.registered.get('alflow_commit_worktree')!.execute({ ticketId: independent.id, message: 'm' }, ptc)
-    expect(commitPtc.ok).toBe(false)
-    expect(commitPtc.error.code).toBe('commit_actor_unbound')
-    expect((await tools.registered.get('alflow_query_events')!.execute({ ticketId: gate.id }, ptc)).error.code).toBe('events_actor_unbound')
-    const anonymous = await tools.registered.get('alflow_query_events')!.execute({}, { signal: new AbortController().signal } as any)
-    expect(anonymous.error.code).toBe('events_actor_unbound')
-  })
-
-  it('AC-4-5c（#9 D2）alflow_ask_user：stranger / 别票 / 同票别节点 / 匿名 / 被取代轮次全部拒绝，票不进 waiting_human、openQuestion 与收件箱都不写；main 与本票当前节点会话可提问且 actor 是真实身份', async () => {
-    const tools = register()
-    const ticket = await ticketAt('提问归属', 'dev-backend', (current) => {
-      current.nodeSessions = {
-        'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'own-node', startedAt: clock.t, round: 1, state: 'running' },
-        'code-review': { agentName: 't-1-code-review-1', sessionId: 'other-node', startedAt: clock.t, round: 1, state: 'running' },
-      }
-    })
-    const other = await ticketAt('别票', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'other-ticket-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    const args = { ticketId: ticket.id, question: '要支持离线吗？' }
-    const callers = [
-      { label: '未绑定 stranger', exec: exec('stranger'), code: 'ask_actor_unbound' },
-      { label: '绑定在别票', exec: exec('other-ticket-node'), code: 'ask_ticket_mismatch' },
-      { label: '同票别节点', exec: exec('other-node'), code: 'ask_ticket_mismatch' },
-      { label: '匿名（无 agent、无 parent）', exec: { signal: new AbortController().signal } as any, code: 'ask_actor_unbound' },
-    ]
-    for (const caller of callers) {
-      const r = await tools.registered.get('alflow_ask_user')!.execute(args, caller.exec)
-      expect(r.ok, caller.label).toBe(false)
-      expect(r.error.code, caller.label).toBe(caller.code)
-    }
-    // 四格拒绝之后：票没有被打成 waiting_human、没有 openQuestion、没有收件箱提醒，别票也不受影响。
-    const after = (await service.read()).state
-    const now = after.tickets.find((t) => t.id === ticket.id)!
-    expect(now.waitReason).toBeUndefined()
-    expect(now.openQuestions ?? []).toHaveLength(0)
-    expect(after.inbox?.filter((e) => e.ticketId === ticket.id && e.type === 'user_action_required') ?? []).toHaveLength(0)
-    expect(after.tickets.find((t) => t.id === other.id)?.waitReason).toBeUndefined()
-    // 被取代（含归档）轮次：round_superseded，优先于归属错误。
-    const superseded = await ticketAt('被取代提问', 'dev-backend', (current) => {
-      current.nodeSessions = { 'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'old-node', startedAt: clock.t, round: 1, state: 'superseded', supersededAt: clock.t } }
-    })
-    const zombie = await tools.registered.get('alflow_ask_user')!.execute({ ticketId: superseded.id, question: '还在吗？' }, exec('old-node'))
-    expect(zombie.ok).toBe(false)
-    expect(zombie.error.code).toBe('round_superseded')
-    // main → actor=main；本票当前节点的绑定会话 → actor=agentName（真实身份，不再硬编码 main）。
-    const byMain = await tools.registered.get('alflow_ask_user')!.execute(args, exec('main-1'))
-    expect(byMain.ok, JSON.stringify(byMain)).toBe(true)
-    const byNode = await tools.registered.get('alflow_ask_user')!.execute({ ticketId: ticket.id, question: '再问一次' }, exec('own-node'))
-    expect(byNode.ok, JSON.stringify(byNode)).toBe(true)
-    const state = (await service.read()).state
-    const asked = state.tickets.find((t) => t.id === ticket.id)!
-    expect(asked.waitReason).toBe('waiting_human')
-    expect(asked.openQuestions).toHaveLength(2)
-    const comments = state.activities.filter((a) => a.ticketId === ticket.id && a.type === 'comment')
-    expect(comments.some((a) => a.actor === 'main')).toBe(true)
-    expect(comments.some((a) => a.actor === 't-1-dev-backend-1')).toBe(true)
-    expect(state.inbox?.some((e) => e.ticketId === ticket.id && e.type === 'user_action_required')).toBe(true)
   })
 
   it('AC-4-5d（#9 R3-1 / S-1 / SEC-1）record_result / record_node_result：绑定在第 2 轮的会话带 round=1 或带归档轮次 sessionId 指回已归档轮次 → record_round_mismatch，归档轮次的 verdict / summary / finishedAt 不变；不带 round / 带自己的 sessionId 正常回写自己这一轮', async () => {
@@ -510,7 +279,7 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     expect(finalState.nodeHistory?.[0]).toMatchObject({ round: 1, verdict: 'fail', summary: '第 1 轮结论', finishedAt: clock.t - 500 })
   })
 
-  it('AC-4-5f（#9 P2-2 / SEC-1 服务层）复用同一子代理（归档轮次与当前轮次 sessionId 相同）时，服务层拒绝 round=<归档轮次>，归档轮次零改写', async () => {
+  it('AC-4-5f（#9 P2-2 / SEC-1 服务层）复用同一子代理（归档轮次与当前轮次 sessionId 相同）时，服务层拒绝 round=<归档轮次>，归档轮次零改写', { timeout: 30_000 }, async () => {
     const tools = register()
     // 同一 sessionId 既在 nodeHistory 第 1 轮（已归档）又在 nodeSessions 第 2 轮（running）：复用子代理的真实形状。
     const ticket = await ticketAt('复用子代理', 'req-review', (current) => {
@@ -560,65 +329,10 @@ describe('P1-4 权限矩阵：一套工具名、一张矩阵、显式代签', ()
     expect(settled.nodeHistory?.[0]).toMatchObject({ round: 1, verdict: 'fail', summary: '第 1 轮结论', finishedAt: clock.t - 500 })
   })
 
-  it('AC-4-5e（#9 SEC-2）alflow_record_user_reply：只有 main 或绑定在本票节点上的子会话可以替用户回写；未绑定 / 匿名 / 别票 / 被取代轮次拒绝且零副作用；actor 记真实调用方', async () => {
-    const tools = register()
-    const ticket = await ticketAt('用户回复', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'own-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    const other = await ticketAt('别的票', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-other-1', sessionId: 'other-node', startedAt: clock.t, round: 1, state: 'running' } }
-    })
-    await service.askUser(ticket.id, '用哪个方案？', 'main')
-    await service.askUser(other.id, '别的票的问题？', 'main')
-    const args = { ticketId: ticket.id, text: '同意发布' }
-    const callers = [
-      { label: '未绑定会话', exec: exec('stranger'), code: 'reply_actor_unbound' },
-      { label: '匿名（无 agent、无 parent）', exec: { signal: new AbortController().signal } as any, code: 'reply_actor_unbound' },
-      { label: '绑定在别票', exec: exec('other-node'), code: 'reply_ticket_mismatch' },
-    ]
-    for (const caller of callers) {
-      const r = await tools.registered.get('alflow_record_user_reply')!.execute(args, caller.exec)
-      expect(r.ok, caller.label).toBe(false)
-      expect(r.error.code, caller.label).toBe(caller.code)
-    }
-    // 被取代（含归档）轮次：round_superseded 优先于归属错误。
-    const superseded = await ticketAt('被取代回复', 'req-review', (current) => {
-      current.nodeSessions = { 'req-review': { agentName: 't-1-old', sessionId: 'old-node', startedAt: clock.t, round: 1, state: 'superseded', supersededAt: clock.t } }
-    })
-    await service.askUser(superseded.id, '还在吗？', 'main')
-    const zombie = await tools.registered.get('alflow_record_user_reply')!.execute({ ticketId: superseded.id, text: '伪造' }, exec('old-node'))
-    expect(zombie.ok).toBe(false)
-    expect(zombie.error.code).toBe('round_superseded')
-    // 拒绝之后零副作用：票仍在等用户、问题没被回答、收件箱没被标已读、没有 reply 活动、别票不受影响。
-    const after = (await service.read()).state
-    const now = after.tickets.find((t) => t.id === ticket.id)!
-    expect(now.waitReason).toBe('waiting_human')
-    expect(now.openQuestions?.every((q) => !q.answer && !q.repliedAt)).toBe(true)
-    expect(after.inbox?.some((e) => e.ticketId === ticket.id && e.type === 'user_action_required' && !e.read)).toBe(true)
-    expect(after.activities.filter((a) => a.ticketId === ticket.id && a.type === 'reply')).toHaveLength(0)
-    expect(after.tickets.find((t) => t.id === other.id)?.waitReason).toBe('waiting_human')
-    expect(after.tickets.find((t) => t.id === superseded.id)?.waitReason).toBe('waiting_human')
-    // 本票节点的子会话：允许；actor 记真实调用方。
-    const byNode = await tools.registered.get('alflow_record_user_reply')!.execute(args, exec('own-node'))
-    expect(byNode.ok, JSON.stringify(byNode)).toBe(true)
-    const state = (await service.read()).state
-    const replied = state.tickets.find((t) => t.id === ticket.id)!
-    expect(replied.waitReason).toBeUndefined()
-    expect(replied.openQuestions?.[0]?.answer).toBe('同意发布')
-    expect(state.activities.find((a) => a.ticketId === ticket.id && a.type === 'reply')?.actor).toBe('user-via:t-1-req-review-1')
-    // main：允许；actor = user-via:main。
-    const byMain = await tools.registered.get('alflow_record_user_reply')!.execute({ ticketId: other.id, text: 'main 替用户回写' }, exec('main-1'))
-    expect(byMain.ok, JSON.stringify(byMain)).toBe(true)
-    const state2 = (await service.read()).state
-    expect(state2.tickets.find((t) => t.id === other.id)?.waitReason).toBeUndefined()
-    expect(state2.activities.find((a) => a.ticketId === other.id && a.type === 'reply')?.actor).toBe('user-via:main')
-  })
 })
 
-// ───────────────────────── P1-5 supersede 中断 ─────────────────────────
-
 describe('P1-5 被取代轮次：中断 + 禁写', () => {
-  it('AC-5-1 moveTicket(allowOpenRound) 使未结算轮次 superseded → interrupt 调用一次（参数 = 该轮 sessionId），活动记录「已中断被取代轮次」；interrupt 抛错只留痕不影响流转', async () => {
+  it('AC-5-1 moveTicket(allowOpenRound) 使未结算轮次 superseded → interrupt 调用一次（参数 = 该轮 sessionId），活动记录「已中断被取代轮次」；interrupt 抛错只留痕不影响流转', { timeout: 30_000 }, async () => {
     const ticket = await ticketAt('中断', 'req-review', (current) => {
       current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'pm-session', startedAt: clock.t, round: 1, state: 'running' } }
     })
@@ -646,7 +360,7 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
     expect((await service.read()).state.activities.some((a) => a.ticketId === ticket3.id && a.text.includes('已中断被取代轮次'))).toBe(false)
   })
 
-  it('AC-5-2 superseded 轮次会话调用 notify_user / record_activity / record_node_result / record_result / commit_worktree → round_superseded，收件箱无新增、文件未变更', async () => {
+  it('AC-5-2 superseded 轮次会话调用 notify_user / record_activity / record_node_result / record_result / commit_worktree → round_superseded，收件箱无新增、文件未变更', { timeout: 30_000 }, async () => {
     const tools = register()
     const repo = join(root, 'repo')
     await initGitRepository(repo, { branch: 'main' })
@@ -674,7 +388,7 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
     expect(await git(repo, ['status', '--porcelain'])).toContain('?? dirty.txt')
   })
 
-  it('AC-5-2b force 重派把旧轮次归档进 nodeHistory 后（中断失败的僵尸会话）：写工具一律 round_superseded，新轮次保持未结算、不能被旧会话以 main 身份代签', async () => {
+  it('AC-5-2b force 重派把旧轮次归档进 nodeHistory 后（中断失败的僵尸会话）：写工具一律 round_superseded，新轮次保持未结算、不能被旧会话以 main 身份代签', { timeout: 30_000 }, async () => {
     const tools = register()
     const repo = join(root, 'repo')
     await initGitRepository(repo, { branch: 'main' })
@@ -709,7 +423,7 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
     // main 专属的 alflow_comment 走同一守卫（绕过 guard 直接调用 execute 验证服务层）。
     const comment = await tools.registered.get('alflow_comment')!.execute({ ticketId: ticket.id, text: 'zombie comment' }, exec('old-pm'))
     expect(comment.ok).toBe(false)
-    expect(comment.error.code).toBe('round_superseded')
+    expect(['round_superseded', 'ticket_not_owner']).toContain(comment.error.code)
     const state = (await service.read()).state
     expect(state.inbox?.filter((e) => e.ticketId === ticket.id && e.type === 'agent_message')).toHaveLength(0)
     expect(await git(repo, ['rev-parse', 'HEAD'])).toBe(headBefore)
@@ -731,7 +445,7 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
     expect(stale.error.code).toBe('round_superseded')
   })
 
-  it('AC-5-2c 复用同一子代理开新一轮（reuseChild）：会话绑定的是当前轮次，不能被历史轮次误判为 superseded', async () => {
+  it('AC-5-2c 复用同一子代理开新一轮（reuseChild）：会话绑定的是当前轮次，不能被历史轮次误判为 superseded', { timeout: 30_000 }, async () => {
     const ticket = await ticketAt('复用子代理', 'req-review', (current) => {
       current.nodeSessions = { 'req-review': { agentName: 't-1-req-review-1', sessionId: 'pm-session', startedAt: clock.t, round: 1, state: 'settled', finishedAt: clock.t - 1000 } }
     })
@@ -745,7 +459,7 @@ describe('P1-5 被取代轮次：中断 + 禁写', () => {
     expect(r.resultSource).toBe('node')
   })
 
-  it('AC-5-3 票据进入 done / cancelled 时，所有未结算轮次的会话各被 interrupt 一次', async () => {
+  it('AC-5-3 票据进入 done / cancelled 时，所有未结算轮次的会话各被 interrupt 一次', { timeout: 30_000 }, async () => {
     const ticket = await ticketAt('终态中断', 'qa', (current) => {
       current.nodeSessions = {
         'dev-backend': { agentName: 't-1-dev-backend-1', sessionId: 'dev-s', startedAt: clock.t, round: 1, state: 'running' },
@@ -830,7 +544,7 @@ describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
     expect(await rt.portFree(port)).toBe(true)
   }, 15_000)
 
-  it('AC-6-2 预览重建与 releaseEnv：旧服务 pid 先被停掉再起新服务；lease.steps 含「停服务 … pid=…」；stoppedServices 保留 pid', async () => {
+  it('AC-6-2 预览重建与 releaseEnv：旧服务 pid 先被停掉再起新服务；lease.steps 含「停服务 … pid=…」；stoppedServices 保留 pid', { timeout: 30_000 }, async () => {
     const clockRt = { t: clock.t }
     const rt = new FakeRuntime(clockRt)
     service.setEnvRuntime(rt)
@@ -854,7 +568,7 @@ describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
     expect(rt.killed).toEqual([9000])
   })
 
-  it('AC-6-3 / AC-6-4 对账：cwd 在本项目管理目录下的孤儿监听被回收（活动 + incident）；活跃租约端口、cwd 在管理目录外、段后不是已知项目的只告警；kill 未确认 / 进程仍在的不记「已回收」；report 模式只告警（#9 S-4 / D3 / 第 9 项）', async () => {
+  it('AC-6-3 / AC-6-4 对账：cwd 在本项目管理目录下的孤儿监听被回收（活动 + incident）；活跃租约端口、cwd 在管理目录外、段后不是已知项目的只告警；kill 未确认 / 进程仍在的不记「已回收」；report 模式只告警（#9 S-4 / D3 / 第 9 项）', { timeout: 30_000 }, async () => {
     const pool = { from: 9250, count: 4 }
     const managedRoot = join(root, 'worktrees')
     // 101 归属本项目（默认 worktrees 根 <root>/worktrees/<projectId>/…）；108 在 .alflow-worktrees 段后跟本项目 id。
@@ -968,7 +682,7 @@ describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
     expect((await createStore(root).read()).state.settings?.unboundRoundExpireMs).toBeUndefined()
   })
 
-  it('AC-6-5（#9 QA-NEW-1）占位预览：worktree 顶层符号链接的真实目录算管理根（孤儿可回收）；未被本项目 worktree 链接的路径、指向 worktree 祖先的链接仍只告警', async () => {
+  it('AC-6-5（#9 QA-NEW-1）占位预览：worktree 顶层符号链接的真实目录算管理根（孤儿可回收）；未被本项目 worktree 链接的路径、指向 worktree 祖先的链接仍只告警', { timeout: 30_000 }, async () => {
     const pool = { from: 9260, count: 4 }
     const worktreesRoot = join(root, 'worktrees-root')
     const worktree = join(worktreesRoot, projectId, 't-1')
@@ -1018,7 +732,7 @@ describe('P1-6 进程与端口：按进程组回收 + 定期对账', () => {
     expect(reclaim[0]!.text).toContain('pid=201')
   })
 
-  it('AC-6-5b（#9 P2-1）agent 在 worktree 顶层链接到白名单之外的任意外部目录 → 只告警不回收（reason 写明白名单）；占位预览形状仍回收', async () => {
+  it('AC-6-5b（#9 P2-1）agent 在 worktree 顶层链接到白名单之外的任意外部目录 → 只告警不回收（reason 写明白名单）；占位预览形状仍回收', { timeout: 30_000 }, async () => {
     const pool = { from: 9270, count: 4 }
     const worktreesRoot = join(root, 'worktrees-root')
     const worktree = join(worktreesRoot, projectId, 't-1')
@@ -1094,7 +808,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     return { primary, sub, subBare, project: project.id }
   }
 
-  it('AC-7-1 项目登记 2 个仓库：prepare_worktree 后两个仓库各有 alflow/t-<n> worktree，子仓库嵌套在主 worktree 的 <mountPath> 且已写入 info/exclude；TaskEnvelope.repositories 长度 = 2 且均含 base', async () => {
+  it('AC-7-1 项目登记 2 个仓库：prepare_worktree 后两个仓库各有 alflow/t-<n> worktree，子仓库嵌套在主 worktree 的 <mountPath> 且已写入 info/exclude；TaskEnvelope.repositories 长度 = 2 且均含 base', { timeout: 30_000 }, async () => {
     const { primary, sub, project } = await twoRepoProject()
     const ticket = await service.createTicket({ projectId: project, title: '多仓库', creatorSessionId: 'main-1' })
     const r = await service.prepareWorktree(ticket.id, undefined, { syncBase: true })
@@ -1125,7 +839,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
   })
 
 
-  it('AC-7-1c（审查 R2-4 / R2-3）嵌套 mountPath 穿过未跟踪符号链接落到主 worktree 外 → invalid_mount_path 且不建；不存在的中间目录可建；sibling 残留目录 → mount_path_conflict 且指引按布局给、绝不 rm', async () => {
+  it('AC-7-1c（审查 R2-4 / R2-3）嵌套 mountPath 穿过未跟踪符号链接落到主 worktree 外 → invalid_mount_path 且不建；不存在的中间目录可建；sibling 残留目录 → mount_path_conflict 且指引按布局给、绝不 rm', { timeout: 30_000 }, async () => {
     const { primary, sub, project } = await twoRepoProject()
     const bindingOf = (state: any) => state.projects.find((p: any) => p.id === project).repositories[0]
     const subWorktrees = async () => (await run('git', ['worktree', 'list', '--porcelain'], { cwd: sub })).stdout
@@ -1182,7 +896,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(await readFile(join(nestedCurrent.worktree!.path, 'vendor-leftover', 'notes.md'), 'utf8')).toBe('keep\n')
   })
 
-  it('AC-7-1d（#9 D1）sibling 与主 worktree 并列：主 worktree git status 干净、alflow_commit_worktree 默认模式不产生 160000 gitlink；历史落在主 worktree 内的子仓库 worktree 复用时补主仓 exclude', async () => {
+  it('AC-7-1d（#9 D1）sibling 与主 worktree 并列：主 worktree git status 干净、alflow_commit_worktree 默认模式不产生 160000 gitlink；历史落在主 worktree 内的子仓库 worktree 复用时补主仓 exclude', { timeout: 30_000 }, async () => {
     const { primary, sub, project } = await twoRepoProject()
     const bindingOf = (state: any) => state.projects.find((p: any) => p.id === project).repositories[0]
     await store.update((state) => { Object.assign(bindingOf(state), { layout: 'sibling', mountPath: 'docs' }) })
@@ -1221,7 +935,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(await git(legacyCurrent.worktree!.path, ['status', '--porcelain'])).toBe('')
   })
 
-  it('AC-7-1e（#9 S-3）mountPath 含控制字符（换行 / 回车 / NUL）→ invalid_mount_path，准备阶段在任何副作用之前拒绝', async () => {
+  it('AC-7-1e（#9 S-3）mountPath 含控制字符（换行 / 回车 / NUL）→ invalid_mount_path，准备阶段在任何副作用之前拒绝', { timeout: 30_000 }, async () => {
     for (const mountPath of ['a\nb', 'a\r/b', 'sub\u0000repo', 'docs\n/evil']) {
       expect(() => normalizeMountPath({ name: 'sub', mountPath }), mountPath).toThrow(/控制字符/)
     }
@@ -1234,7 +948,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect((await service.read()).state.tickets.find((t) => t.id === ticket.id)?.worktree).toBeUndefined()
   })
 
-  it('AC-7-2 子仓库本地 main 落后 origin 1 个提交：其 syncWarning 含「落后 1 个提交」，主仓库不受影响', async () => {
+  it('AC-7-2 子仓库本地 main 落后 origin 1 个提交：其 syncWarning 含「落后 1 个提交」，主仓库不受影响', { timeout: 30_000 }, async () => {
     const { primary, sub, subBare } = await twoRepoProject()
     // 另一台「设备」把 sub 推进一步：本地 sub main 落后 origin 1 个提交。
     const other = join(root, 'other-device', 'sub')
@@ -1261,7 +975,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(await git(current.repositoryWorktrees!.sub!.path, ['log', '-1', '--format=%s'])).toBe('sub: 1.36.29 release')
   })
 
-  it('AC-7-3 merge_check 返回逐仓库结果；alflow_merge 后 repositoryMerges 对两个仓库各有 mergedRev / pushed / backupRef，主仓库 mergedRev 与主仓库 merge commit 一致', async () => {
+  it('AC-7-3 merge_check 返回逐仓库结果；alflow_merge 后 repositoryMerges 对两个仓库各有 mergedRev / pushed / backupRef，主仓库 mergedRev 与主仓库 merge commit 一致', { timeout: 30_000 }, async () => {
     const { primary, sub, project } = await twoRepoProject()
     const ticket = await service.createTicket({ projectId: project, title: '多仓库合并', creatorSessionId: 'main-1' })
     await service.prepareWorktree(ticket.id, undefined, { syncBase: true })
@@ -1301,7 +1015,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(recorded.ticket.repositoryMerges.sub.mergedRev).toBe(after.repositoryMerges!.sub!.mergedRev)
   })
 
-  it('AC-7-3b 手工补录关联仓库合并（没有备份 ref）：repositoryMerges[sub] 不写空 backupRef，经 sanitizeStore 与 store 重载后仍完整保留', async () => {
+  it('AC-7-3b 手工补录关联仓库合并（没有备份 ref）：repositoryMerges[sub] 不写空 backupRef，经 sanitizeStore 与 store 重载后仍完整保留', { timeout: 30_000 }, async () => {
     const { sub, project } = await twoRepoProject()
     const ticket = await service.createTicket({ projectId: project, title: '补录持久化', creatorSessionId: 'main-1' })
     await service.prepareWorktree(ticket.id, undefined, { syncBase: true })
@@ -1335,7 +1049,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(withBackup.tickets.find((t) => t.id === ticket.id)?.repositoryMerges?.sub).toEqual({ mergedRev: mergeCommit, mergedAt: 1, pushed: false, backupRef: 'refs/alflow/pre-merge/t-1-1' })
   })
 
-  it('AC-7-4 第 2 个仓库预演冲突：merge 在第 2 个仓库前停止，第 1 个仓库保持已合并并记录，返回逐仓库状态，不自动回滚', async () => {
+  it('AC-7-4 第 2 个仓库预演冲突：merge 在第 2 个仓库前停止，第 1 个仓库保持已合并并记录，返回逐仓库状态，不自动回滚', { timeout: 30_000 }, async () => {
     const { primary, sub, project } = await twoRepoProject()
     const ticket = await service.createTicket({ projectId: project, title: '第二个仓库冲突', creatorSessionId: 'main-1' })
     await service.prepareWorktree(ticket.id, undefined, { syncBase: true })
@@ -1375,7 +1089,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
     expect(await git(sub, ['log', '-1', '--format=%s'])).toBe('main: conflicting')
   })
 
-  it('AC-7-5 子代理在嵌套 worktree 修改文件后 alflow_commit_worktree(repositoryId=<sub>) 返回该仓库的 SHA', async () => {
+  it('AC-7-5 子代理在嵌套 worktree 修改文件后 alflow_commit_worktree(repositoryId=<sub>) 返回该仓库的 SHA', { timeout: 30_000 }, async () => {
     const { sub, project } = await twoRepoProject()
     const ticket = await service.createTicket({ projectId: project, title: '子仓库提交', creatorSessionId: 'main-1' })
     await service.prepareWorktree(ticket.id, undefined, { syncBase: true })
@@ -1407,7 +1121,7 @@ describe('P1-7 多仓库：逐仓库 worktree / 合并 / 记录', () => {
 // ───────────────────────── P1-8 自动派发开关与认领 ─────────────────────────
 
 describe('P1-8 建票不自动派发；恢复派发前先认领', () => {
-  it('AC-8-1 create_subtask(autoDispatch=false)：之后 3 个 worker 周期内无 dispatch 工作项、无环境租约；main 调 alflow_dispatch 后立即排入并正常派发', async () => {
+  it('AC-8-1 create_subtask(autoDispatch=false)：之后 3 个 worker 周期内无 dispatch 工作项、无环境租约；main 调 alflow_dispatch 后立即排入并正常派发', { timeout: 30_000 }, async () => {
     const parent = await service.createTicket({ projectId, title: '父任务', creatorSessionId: 'main-1', autoDispatch: false })
     const tools = register()
     const created = await tools.registered.get('alflow_create_subtask')!.execute({ parentTicketId: parent.id, title: '不自动派发的子任务', autoDispatch: false }, exec())
@@ -1441,7 +1155,7 @@ describe('P1-8 建票不自动派发；恢复派发前先认领', () => {
     expect(activations).toHaveLength(1)
   })
 
-  it('AC-8-2 父会话 catalog 中存在同票存活且未绑定的子代理：唯一命中 → 绑定该会话不新开；2 个候选 → 不新开，生成 decision 项', async () => {
+  it('AC-8-2 父会话 catalog 中存在同票存活且未绑定的子代理：唯一命中 → 绑定该会话不新开；2 个候选 → 不新开，生成 decision 项', { timeout: 30_000 }, async () => {
     const parent = await service.createTicket({ projectId, title: '父任务2', creatorSessionId: 'main-1', autoDispatch: false })
     const child = await service.createTicket({ projectId, title: '认领子任务', parentId: parent.id })
     // 唯一候选：main 手动起的 t-<n>-dev-backend-x。

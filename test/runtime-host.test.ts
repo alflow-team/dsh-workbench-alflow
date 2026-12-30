@@ -246,12 +246,12 @@ describe('host runtime recovery wiring', () => {
     expect(recovered?.recovery.lastError).toBeUndefined()
   })
 
-  it('reattaches a live main Agent without any control message', async () => {
+  it('resumes a live idle main with an open durable turn via a silent retry continuation', async () => {
     const { runtime, messages } = await fixture({ candidate: true, live: true })
     const result = await runtime.runOnce()
     runtime.dispose()
-    expect(result.attached).toEqual(['main:t1'])
-    expect(messages).toEqual([])
+    expect(result.resumed).toEqual(['main:t1'])
+    expect(messages).toEqual([{ kind: 'retry', contentCount: 0 }])
   })
 
   it('does not cold-wake an idle ticket-backed main session without an open turn', async () => {

@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { renameWithRetry } from '../utils/rename-retry'
-import type { HotUpdateProfileSync, ProfileInstallResult } from './hot-update'
+import type {
+  HotUpdateProfileSync,
+  ProfileGenerationInstallRequest,
+  ProfileInstallResult,
+} from './hot-update'
 
 /** Bounded / sanitized diagnostics: pnpm output may contain registry tokens or ANSI noise. */
 const MAX_ERROR_CHARS = 2_000
@@ -54,6 +58,20 @@ export interface ProfilePluginManagerLike {
     name: string
     version: string
   }): Promise<ProfilePackageResult>
+  /**
+   * Generation-managed profile 的官方安装入口：由 pluginManager 的 generation
+   * backend 更新 desired pointer / projection，并返回 restart-required。
+   */
+  installBundle?(
+    spec: string,
+    options?: {
+      expectedName?: string
+      expectedVersion?: string
+      replace?: boolean
+      enabled?: boolean
+      requestId?: string
+    },
+  ): Promise<ProfileChangeResult>
 }
 
 export interface CreateProfileSyncOptions {
@@ -216,6 +234,37 @@ export function createProfileSync(options: CreateProfileSyncOptions): HotUpdateP
         return { ok: true }
       } catch (error) {
         return { ok: false, error: `pluginManager 受锁安装异常：${sanitizeErrorText(error)}` }
+      }
+    },
+    async installGeneration(input: ProfileGenerationInstallRequest): Promise<ProfileInstallResult> {
+      const manager = options.getPluginManager()
+      if (!manager || typeof manager.installBundle !== 'function') {
+        return {
+          ok: false,
+          error: 'DSH pluginManager 没有提供 installBundle；当前 DSH 版本不支持 generation-managed 自更新，请升级 DSH 后重试，或整包重装工作台。',
+        }
+      }
+      try {
+        const result = await manager.installBundle(`file:${input.tgzPath}`, {
+          expectedName: input.packageName,
+          expectedVersion: input.version,
+          replace: true,
+        })
+        if (result.application !== 'restart-required' && result.application !== 'applied') {
+          return {
+            ok: false,
+            error: `pluginManager installBundle 返回 ${result.application ?? '未知'}：${sanitizePnpmOutput(result.error?.diagnostic ?? result.error?.code ?? '未提供错误详情')}`,
+          }
+        }
+        if (result.bundle !== undefined && result.bundle !== input.packageName) {
+          return { ok: false, error: `pluginManager 安装的包不匹配：${result.bundle}` }
+        }
+        if (result.version !== undefined && result.version !== input.version) {
+          return { ok: false, error: `pluginManager 安装的版本不匹配：${result.version}` }
+        }
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: `pluginManager installBundle 异常：${sanitizeErrorText(error)}` }
       }
     },
   }

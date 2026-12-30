@@ -61,7 +61,6 @@ beforeEach(async () => {
   await service.importWorkflow(flowB)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-a' })).id
   // 工具层调用方归属（M-S2）：main-1 登记为项目 main 会话，工具层测试才过得了项目归属校验。
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -72,13 +71,13 @@ afterEach(async () => {
 
 describe('项目多流程：登记与建票', () => {
   it('登记过的流程可以建票；未登记 / 不存在 / 不传分别给出明确结果', async () => {
-    await expect(service.createTicket({ projectId, title: 'x', workflowId: 't-b' })).rejects.toMatchObject({ code: 'workflow_not_registered' })
-    await expect(service.createTicket({ projectId, title: 'x', workflowId: 'no-such' })).rejects.toMatchObject({ code: 'workflow_not_found' })
-    const implicit = await service.createTicket({ projectId, title: '默认流程' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'x', workflowId: 't-b' })).rejects.toMatchObject({ code: 'workflow_not_registered' })
+    await expect(service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'x', workflowId: 'no-such' })).rejects.toMatchObject({ code: 'workflow_not_found' })
+    const implicit = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '默认流程' })
     expect(implicit.workflowId).toBe('t-a')
 
     await service.setProjectWorkflows({ projectId, workflowIds: ['t-a', 't-b'] })
-    const onB = await service.createTicket({ projectId, title: 'B 流程票', workflowId: 't-b' })
+    const onB = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'B 流程票', workflowId: 't-b' })
     expect(onB.workflowId).toBe('t-b')
     expect(onB.status).toBe('b-only')
     expect(onB.workflowSteps.map((s) => s.id)).toEqual(['b-only'])
@@ -106,30 +105,32 @@ describe('项目多流程：登记与建票', () => {
 
   it('子任务继承父任务流程（父任务在非默认流程上）', async () => {
     await service.setProjectWorkflows({ projectId, workflowIds: ['t-a', 't-b'] })
-    const parent = await service.createTicket({ projectId, title: '父', workflowId: 't-b' })
-    const child = await service.createTicket({ projectId, parentId: parent.id, title: '子' })
+    const parent = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '父', workflowId: 't-b' })
+    const child = await service.createTicket({ creatorSessionId: 'main-1', projectId, parentId: parent.id, title: '子' })
     expect(child.workflowId).toBe('t-b')
     expect(child.workflowSteps.map((s) => s.id)).toEqual(['b-only'])
     expect(child.status).toBe('b-only')
   })
 
-  it('工具层：main 用 alflow_import_workflow 建新模板并登记到项目，再用 alflow_create_ticket 选它', async () => {
-    const imported = await tool('alflow_import_workflow').execute(
-      {
-        workflow: {
-          templateId: 't-release',
-          name: '发版流程',
-          version: '1',
-          steps: [{ id: 'plan', title: '排期' }, { id: 'ship', title: '发版' }],
-          edges: [{ from: 'plan', to: 'ship' }],
-          completionModes: [{ id: 'released', name: '已上线', requiresVersion: true }],
-        },
-        projectId,
-      },
-      exec('main-1'),
-    )
+  it('宿主命令（service.importWorkflow + setProjectWorkflows）建新模板并登记到项目，再用 alflow_create_ticket 选它；会话工具层 import / set_project_workflows 一律 host_confirmation_required', async () => {
+    const def = {
+      templateId: 't-release',
+      name: '发版流程',
+      version: '1',
+      steps: [{ id: 'plan', title: '排期' }, { id: 'ship', title: '发版' }],
+      edges: [{ from: 'plan', to: 'ship' }],
+      completionModes: [{ id: 'released', name: '已上线', requiresVersion: true }],
+    }
+    // #142 规则 8：项目流程登记是项目配置，只能走面板确认后的宿主命令（这里是 service）。
+    const deniedImport = await tool('alflow_import_workflow').execute({ workflow: def, projectId }, exec('main-1'))
+    expect(deniedImport).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    const deniedRegister = await tool('alflow_set_project_workflows').execute({ projectId, workflowIds: ['t-a', 't-release'] }, exec('main-1'))
+    expect(deniedRegister).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+
+    const imported = await service.importWorkflow(def)
     expect(imported).toMatchObject({ ok: true, templateId: 't-release' })
-    expect(imported.project.workflowIds).toEqual(['t-a', 't-release'])
+    const registered = await service.setProjectWorkflows({ projectId, workflowIds: ['t-a', 't-release'] })
+    expect(registered.workflowIds).toEqual(['t-a', 't-release'])
 
     const created = await tool('alflow_create_ticket').execute(
       { route: { uiDesign: false, devKind: 'backend' }, projectId, title: '走发版流程', workflowId: 't-release' },
@@ -142,30 +143,23 @@ describe('项目多流程：登记与建票', () => {
       exec('main-1'),
     )
     expect(rejected).toMatchObject({ ok: false, error: { code: 'workflow_not_registered' } })
-
-    const missing = await tool('alflow_set_project_workflows').execute(
-      { projectId, workflowIds: ['t-a', 'no-such'] },
-      exec('main-1'),
-    )
-    expect(missing).toMatchObject({ ok: false, error: { code: 'workflow_not_found' } })
   })
 
-  it('alflow_import_workflow：模板不合法直接拒绝；setDefault 换默认流程', async () => {
-    const bad = await tool('alflow_import_workflow').execute(
-      { workflow: { name: '坏的', steps: [{ id: 'a' }, { id: 'a' }], edges: [] } },
-      exec('main-1'),
-    )
-    expect(bad).toMatchObject({ ok: false, error: { code: 'invalid_workflow' } })
+  it('importWorkflow（宿主命令）：模板不合法直接拒绝；setProjectWorkflows 可切换默认流程', async () => {
+    await expect(service.importWorkflow({ name: '坏的', steps: [{ id: 'a' }, { id: 'a' }], edges: [] } as never))
+      .rejects.toMatchObject({ code: 'invalid_workflow' })
 
-    const good = await tool('alflow_import_workflow').execute(
-      {
-        workflow: { templateId: 't-new', name: '新流程', version: '1', steps: [{ id: 'only', title: '唯一' }], edges: [] },
-        projectId,
-        setDefault: true,
-      },
-      exec('main-1'),
-    )
-    expect(good).toMatchObject({ ok: true, project: { defaultWorkflowId: 't-new' } })
+    const good = await service.importWorkflow({
+      templateId: 't-new', name: '新流程', version: '1', steps: [{ id: 'only', title: '唯一' }], edges: [],
+    })
+    expect(good).toMatchObject({ ok: true, templateId: 't-new' })
+    const project = await service.read().then((r) => r.state.projects.find((p) => p.id === projectId)!)
+    const updated = await service.setProjectWorkflows({
+      projectId,
+      workflowIds: [...new Set([...(project.workflowIds ?? ['t-a', 't-b']), 't-new'])],
+      defaultWorkflowId: 't-new',
+    })
+    expect(updated.defaultWorkflowId).toBe('t-new')
   })
 })
 
@@ -173,7 +167,7 @@ describe('项目多流程：落盘与同步', () => {
   it('新字段过 sanitizeStore 不丢（项目 workflowIds / automations，票 workflowCompletionModes）', async () => {
     await service.setProjectWorkflows({ projectId, workflowIds: ['t-a', 't-b'] })
     await service.setProjectAutomation({ projectId, scheduleId: 'sch-1', workflowId: 't-b', title: '每日班车' })
-    const ticket = await service.createTicket({ projectId, title: 'x', workflowId: 't-b' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'x', workflowId: 't-b' })
     const { state } = await service.read()
     const sanitized = sanitizeStore(JSON.parse(JSON.stringify(state)))
     const project = sanitized.projects.find((p) => p.id === projectId)!

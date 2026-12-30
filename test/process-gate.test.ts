@@ -105,7 +105,6 @@ beforeEach(async () => {
   const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-gate-flow', repoPath: repo, releaseBranch: 'main' })
   projectId = p.id
   // #105：deploy_check / record_deploy 工具按票所属项目校验调用方。
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set())
 })
@@ -116,7 +115,7 @@ afterEach(async () => {
 
 describe('M21 完成门禁', () => {
   it('还有后续节点时迁 done 必须 skipRemaining + 原因', async () => {
-    const t = await service.createTicket({ projectId, title: 'A' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'A' })
     await expect(service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u' })).rejects.toMatchObject({ code: 'remaining_steps' })
     await expect(service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u', skipRemaining: true })).rejects.toMatchObject({ code: 'remaining_steps' })
     const moved = await service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u', skipRemaining: true, skipReason: '本地交付' })
@@ -127,20 +126,20 @@ describe('M21 完成门禁', () => {
   })
 
   it('走到最后一个节点后迁 done 不需要跳过；cancelled 任何时候都不受限', async () => {
-    const t = await service.createTicket({ projectId, title: 'B' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'B' })
     await service.moveTicket({ ticketId: t.id, to: 'review', actor: 'u' })
     await service.moveTicket({ ticketId: t.id, to: 'ship', actor: 'u' })
     const done = await service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u' })
     expect(done.ticket.status).toBe('done')
     expect(done.ticket.skippedSteps).toBeUndefined()
-    const c = await service.createTicket({ projectId, title: 'C' })
+    const c = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'C' })
     const cancelled = await service.moveTicket({ ticketId: c.id, to: 'cancelled', actor: 'u' })
     expect(cancelled.ticket.status).toBe('cancelled')
   })
 
   it('最后一个节点是 finished：executing → done 要跳过；走到 finished 后再 done 不用跳过', async () => {
     const p = await service.createProject({ name: 'K', defaultWorkflowId: 't-kanban-done-node' })
-    const t = await service.createTicket({ projectId: p.id, title: 'D' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: 'D' })
     await service.moveTicket({ ticketId: t.id, to: 'executing', actor: 'u' })
     await expect(service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u' })).rejects.toMatchObject({ code: 'remaining_steps' })
     await service.moveTicket({ ticketId: t.id, to: 'finished', actor: 'u' })
@@ -150,7 +149,7 @@ describe('M21 完成门禁', () => {
   })
 
   it('main 直接上线：recordDeploy 写 deployedAt + deploy 活动；空说明 422', async () => {
-    const t = await service.createTicket({ projectId, title: 'E' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'E' })
     await expect(service.recordDeploy(t.id, '  ')).rejects.toMatchObject({ code: 'empty_deploy_summary' })
     const rev = await git(repo, ['rev-parse', 'HEAD'])
     const deployed = await service.recordDeploy(t.id, '生产部署完成，真机验收通过', 'main', { rev })
@@ -163,7 +162,7 @@ describe('M21 完成门禁', () => {
   })
 
   it('recordDeploy 必须传实际部署 rev；rev 不在主干时拒绝；合法 rev 记录成功', async () => {
-    const t = await service.createTicket({ projectId, title: 'E2' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'E2' })
     await expect(service.recordDeploy(t.id, '缺 rev 上线')).rejects.toMatchObject({ code: 'deploy_rev_required' })
     await expect(service.recordDeploy(t.id, '错误 rev 上线', 'main', { rev: 'deadbeef' })).rejects.toMatchObject({ code: 'deploy_precondition' })
     const rev = await git(repo, ['rev-parse', 'HEAD'])
@@ -174,7 +173,7 @@ describe('M21 完成门禁', () => {
 
   it('alflow_deploy_check 注册且只读返回 rev/clean/ancestor', async () => {
     expect(ALFLOW_TOOLS).toContain('alflow_deploy_check')
-    const t = await service.createTicket({ projectId, title: 'E3' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'E3' })
     const r = await tool('alflow_deploy_check').execute({ ticketId: t.id }, exec('main-1'))
     expect(r.ok).toBe(true)
     expect(r.rev).toBeTruthy()
@@ -184,13 +183,12 @@ describe('M21 完成门禁', () => {
 
   it('alflow_record_deploy 对 main 开放、未绑定会话拒绝；main 工具写 deployedAt', async () => {
     expect(ALFLOW_TOOLS).toContain('alflow_record_deploy')
-    expect(tools.guardFn!({ name: 'alflow_record_deploy', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
-    const t = await service.createTicket({ projectId, title: 'F' })
+    expect(tools.guardFn!({ name: 'alflow_record_deploy', agent: { sessionId: 's-other' } })).toBeUndefined()
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'F' })
     const rev = await git(repo, ['rev-parse', 'HEAD'])
     // 未绑定会话（也不是 main）不能直接调 record_deploy：record_actor_unbound。
     const stranger = await tool('alflow_record_deploy').execute({ ticketId: t.id, summary: 'hotfix 上线', rev }, exec('stranger'))
-    expect(stranger).toMatchObject({ ok: false, error: { code: 'record_actor_unbound' } })
+    expect(stranger).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
     const r = await tool('alflow_record_deploy').execute({ ticketId: t.id, summary: 'hotfix 上线', rev }, exec('main-1'))
     expect(r.ok).toBe(true)
     expect(r.ticket.deployedAt).toBeTruthy()
@@ -219,7 +217,7 @@ describe('待用户验收节点', () => {
   it('预发布后必须经过用户验收：不能直接完成，也不能跳过；验收通过才能上线，不通过打回', async () => {
     await service.importWorkflow(acceptanceFlow)
     const p = await service.createProject({ name: '验收项目', defaultWorkflowId: 't-acceptance' })
-    const t = await service.createTicket({ projectId: p.id, title: '验收票' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: '验收票' })
     await expect(service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u' })).rejects.toMatchObject({ code: 'remaining_steps' })
     await expect(service.moveTicket({ ticketId: t.id, to: 'done', actor: 'u', skipRemaining: true, skipReason: '想跳过验收' })).rejects.toMatchObject({
       code: 'critical_node_not_skippable',
@@ -229,7 +227,7 @@ describe('待用户验收节点', () => {
     const pass = await service.moveTicket({ ticketId: t.id, to: 'production', actor: 'u', verdict: 'pass' })
     expect(pass.ticket.status).toBe('production')
 
-    const rejected = await service.createTicket({ projectId: p.id, title: '验收不通过' })
+    const rejected = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: '验收不通过' })
     await service.moveTicket({ ticketId: rejected.id, to: 'user-acceptance', actor: 'u' })
     const back = await service.moveTicket({ ticketId: rejected.id, to: 'staging', actor: 'u', verdict: 'fail' })
     expect(back.ticket.status).toBe('staging')

@@ -51,7 +51,7 @@ export interface RecoveryDependencies {
   onDeliveryFailed?: (run: RuntimeRun, error: string) => Promise<void>
   onWaitingConfirmation?: (run: RuntimeRun, effects: readonly RuntimeEffect[]) => Promise<void>
   /**
-   * #35：解析这张票的 main 会话（ticket.sessionId → project.mainSessionId）与展示标题。
+   * #35：解析这张票的 owner 会话（ticket.sessionId，缺 owner 时 creatorSessionId）与展示标题。
    * 返回 undefined / sessionId 为空 = 没有可投递的编排会话，走 §F 兜底。
    */
   resolveMain?: (run: RuntimeRun) => Promise<{ sessionId?: string; label?: string } | undefined>
@@ -401,11 +401,18 @@ export async function recoverRuns(deps: RecoveryDependencies): Promise<RecoveryS
         continue
       }
     }
-    if (live) {
+    if (live && agentRunning(live)) {
       await deps.store.claim(run.id, deps.instanceId, now())
       await dismissFailedHistory(run.sessionId, run.id)
       summary.attached.push(run.id)
       log(`重新附着到仍存活的原 Agent：${run.id}`)
+      continue
+    }
+    if (live && run.checkpoint.turnOpen !== true) {
+      // Agent 已加载但处于 idle，且没有打开的 turn：它只是常驻会话，不代表这张历史票
+      // 正在执行。旧逻辑无条件 claim 成 active 并持续续租，会让自动更新永久误以为有任务在跑。
+      if (run.phase !== 'interrupted') await deps.store.setRunPhase(run.id, 'interrupted', now())
+      summary.skipped.push(run.id)
       continue
     }
     if (run.kind === 'main' && run.parentRunId === undefined) {
@@ -437,7 +444,7 @@ export async function recoverRuns(deps: RecoveryDependencies): Promise<RecoveryS
       // Auto-reconciliation may have proved that an old effect never happened.
       // Do not leave the Run in waiting_confirmation after its blocker is gone,
       // even when this main session is not eligible for automatic resumption.
-      if (run.phase === 'waiting_confirmation') {
+      if (run.phase !== 'interrupted') {
         await deps.store.setRunPhase(run.id, 'interrupted', now())
       }
       summary.skipped.push(run.id)

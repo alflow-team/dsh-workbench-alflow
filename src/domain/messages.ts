@@ -140,12 +140,6 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
     channels: ['inbox'], hostFact: true, description: '未委派/委派失败的 unknown 副作用。',
   }),
   entry({
-    messageType: 'user.main_permission_lost', recipient: 'user', legacyType: 'main_changed',
-    resolveCondition: 'permission.restored',
-    actionPolicy: { mode: 'fixed', allowed: [{ label: '重新设为 main', focus: 'main-settings' }], default: { label: '重新设为 main', focus: 'main-settings' } },
-    channels: ['inbox'], description: '受影响会话失去 main 且需用户处理（只登记，本票无生产者）。',
-  }),
-  entry({
     messageType: 'user.app_update', recipient: 'local', legacyType: null,
     resolveCondition: 'update.applied',
     actionPolicy: { mode: 'reserved' },
@@ -162,6 +156,13 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
     resolveCondition: 'account.action_done',
     actionPolicy: { mode: 'reserved' },
     channels: ['inbox'], description: '账号动作（预留，无生产者）。',
+  }),
+  entry({
+    // #142 安全审查 R-8：票 owner 改绑后通知原 owner（用户可见的票级收件箱消息，不再是 recipient=log）。
+    messageType: 'user.owner_rebound', recipient: 'user', legacyType: 'agent_message', legacyKind: 'info',
+    resolveCondition: 'user.replied',
+    actionPolicy: { mode: 'fixed', allowed: [{ label: '查看并处理', focus: 'reply' }], default: { label: '查看并处理', focus: 'reply' } },
+    channels: ['inbox'], description: '票 owner 改绑通知（原 owner 会话失去写权限，只能读取与发消息）。',
   }),
   // ── main ──
   entry({
@@ -228,8 +229,6 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
   entry({ messageType: 'log.auto_resume', recipient: 'log', legacyType: 'agent_message', legacyKind: 'info', resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: '自动续跑通知（不再给用户）。' }),
   entry({ messageType: 'log.startup_recovery', recipient: 'log', legacyType: 'agent_message', legacyKind: 'info', resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: '启动恢复清单（不再给用户）。' }),
   entry({ messageType: 'log.device_transfer', recipient: 'log', legacyType: null, resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: '执行设备转移（不再给用户）。' }),
-  entry({ messageType: 'log.lease_takeover', recipient: 'log', legacyType: null, resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: 'main 租约强制接管（不再给用户）。' }),
-  entry({ messageType: 'log.main_changed', recipient: 'log', legacyType: 'main_changed', resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: 'main 会话变更（仅日志）。' }),
   entry({ messageType: 'log.progress', recipient: 'log', legacyType: 'agent_message', legacyKind: 'info', resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: 'notify_user(info)/进展/里程碑（不再给用户）。' }),
   entry({ messageType: 'log.unknown_legacy', recipient: 'log', legacyType: null, resolveCondition: 'log.recorded', actionPolicy: { mode: 'none' }, channels: ['activity'], description: '无法分类的旧类型/损坏记录（保留 degradedFrom，绝不成为用户待办）。' }),
 ]
@@ -285,6 +284,8 @@ export interface MessageWriteInput {
   producer?: string
   whatUserMustDo?: unknown
   action?: unknown
+  /** 事实的细分原因（如 handoff_environment_required）；缺省沿用注册表的 legacyReason。 */
+  reason?: string
   /** 调用方显式指定 status 只用于重开（pending）；关闭走 resolver。 */
   reopen?: boolean
 }
@@ -338,12 +339,12 @@ export function normalizeMessageAction(entry: MessageRegistryEntry, action: unkn
     }
   }
   const focus = match.focus
-  let surface: 'ticket' | 'project' | 'external'
+  let surface: 'ticket' | 'external'
   if (surfaceRaw) {
-    if (surfaceRaw !== 'ticket' && surfaceRaw !== 'project' && surfaceRaw !== 'external') return { error: 'action.target.surface 只能是 ticket / project / external。' }
+    if (surfaceRaw !== 'ticket' && surfaceRaw !== 'external') return { error: 'action.target.surface 只能是 ticket / external。' }
     surface = surfaceRaw
   } else {
-    surface = focus === 'main-settings' ? 'project' : 'ticket'
+    surface = 'ticket'
   }
   if (surface === 'ticket') {
     if (!(TICKET_FOCUSES as readonly string[]).includes(focus)) return { error: `Ticket 主操作 focus 非法：${focus}。` }
@@ -351,12 +352,6 @@ export function normalizeMessageAction(entry: MessageRegistryEntry, action: unkn
     if (!id) return { error: 'Ticket 主操作必须带 ticketId。' }
     if (ticketId && id !== ticketId) return { error: 'action.target.ticketId 必须与本条消息的 ticketId 一致。' }
     return { action: { kind: focus, label: match.label, target: { surface: 'ticket', ticketId: id, focus: focus as never } } }
-  }
-  if (surface === 'project') {
-    if (focus !== 'main-settings') return { error: 'project 目标只支持 focus=main-settings。' }
-    const id = typeof targetRaw.projectId === 'string' && targetRaw.projectId ? targetRaw.projectId : projectId
-    if (!id) return { error: 'project 主操作必须带 projectId。' }
-    return { action: { kind: 'main-settings', label: match.label, target: { surface: 'project', projectId: id, focus: 'main-settings' } } }
   }
   // external：仅注册表白名单显式允许的类型（当前没有）；review/confirm 等不得由 main 任意填 URL。
   return { error: `${entry.messageType} 不允许 external 目标。` }
@@ -456,9 +451,9 @@ export function defaultWhatUserMustDo(messageType: string): string {
     case 'user.review': return '查看交付物并回复'
     case 'user.confirm': return '确认是否按此继续'
     case 'user.effect_confirm': return '确认副作用结果是否已生效'
-    case 'user.main_permission_lost': return '重新登记 main 会话'
     case 'user.blocking_failure': return '查看并处理故障'
     case 'user.account_action': return '完成账号操作'
+    case 'user.owner_rebound': return '查看改绑通知，确认新的票 owner'
     default: return ''
   }
 }
@@ -525,8 +520,6 @@ function defaultAction(messageType: string, ticketId?: string, projectId?: strin
     case 'user.review': return ticket('reply', '回复', 'reply')
     case 'user.confirm': return ticket('confirm', '去确认', 'confirm')
     case 'user.effect_confirm': return ticket('effect-confirm', '确认结果', 'effect-confirm')
-    case 'user.main_permission_lost':
-      return projectId ? { kind: 'main-settings', label: '重新设为 main', target: { surface: 'project', projectId, focus: 'main-settings' } } : undefined
     case 'user.blocking_failure': return ticket('reply', '查看并处理', 'reply')
     default: return undefined
   }
@@ -583,7 +576,7 @@ function logClassification(messageType: string, reason: string, input: LegacyCla
   }
 }
 
-const KNOWN_INBOX_TYPES: readonly InboxType[] = ['task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message', 'main_changed']
+const KNOWN_INBOX_TYPES: readonly InboxType[] = ['task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message']
 function legacyInboxType(type: string): InboxType {
   return (KNOWN_INBOX_TYPES as readonly string[]).includes(type) ? type as InboxType : 'task_stuck'
 }
@@ -676,7 +669,7 @@ export function classifyLegacyInbox(input: LegacyClassifyInput, ctx?: LegacyClas
           return { ...mainClassification('main.effect_confirm', 'unknown 副作用委派记录 → main 队列', input, ctxClosed ? 'resolved' : 'pending'), contextRequired: false }
         }
         if (/设备/.test(title) && /转移|接管/.test(title + detail)) return { ...logClassification('log.device_transfer', 'host 设备转移 info → log', input), contextRequired: false }
-        if (/租约|强制接管/.test(title)) return { ...logClassification('log.lease_takeover', 'host 租约接管 info → log', input), contextRequired: false }
+        if (/租约|强制接管/.test(title)) return { ...logClassification('log.unknown_legacy', '旧 main 租约提示 → log（已被 #142 废除）', input), contextRequired: false }
         if (/环境模板/.test(title + detail)) {
           return { ...mainClassification('main.env_template_hint', 'host 环境模板提示 → main 队列', input, ctxClosed ? 'resolved' : 'pending'), contextRequired: false }
         }
@@ -719,7 +712,6 @@ export function classifyLegacyInbox(input: LegacyClassifyInput, ctx?: LegacyClas
   if (type === 'env_ready') return { ...logClassification('log.env_ready', '环境就绪 → log（不再给用户）', input), contextRequired: false }
   if (type === 'env_failed') return { ...mainClassification('main.env_failed', '环境开通失败 → main 队列', input, ctxClosed ? 'resolved' : 'pending'), contextRequired: false }
   if (type === 'disk_usage') return { ...mainClassification('main.disk_usage', '磁盘占用告警 → main 队列', input, ctxClosed ? 'resolved' : 'pending'), contextRequired: false }
-  if (type === 'main_changed') return { ...logClassification('log.main_changed', 'main 会话变更 → log（不再给用户）', input), contextRequired: false }
   if (type === 'task_stuck' || type === 'task_timeout') {
     return {
       ...logClassification('log.unknown_legacy', '历史停滞提醒 / #103 退化类型 → log（保留 degradedFrom，不成为用户待办）', input, {
@@ -756,12 +748,13 @@ export interface MessageRecordInput extends MessageWriteInput {
   title?: string
 }
 
-function sameMessageContent(existing: InboxEvent, next: { title?: string; detail?: string; whatUserMustDo?: string; action?: MessageAction; resolveCondition?: string; status: MessageStatus }): boolean {
+function sameMessageContent(existing: InboxEvent, next: { title?: string; detail?: string; whatUserMustDo?: string; action?: MessageAction; resolveCondition?: string; status: MessageStatus; reason?: string }): boolean {
   return (existing.title ?? undefined) === (next.title ?? undefined)
     && (existing.detail ?? '') === (next.detail ?? '')
     && (existing.whatUserMustDo ?? undefined) === (next.whatUserMustDo ?? undefined)
     && JSON.stringify(existing.action ?? null) === JSON.stringify(next.action ?? null)
     && (existing.resolveCondition ?? undefined) === (next.resolveCondition ?? undefined)
+    && (existing.reason ?? undefined) === (next.reason ?? undefined)
     && (existing.status ?? 'pending') === next.status
 }
 
@@ -813,6 +806,7 @@ export function appendMessageToState(state: { inbox?: InboxEvent[]; tickets?: Ar
   const projectId = input.projectId ?? ticket?.projectId
   const scope = projectId ?? input.ticketId ?? 'global'
   const factKey = input.factKey.trim()
+  const reason = cleanText(input.reason, 80)
   const title = typeof input.title === 'string' ? input.title.trim() : ''
   if ([...title].length > 80) throw new MessageWriteError('title_too_long', 'title 最多 80 字符。')
   const detail = typeof input.detail === 'string' ? input.detail : ''
@@ -834,6 +828,7 @@ export function appendMessageToState(state: { inbox?: InboxEvent[]; tickets?: Ar
       action: fields.action ?? existing.action,
       resolveCondition: fields.resolveCondition,
       status: staysClosed ? currentStatus : nextStatus,
+      reason: reason ?? existing.reason,
     }
     if (sameMessageContent(existing, candidate)) return existing
     if (staysClosed) {
@@ -851,6 +846,7 @@ export function appendMessageToState(state: { inbox?: InboxEvent[]; tickets?: Ar
     if (fields.whatUserMustDo) existing.whatUserMustDo = fields.whatUserMustDo
     if (fields.action) existing.action = fields.action
     existing.resolveCondition = fields.resolveCondition
+    if (reason) existing.reason = reason
     existing.revision = (existing.revision ?? 1) + 1
     existing.updatedAt = now
     existing.mergedCount = (existing.mergedCount ?? 1) + 1
@@ -883,7 +879,7 @@ export function appendMessageToState(state: { inbox?: InboxEvent[]; tickets?: Ar
     ...(input.nodeId ? { nodeId: input.nodeId } : {}),
     ...(input.round !== undefined ? { round: input.round } : {}),
     ...(entry.legacyKind ? { kind: entry.legacyKind } : {}),
-    ...(entry.legacyReason ? { reason: entry.legacyReason } : {}),
+    ...((reason ?? entry.legacyReason) ? { reason: reason ?? entry.legacyReason } : {}),
     ...(title ? { title } : {}),
     actor: source.actor,
     detail,

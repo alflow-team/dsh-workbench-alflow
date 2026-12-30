@@ -38,7 +38,6 @@ export function InboxPanel({
   projectNames = {},
   onChanged,
   onOpenTicket,
-  onOpenProject,
   onError,
   highlight,
   filter: filterProp,
@@ -49,8 +48,6 @@ export function InboxPanel({
   projectNames?: Record<string, string>
   onChanged: () => Promise<void>
   onOpenTicket: (ticketId: string, focus?: string) => void
-  /** project target：main-settings → 重新登记当前会话为 main；其它 focus 打开项目设置区。 */
-  onOpenProject?: (projectId: string, focus?: string) => void
   onError: (msg: string) => void
   highlight?: { id: string; seq: number } | null
   /** 受控筛选（父任务入口切到「待你回复」用）；不传则内部状态。 */
@@ -172,7 +169,6 @@ export function InboxPanel({
       if (!ok) setNotice('未读未清，已继续打开处理区')
     }
     if (route.kind === 'ticket') onOpenTicket(route.ticketId, route.focus)
-    else if (route.kind === 'project') onOpenProject?.(route.projectId, route.focus)
     else if (typeof window !== 'undefined') window.open(route.url, '_blank', 'noopener,noreferrer')
   }
 

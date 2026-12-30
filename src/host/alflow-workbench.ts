@@ -167,14 +167,12 @@ export interface TicketStatusInput {
 }
 
 /**
- * #90 QA r1：只读项目信息。dutybot adapter 用它读取项目已登记的 main 会话，
- * 从而把 `main-session` item 指向项目已有的 main 会话本身（而不是新会话）。
+ * #90 QA r1：只读项目信息（#142：项目级 main 已废除，不再暴露 mainSessionId）。
  * 纯读 snapshot，没有任何写入。
  */
 export interface ProjectInfo {
   id: string
   name: string
-  mainSessionId: string | null
   archived: boolean
 }
 
@@ -727,7 +725,7 @@ export class AlflowWorkbenchService {
   }
 
   /**
-   * 只读项目信息（#90 QA r1）：项目本身 + 已登记的 main 会话。
+   * 只读项目信息（#90 QA r1）：项目本身（#142 起不再有项目 main 会话）。
    * 只读 snapshot，不写 AlFlow 数据，也不改任何项目 / 任务状态。
    */
   async projectInfo(projectId: string): Promise<ProjectInfoResult> {
@@ -740,7 +738,6 @@ export class AlflowWorkbenchService {
         project: {
           id: resolved.project.id,
           name: resolved.project.name,
-          mainSessionId: resolved.project.mainSessionId ?? null,
           archived: resolved.project.archived === true,
         },
       }

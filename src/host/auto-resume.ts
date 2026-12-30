@@ -278,7 +278,7 @@ export function buildRecoveryListDirective(input: RecoveryListDirectiveInput): s
   lines.push('## 清单')
   input.candidates.forEach((candidate, index) => {
     const title = truncateText(candidate.title, 60)
-    const session = candidate.sessionId ? '' : ' · 编排会话：无（需要时先 alflow_claim_ticket）'
+    const session = candidate.sessionId ? '' : ' · 编排会话：无（由用户在面板「改绑给当前会话」确认后改绑）'
     lines.push(
       `${index + 1}. #${candidate.ticketNumber}「${title}」· ticketId=${candidate.ticketId} · 当前节点 ${candidate.nodeId}「${candidate.nodeTitle}」· 分类：${RECOVERY_CATEGORY_LABEL[candidate.category]}${session}`,
     )

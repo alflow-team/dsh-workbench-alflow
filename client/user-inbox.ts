@@ -72,8 +72,8 @@ const MESSAGE_LABEL: Record<string, { label: string; tone: MessageTone }> = {
   'user.review': { label: '待你确认', tone: 'accent' },
   'user.confirm': { label: '待你确认', tone: 'accent' },
   'user.effect_confirm': { label: '待你确认', tone: 'accent' },
-  'user.main_permission_lost': { label: '权限提醒', tone: 'danger' },
   'user.blocking_failure': { label: '需要你处理', tone: 'danger' },
+  'user.owner_rebound': { label: '票已改绑', tone: 'neutral' },
 }
 
 /** 父票 UI 规范 §10.3 的标签；未知但合法的 user messageType 用通用标签。 */
@@ -156,7 +156,6 @@ export function isActionFocus(focus: string | undefined): focus is ActionFocus {
 
 export type InboxRoute =
   | { kind: 'ticket'; ticketId: string; focus?: string }
-  | { kind: 'project'; projectId: string; focus?: string }
   | { kind: 'external'; url: string }
 
 /** action.target → 渠道导航；target 不合法返回 null（fail-closed，不猜测）。 */
@@ -165,9 +164,6 @@ export function actionRoute(action: InboxAction | undefined | null): InboxRoute 
   if (!target || typeof target !== 'object') return null
   if (target.surface === 'ticket' && typeof target.ticketId === 'string' && target.ticketId) {
     return { kind: 'ticket', ticketId: target.ticketId, ...(typeof target.focus === 'string' && target.focus ? { focus: target.focus } : {}) }
-  }
-  if (target.surface === 'project' && typeof target.projectId === 'string' && target.projectId) {
-    return { kind: 'project', projectId: target.projectId, ...(typeof target.focus === 'string' && target.focus ? { focus: target.focus } : {}) }
   }
   if (target.surface === 'external' && safeExternalUrl(target.url)) return { kind: 'external', url: target.url as string }
   return null
@@ -190,10 +186,6 @@ export function h5UrlForRoute(route: InboxRoute, base = ''): string {
   if (route.kind === 'ticket') {
     const q = route.focus ? `?focus=${encodeURIComponent(route.focus)}` : ''
     return `${prefix}/m/t/${encodeURIComponent(route.ticketId)}${q}`
-  }
-  if (route.kind === 'project') {
-    const q = route.focus ? `?focus=${encodeURIComponent(route.focus)}` : ''
-    return `${prefix}/m/settings${q}`
   }
   return route.url
 }

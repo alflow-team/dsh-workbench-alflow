@@ -93,12 +93,11 @@ export const USER_TODOS: FixtureMessage[] = [
   }),
   base({
     id: 'u-main-permission-lost',
-    messageType: 'user.main_permission_lost',
-    title: '你已不是项目 main 会话',
-    whatUserMustDo: '如仍需要操作，请重新设为 main',
-    action: { kind: 'claim', label: '查看 main 设置', target: { surface: 'project', projectId: 'p-1', focus: 'main-settings' } },
-    ticketId: undefined,
-    ticketNumber: undefined,
+    messageType: 'user.review',
+    title: '请确认交付物',
+    whatUserMustDo: '查看交付物并回复',
+    action: { kind: 'reply', label: '回复', target: { surface: 'ticket', ticketId: 't-1', focus: 'reply' } },
+    ticketId: 't-1',
   }),
   base({
     id: 'u-external',

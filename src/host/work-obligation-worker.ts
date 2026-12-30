@@ -271,7 +271,15 @@ export function createWorkObligationWorker(deps: {
     decisionKindForWait = undefined
     holdReasonForWait = undefined
     const ticket = await currentTicket(item)
-    if (ticket && !ticket.archived && !isFinalStatus(ticket.status) && ticket.status !== item.nodeId
+    // #140：工作项指向的票在本机 store 已不存在（删除 / 归档清理 / 跨设备未拉到）→ 直接关闭，
+    // 不得再对它 setWaitReason。此前两张 12-22 已删票的 advance 项仍是 waiting_user，worker 每 tick
+    // 对着幽灵 id 翻转 waiting_human ↔ idle，8 小时写了 2661 条 patch 进 outbox，把 flush 拖死。
+    if (!ticket) {
+      await deps.service.completeWorkObligation(item.id, now(), { closedReason: 'ticket_missing' })
+      log(`工作项收口：#${String(item.ticketId).slice(0, 8)} ${item.nodeId} 指向的任务不存在，已关闭`)
+      return 'done'
+    }
+    if (!ticket.archived && !isFinalStatus(ticket.status) && ticket.status !== item.nodeId
       && (item.kind === 'dispatch' || item.kind === 'recover')) {
       // #41 B2：租约期间票离开了该节点（或修复前遗留的项）——不再静默丢弃，关闭时留原因并给票写说明。
       await deps.service.completeWorkObligation(item.id, now(), { closedReason: 'node_not_current' })
@@ -297,7 +305,7 @@ export function createWorkObligationWorker(deps: {
         await deps.service.setWaitReason(
           item.ticketId,
           'waiting_human',
-          '等待编排会话接管（任意会话 alflow_claim_main 即可继承）',
+          '等待 owner 接管（owner 失联 / 孤儿票由用户在面板「改绑给当前会话」确认后改绑）',
           'host',
           { dedupeExisting: true },
         )
@@ -308,7 +316,6 @@ export function createWorkObligationWorker(deps: {
         ...(ref?.round !== undefined ? { round: ref.round } : {}),
         reason: 'decision_required',
         detail: kind === 'orchestration' ? `等待编排会话处理：${item.reason}` : `需要处理：${item.reason}`,
-        reopenRead: true,
       })
       await deps.service.setWaitReason(
         item.ticketId,
@@ -372,7 +379,6 @@ export function createWorkObligationWorker(deps: {
           await deps.service.notifyResultMissing(item.ticketId, item.nodeId, undefined, {
             reason: 'decision_required',
             detail: `等待编排会话处理：QA 以替代证据通过（${ticket.functionalTest.evidenceReason ?? '未填写原因'}），但项目 / 节点未声明接受替代证据。两条路：alflow_move_ticket(overrideReason) 放行，或 alflow_set_project_evidence_policy(accept) 声明接受（改后由宿主自动推进）。`,
-            reopenRead: true,
           })
           await deps.service.setWaitReason(
             item.ticketId,
@@ -400,7 +406,6 @@ export function createWorkObligationWorker(deps: {
             await deps.service.notifyResultMissing(item.ticketId, item.nodeId, undefined, {
               reason: 'decision_required',
               detail: `进入用户验收前无法准备预览：${detail}`,
-              reopenRead: true,
             })
             await deps.service.setWaitReason(
               item.ticketId,
@@ -416,7 +421,6 @@ export function createWorkObligationWorker(deps: {
           await deps.service.notifyResultMissing(item.ticketId, item.nodeId, undefined, {
             reason: 'decision_required',
             detail: decisionKindForWait === 'orchestration' ? `等待编排会话处理：${message}` : message,
-            reopenRead: true,
           })
           await deps.service.setWaitReason(
             item.ticketId,
@@ -469,7 +473,6 @@ export function createWorkObligationWorker(deps: {
         await deps.service.notifyResultMissing(item.ticketId, item.nodeId, undefined, {
           reason: 'decision_required',
           detail: `派发前无法准备 worktree：${message}`,
-          reopenRead: true,
         })
         await deps.service.setWaitReason(
           item.ticketId,
@@ -557,7 +560,6 @@ export function createWorkObligationWorker(deps: {
       await deps.service.notifyResultMissing(item.ticketId, item.nodeId, undefined, {
         reason: 'decision_required',
         detail: `节点 ${item.nodeId} 有 ${started.candidates} 个未绑定的存活子代理（${started.names.join('、')}），宿主不再新开；请 alflow_bind_node_child 绑定其中一个，或中断多余的。`,
-        reopenRead: true,
       })
       await deps.service.setWaitReason(item.ticketId, 'waiting_human', `节点 ${item.nodeId} 存在多个未绑定子代理，等待 main 处理`, 'host', { dedupeExisting: true })
       return 'waiting'
@@ -665,7 +667,6 @@ export function createWorkObligationWorker(deps: {
                 detail: isDispatch
                   ? `节点 ${item.nodeId} 的子代理连续 ${item.attempts} 次启动 / 执行失败：${message}\n建议：alflow_dispatch(force=true) 重派，或为该角色换模型（alflow_set_role_model）。`
                   : `自动执行连续失败 ${item.attempts} 次：${message}`,
-                reopenRead: true,
               }).catch(() => undefined)
               await deps.service.setWaitReason(
                 item.ticketId,

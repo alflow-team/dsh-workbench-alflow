@@ -130,7 +130,7 @@ describe('service + TaskEnvelope', () => {
     service.setRoles(registry)
     await service.importWorkflow(flow)
     const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-roles' })
-    const t = await service.createTicket({ projectId: p.id, title: 'x' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: 'x' })
     const a = await service.dispatch({ ticketId: t.id, nodeId: 'a' })
     expect(a.task.context.role).toEqual({ id: 'developer', label: '研发部' })
     expect(a.task.context.rolePrompt).toMatch(/研发部/)
@@ -148,12 +148,12 @@ describe('service + TaskEnvelope', () => {
     service.setRoles(registry)
     await service.importWorkflow(flow)
     const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-roles' })
-    const t = await service.createTicket({ projectId: p.id, title: 'x' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: 'x' })
     const a = await service.dispatch({ ticketId: t.id, nodeId: 'a' })
     expect(a.task.context.rolePrompt).toBe('【覆盖】只保留稳定职责。')
   })
 
-  it('工具 alflow_list_roles 开放且按项目类型筛选；工具层支持创建/修改/删角色与配模型', async () => {
+  it('工具 alflow_list_roles 开放且按项目类型筛选；角色写工具会话层一律 host_confirmation_required', async () => {
     class FakeTools implements ToolRuntimeLike {
       registered = new Map<string, { name: string; execute(args: any, exec: any): Promise<any> }>()
       guardFn?: (e: any) => string | undefined
@@ -178,27 +178,19 @@ describe('service + TaskEnvelope', () => {
     expect(r.roles.map((x: { role: string }) => x.role)).toContain('code_reviewer')
     expect(r.roles.map((x: { role: string }) => x.role)).toContain('ui_designer')
 
-    const created = await tools.registered.get('alflow_create_role')!.execute(
-      { role: 'data_analyst', label: '数据分析师', aliases: ['da'], systemPrompt: '负责指标分析', provider: 'deepseek-official', model: 'deepseek-flash', effort: 'high' },
-      ctx,
-    )
-    expect(created.ok).toBe(true)
-    expect(created.role).toMatchObject({ role: 'data_analyst', label: '数据分析师', model: { provider: 'deepseek-official', model: 'deepseek-flash', effort: 'high' } })
-
-    const updated = await tools.registered.get('alflow_update_role')!.execute({ id: 'data_analyst', label: '资深数据分析师' }, ctx)
-    expect(updated.ok).toBe(true)
-    expect(updated.role.label).toBe('资深数据分析师')
-
-    const setModel = await tools.registered.get('alflow_set_role_model')!.execute(
-      { id: 'ui_designer', provider: 'deepseek-official', model: 'deepseek-v4-pro', effort: 'high' },
-      ctx,
-    )
-    expect(setModel.ok).toBe(true)
-    expect(setModel.role.model).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro', effort: 'high' })
-
-    const deleted = await tools.registered.get('alflow_delete_role')!.execute({ id: 'data_analyst' }, ctx)
-    expect(deleted.ok).toBe(true)
+    // #142 规则 8：角色 / 模型配置属于全局配置，会话工具层一律 host_confirmation_required；
+    // 真正执行只走面板确认后的宿主命令（roles.*）。
+    for (const [name, args] of [
+      ['alflow_create_role', { role: 'data_analyst', label: '数据分析师', systemPrompt: '负责指标分析' }],
+      ['alflow_update_role', { id: 'data_analyst', label: '资深数据分析师' }],
+      ['alflow_set_role_model', { id: 'ui_designer', provider: 'deepseek-official', model: 'deepseek-v4-pro' }],
+      ['alflow_delete_role', { id: 'data_analyst' }],
+    ] as const) {
+      const denied = await tools.registered.get(name)!.execute(args, ctx)
+      expect(denied, name).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    }
     expect(await registry.get('data_analyst')).toBeUndefined()
+    expect((await registry.get('ui_designer'))?.model).toBeUndefined()
   })
 
   it('内置与自定义角色都可配置专属大模型并持久化，清空后恢复默认', async () => {
@@ -229,8 +221,7 @@ describe('service + TaskEnvelope', () => {
     await service.importWorkflow(flow)
     const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-roles' })
     // #105：bind_node_child 工具按票所属项目校验调用方。
-    await service.setMainSession(p.id, 'main-1', { hostAuthorized: true })
-    const t = await service.createTicket({ projectId: p.id, title: '按角色选模型' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: '按角色选模型' })
     const d = await service.dispatch({ ticketId: t.id, nodeId: 'a', orchestratorSessionId: 'main-1' })
     expect(d.launch.model).toEqual({ provider: 'deepseek', model: 'deepseek-v4.1-pro', effort: 'high' })
 

@@ -86,7 +86,7 @@ describe('#55 R4 dispatch 排队可见 + 超时告警', () => {
     })
     const snapshot = await service.orchestrationSnapshot({ projectId })
     expect(snapshot.queued[0]).toMatchObject({ itemId: 'unreachable', reason: 'orchestrator_unreachable' })
-    expect(snapshot.queued[0]!.suggestedAction).toContain('alflow_claim_main')
+    expect(snapshot.queued[0]!.suggestedAction).toContain('改绑')
   })
 
   it('AC-19 pending 且已到可领取时间超过阈值：20 个周期只写一条 queue-stuck:<itemId>；工作项完成后该事件 read=true', async () => {

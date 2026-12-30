@@ -55,7 +55,6 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-resume' })).id
   // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——测试里的 main-1 是项目 main。
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   seq = 0
 })
 afterEach(async () => {
@@ -75,7 +74,7 @@ interface TicketOptions {
 /** 建一张停在 nodeId 的票：dispatch 写 main 会话与第 1 轮，bind 子会话。 */
 async function ticketAt(nodeId: string, options: TicketOptions = {}) {
   seq += 1
-  const created = await service.createTicket({ projectId, title: `票 ${seq}` })
+  const created = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: `票 ${seq}` })
   await service.moveTicket({ ticketId: created.id, to: nodeId, actor: 'u' })
   await service.dispatch({ ticketId: created.id, nodeId, orchestratorSessionId: 'main-1' })
   const sessionId = options.sessionId === null ? null : (options.sessionId ?? `child-${seq}`)
@@ -100,7 +99,7 @@ async function ticketAt(nodeId: string, options: TicketOptions = {}) {
 /** 建一张停在 nodeId、当前节点没有派发轮次的票（可带编排会话 / 指定 updatedAt）。 */
 async function stalledAt(nodeId: string, options: { sessionId?: string | null; title?: string; updatedAt?: number } = {}) {
   seq += 1
-  const created = await service.createTicket({ projectId, title: options.title ?? `停滞票 ${seq}` })
+  const created = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: options.title ?? `停滞票 ${seq}` })
   await service.moveTicket({ ticketId: created.id, to: nodeId, actor: 'u' })
   await store.update((state: any) => {
     const ticket = state.tickets.find((t: any) => t.id === created.id)!
@@ -123,7 +122,7 @@ async function ticketEnteredThenDispatched(
 ) {
   const base = clock
   seq += 1
-  const created = await service.createTicket({ projectId, title: options.title ?? `真实顺序票 ${seq}` })
+  const created = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: options.title ?? `真实顺序票 ${seq}` })
   clock = base - 180_000
   await service.moveTicket({ ticketId: created.id, to: nodeId, actor: 'u' })
   clock = base - 120_000
@@ -206,10 +205,10 @@ describe('候选筛选（listAutoResumeCandidates）', () => {
   it('已回写 / 已离开节点 / 无 step / 归档 / 终态都不进候选', async () => {
     const finished = await ticketAt('dev-backend', { startedAt: clock - 120_000, finishedAt: clock - 60_000 })
     // 状态在 start、nodeSessions 里却有 dev-backend：不是当前节点
-    const otherNode = await service.createTicket({ projectId, title: '别的节点' })
+    const otherNode = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '别的节点' })
     await service.dispatch({ ticketId: otherNode.id, nodeId: 'dev-backend', orchestratorSessionId: 'main-1' })
     await service.bindNodeChild(otherNode.id, 'dev-backend', 'child-other')
-    const ghost = await service.createTicket({ projectId, title: '幽灵节点' })
+    const ghost = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '幽灵节点' })
     await store.update((state: any) => {
       const ticket = state.tickets.find((t: any) => t.id === ghost.id)!
       ticket.status = 'ghost'
@@ -306,7 +305,7 @@ describe('落盘标记（markNodeInterrupted / markAutoResumeFailed）', () => {
     expect(await service.markNodeInterrupted(finished.id, 'dev-backend', { reason: 'gone' })).toEqual({ marked: false })
 
     // 状态在 start、节点里有轮次：不是当前节点，不标记
-    const other = await service.createTicket({ projectId, title: '非当前节点' })
+    const other = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '非当前节点' })
     await service.dispatch({ ticketId: other.id, nodeId: 'dev-backend', orchestratorSessionId: 'main-1' })
     expect(await service.markNodeInterrupted(other.id, 'dev-backend', { reason: 'gone' })).toEqual({ marked: false })
   })
@@ -709,21 +708,6 @@ describe('watcher.runOnce（AC73/AC74/AC75/AC77）', () => {
     expect((await refOf(ticket.id, 'dev-backend')).autoResume).toBeUndefined()
     expect((await mainQueue()).some((e) => e.messageType === 'main.resume_blocked' && e.ticketId === ticket.id)).toBe(true)
     watcher.dispose()
-  })
-
-  it('审查 r1 P2：票无 sessionId 但项目有 main → 自动续跑用项目 main（不再 blocked no_main_session）', async () => {
-    const ticket = await ticketAt('dev-backend', { startedAt: clock - 120_000 })
-    await store.update((state: any) => {
-      delete state.tickets.find((t: any) => t.id === ticket.id)!.sessionId
-      state.projects.find((p: any) => p.id === projectId)!.mainSessionId = 'main-1'
-    })
-    const { deps, prompts } = fakeDeps()
-    const watcher = createAutoResumeWatcher(deps)
-    const result = await watcher.runOnce()
-    watcher.dispose()
-    expect(prompts).toHaveLength(1)
-    expect(prompts[0]!.sessionId).toBe('main-1')
-    expect(result.outcomes.find((o) => o.ticketId === ticket.id)?.action).toBe('resumed')
   })
 
   it('sessionController 缺失 / 抛错 / accepted=false：status=failed + main.resume_blocked，不重试', async () => {

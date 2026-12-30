@@ -82,7 +82,7 @@ describe('#90 host write bridge is gone', () => {
     expect(result?.error?.code).toBe('forbidden')
   })
 
-  it('projectInfo is read-only: returns the project + registered mainSessionId without mutating state', async () => {
+  it('projectInfo is read-only: returns the project without mainSessionId (#142) and without mutating state', async () => {
     const created = await post('/api/alflow/command', { op: 'project.create', input: { name: '只读项目' } })
     const projectId = (created.body as { result?: { id?: string } }).result?.id
     expect(projectId).toBeTruthy()
@@ -90,16 +90,9 @@ describe('#90 host write bridge is gone', () => {
     const info = (service.projectInfo as (projectId: string) => Promise<Record<string, unknown>>).bind(service)
     const before = await call('/api/alflow/state')
     const first = await info(projectId!)
-    expect(first).toMatchObject({ ok: true, project: { id: projectId, name: '只读项目', mainSessionId: null } })
+    expect(first).toMatchObject({ ok: true, project: { id: projectId, name: '只读项目' } })
+    expect((first as { project?: Record<string, unknown> }).project).not.toHaveProperty('mainSessionId')
     expect(await call('/api/alflow/state')).toEqual(before)
-
-    // 用户在面板显式登记 main（宿主命令）之后，projectInfo 只读出 mainSessionId。
-    const claimed = await post('/api/alflow/command', { op: 'session.claimMain', input: { projectId, sessionId: 'main-session-1' } })
-    expect(claimed.body.ok).toBe(true)
-    const afterClaim = await call('/api/alflow/state')
-    const second = await info(projectId!)
-    expect(second).toMatchObject({ ok: true, project: { id: projectId, mainSessionId: 'main-session-1' } })
-    expect(await call('/api/alflow/state')).toEqual(afterClaim)
 
     const missing = await info('no-such-project')
     expect(missing).toMatchObject({ ok: false, error: { code: 'project_not_found' } })

@@ -58,7 +58,15 @@ export function latestAssistantTextAfter(transcript: Transcript, askedAt: number
 
 type LogEvent = { type?: string; time?: number; data?: { message?: { role?: string; content?: unknown }; content?: unknown } }
 const logText = (e: LogEvent): string => eventMessageText(e?.data?.message?.content) || eventMessageText(e?.data?.content)
-const isAlflowUserReply = (e: LogEvent): boolean => e?.type === 'user/message' && logText(e).includes('[AlFlow 用户回复]')
+/**
+ * #142 代码审查 r6 B-1R：真实用户回复的投递文本第一行恒为 `[AlFlow 用户回复]`（ticket-session.ts 拼装）。
+ * 必须锚定开头并排除 `[会话消息` 头：其它会话消息的原文不转义，正文里写同名标记不得冒充用户回复边界。
+ */
+const isAlflowUserReply = (e: LogEvent): boolean => {
+  if (e?.type !== 'user/message') return false
+  const text = logText(e).trimStart()
+  return !text.startsWith('[会话消息') && text.startsWith('[AlFlow 用户回复]')
+}
 
 /**
  * 按票归属 main 的回话：找这条票自己的用户回复消息（header 带 `任务：#N「`），
@@ -101,11 +109,15 @@ export function createSessionEventWatcher(deps: SessionEventDeps) {
     if (event.type === 'compaction/summary') {
       void (async () => {
         const { state } = await readSnapshot()
-        const project = state.projects.find((p) => p.mainSessionId === sessionId)
+        // #142：按票 owner（sessionId / 别名）找到本会话负责的项目；不再有项目 main。
+        const project = state.projects.find((p) => state.tickets.some((t) =>
+          !t.archived
+          && t.projectId === p.id
+          && (t.sessionId === sessionId || (t.sessionAliases ?? []).includes(sessionId))))
         if (!project) return
         const snapshot = await deps.service.orchestrationSnapshot({ projectId: project.id, filter: 'needs_decision', limit: 8 })
         await deps.sendCheckpoint?.(sessionId, checkpointText(snapshot))
-        log(`compaction/summary → 检查点已注入 main ${sessionId.slice(0, 8)}`)
+        log(`compaction/summary → 检查点已注入 owner ${sessionId.slice(0, 8)}`)
       })().catch((error) => warn(`compaction 检查点失败：${(error as Error).message}`))
       return
     }

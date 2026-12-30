@@ -7,7 +7,6 @@ import { isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 export interface AlflowVisibilityProject {
   id: string
-  mainSessionId?: string
   workspaceId?: string
   repoPath?: string
   worktreesRoot?: string
@@ -116,7 +115,6 @@ export function buildAlflowVisibilityIndex(
   }
 
   for (const project of state.projects) {
-    if (project.mainSessionId) sessions.add(project.mainSessionId)
     if (project.workspaceId) {
       workspaces.add(project.workspaceId)
       addRoot(workspacePaths?.get(project.workspaceId))
@@ -204,7 +202,7 @@ export interface AgentVisibilityManagerDeps {
 
 /**
  * 管理每个 live Agent scope 的 deny 限制。restriction 随 Agent scope 生命周期自动
- * 释放；这里保留 disposer，使 claimMain / bind 后能在同一进程立即恢复工具可见性。
+ * 释放；这里保留 disposer，使 bind / 改绑后能在同一进程立即恢复工具可见性。
  */
 export function createAlflowVisibilityManager(deps: AgentVisibilityManagerDeps) {
   const restrictions = new Map<object, RestrictionRecord>()

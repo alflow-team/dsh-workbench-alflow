@@ -29,12 +29,12 @@ const message = (over: Partial<InboxEvent> = {}) =>
   event('agent_message', { title: '需求评审完成，请验收 PRD', kind: 'review', detail: 'PRD 在 docs/09。', ...over })
 
 describe('类型标签（Record<InboxType, string> 强制补全）', () => {
-  it('8 种事件都有中文标签，agent_message = Agent 留言，main_changed = main 会话变更', () => {
+  it('7 种现行事件都有中文标签，agent_message = Agent 留言；已废除的 main_changed 只走通用「提醒」', () => {
     expect(Object.keys(INBOX_TYPE_LABEL).sort()).toEqual(
-      ['agent_message', 'disk_usage', 'env_failed', 'env_ready', 'main_changed', 'task_stuck', 'task_timeout', 'user_action_required'].sort(),
+      ['agent_message', 'disk_usage', 'env_failed', 'env_ready', 'task_stuck', 'task_timeout', 'user_action_required'].sort(),
     )
     expect(INBOX_TYPE_LABEL.agent_message).toBe('Agent 留言')
-    expect(INBOX_TYPE_LABEL.main_changed).toBe('main 会话变更')
+    expect((INBOX_TYPE_LABEL as Record<string, string>).main_changed).toBeUndefined()
     expect(inboxTypeLabel(message())).toBe('Agent 留言')
   })
 
@@ -45,7 +45,7 @@ describe('类型标签（Record<InboxType, string> 强制补全）', () => {
     expect(inboxTypeLabel(event('env_ready'))).toBe('测试环境就绪')
     expect(inboxTypeLabel(event('env_failed'))).toBe('测试环境失败')
     expect(inboxTypeLabel(event('disk_usage'))).toBe('磁盘水位')
-    expect(inboxTypeLabel(event('main_changed'))).toBe('main 会话变更')
+    expect(inboxTypeLabel('main_changed' as never)).toBe('提醒')
   })
 })
 

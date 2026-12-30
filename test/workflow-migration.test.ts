@@ -10,6 +10,7 @@ import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import { ALFLOW_TOOLS, registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
 import { WORK_OBLIGATION_ENGINE_VERSION, type Ticket, type WorkflowDef } from '../src/domain/types'
+import { seedOwnerTicket } from './helpers/owners'
 
 type AnyTool = { name: string; description?: string; parameters?: unknown; execute(args: any, exec: any): Promise<any> }
 
@@ -99,7 +100,7 @@ const readActivities = async (id: string) => (await service.read()).state.activi
 
 /** 建一张旧流程票并直接摆到指定节点（fixture：绕过流转边，聚焦迁移本身）。 */
 const legacyTicketAt = async (nodeId: string, patch: (ticket: Ticket) => void = () => undefined): Promise<string> => {
-  const ticket = await service.createTicket({ projectId, title: `旧票@${nodeId}`, workflowId: 'software-dev-standard' })
+  const ticket = await service.createTicket({ creatorSessionId: 'main-p', projectId, title: `旧票@${nodeId}`, workflowId: 'software-dev-standard' })
   await store.update((state) => {
     const current = state.tickets.find((t) => t.id === ticket.id)!
     current.status = nodeId
@@ -148,9 +149,7 @@ beforeEach(async () => {
   await service.importWorkflow(unregisteredFlow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 'software-dev-standard' })).id
   await service.setProjectWorkflows({ projectId, workflowIds: ['software-dev-standard', 'req-flow'] })
-  await service.setMainSession(projectId, 'main-p', { hostAuthorized: true })
   otherProjectId = (await service.createProject({ name: 'Q', defaultWorkflowId: 'software-dev-standard' })).id
-  await service.setMainSession(otherProjectId, 'main-q', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-p', 'main-q', 'bound-p', 'bound-q', 'stranger']))
 })
@@ -229,7 +228,7 @@ describe('换流程迁移：成功路径', () => {
     expect(activity.text).toContain('req-flow')
     expect(activity.text).toContain('节点 code-review → code-review')
     expect(activity.text).toContain('理由：旧流程在本项目退役')
-    expect(activity.text).toContain('由项目 main 会话 main-p 发起')
+    expect(activity.text).toContain('由票 #1 的 owner 会话 main-p 发起')
   })
 
   it('目标节点显式指定：负责角色跟着目标节点走；旧节点名补记；旧节点待办收口', async () => {
@@ -334,6 +333,8 @@ describe('换流程迁移：成功路径', () => {
 
 describe('换流程迁移：拒绝条件（失败时票完全不变）', () => {
   it('票已归档 → ticket_archived', async () => {
+    // 归档票不算项目归属来源；另建一张 live 票让 main-p 仍具备该项目 owner 身份，才能走到 ticket_archived 判定。
+    await seedOwnerTicket(service, projectId, 'main-p')
     const ticketId = await legacyTicketAt('code-review', (t) => {
       t.archived = true
     })
@@ -422,7 +423,7 @@ describe('换流程迁移：拒绝条件（失败时票完全不变）', () => {
 
   it('调用方不是该项目 main 会话 / 绑在别的项目票上的会话 → workflow_caller_project_mismatch', async () => {
     const ticketId = await legacyTicketAt('code-review')
-    const otherTicket = await service.createTicket({ projectId: otherProjectId, title: 'Q 的票' })
+    const otherTicket = await service.createTicket({ creatorSessionId: 'main-q', projectId: otherProjectId, title: 'Q 的票' })
     await service.bindSession(otherTicket.id, 'bound-q', { hostAuthorized: true })
     for (const sessionId of ['main-q', 'bound-q', 'stranger']) {
       await expectRejectedUnchanged(ticketId, 'workflow_caller_project_mismatch', () =>
@@ -449,7 +450,7 @@ describe('换流程迁移：调用方归属放行', () => {
       { targetWorkflowId: 'req-flow', targetNodeId: 'code-review' },
       'main-p',
     )
-    expect(mainResult.activity.text).toContain('由项目 main 会话 main-p 发起')
+    expect(mainResult.activity.text).toContain('由票 #1 的 owner 会话 main-p 发起')
 
     const viaBound = await legacyTicketAt('merge')
     await service.bindSession(viaBound, 'bound-p', { hostAuthorized: true })
@@ -460,7 +461,7 @@ describe('换流程迁移：调用方归属放行', () => {
     )
     expect(boundResult.ticket.workflowId).toBe('req-flow')
     expect(boundResult.activity.actorSessionId).toBe('bound-p')
-    expect(boundResult.activity.text).toMatch(/由绑定在 #\d+ 的会话 bound-p 发起/)
+    expect(boundResult.activity.text).toMatch(/由票 #\d+ 的 owner 会话 bound-p 发起/)
   })
 })
 
@@ -566,7 +567,7 @@ describe('换流程迁移：工具层', () => {
     expect((await readTicket(ticketId)).workflowId).toBe('req-flow')
   })
 
-  it('解析不出调用会话 → workflow_caller_unidentified；别的项目的 main → workflow_caller_project_mismatch；都不写任何东西', async () => {
+  it('解析不出调用会话 → workflow_caller_unidentified；非 owner → ticket_not_owner；都不写任何东西', async () => {
     const ticketId = await legacyTicketAt('code-review')
     const before = await readTicket(ticketId)
     const activitiesBefore = await readActivities(ticketId)
@@ -578,17 +579,18 @@ describe('换流程迁移：工具层', () => {
     )
     expect(anonymous).toMatchObject({ ok: false, error: { code: 'workflow_caller_unidentified' } })
 
+    // #142：票级写工具非 owner 一律 ticket_not_owner（含别的项目的会话 / 未拥有该票的会话）。
     const stranger = await tool('alflow_migrate_ticket_workflow').execute(
       { ticketId, targetWorkflowId: 'req-flow', targetNodeId: 'code-review' },
       exec('stranger'),
     )
-    expect(stranger).toMatchObject({ ok: false, error: { code: 'workflow_caller_project_mismatch' } })
+    expect(stranger).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
 
     const otherMain = await tool('alflow_migrate_ticket_workflow').execute(
       { ticketId, targetWorkflowId: 'req-flow', targetNodeId: 'code-review' },
       exec('main-q'),
     )
-    expect(otherMain).toMatchObject({ ok: false, error: { code: 'workflow_caller_project_mismatch' } })
+    expect(otherMain).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
 
     const missingNode = await tool('alflow_migrate_ticket_workflow').execute(
       { ticketId, targetWorkflowId: 'req-flow', targetNodeId: 'legacy-only' },
@@ -633,9 +635,9 @@ describe('换流程迁移：工具层', () => {
       expect(description).toContain(code)
     }
     expect(tool('alflow_suggest_workflow_migration').description ?? '').toContain('需要人工指定目标节点')
-    // 非 main 会话被守卫拒绝（工具内部再按项目归属校验）。
-    expect(tools.guardFn!({ name: 'alflow_migrate_ticket_workflow', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
-    expect(tools.guardFn!({ name: 'alflow_suggest_workflow_migration', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
+    // #142：普通会话 guard 放行，写操作在 handler 内按发版票 / 目标票 owner 校验。
+    expect(tools.guardFn!({ name: 'alflow_migrate_ticket_workflow', agent: { sessionId: 's-other' } })).toBeUndefined()
+    expect(tools.guardFn!({ name: 'alflow_suggest_workflow_migration', agent: { sessionId: 's-other' } })).toBeUndefined()
   })
 })
 
@@ -707,7 +709,7 @@ describe('换流程迁移：终态票（allowFinal）', () => {
     expect(activity.text).toContain('终态票')
     expect(activity.text).toContain('状态保持 done')
     expect(activity.text).toContain('理由：旧流程在本项目退役')
-    expect(activity.text).toContain('由项目 main 会话 main-p 发起')
+    expect(activity.text).toContain('由票 #1 的 owner 会话 main-p 发起')
   })
 
   it('cancelled 票同样保持 cancelled', async () => {
@@ -734,6 +736,7 @@ describe('换流程迁移：终态票（allowFinal）', () => {
     await expectRejectedUnchanged(unknownNode, 'unknown_target', () =>
       service.migrateTicketWorkflow(unknownNode, { targetWorkflowId: 'req-flow', targetNodeId: 'legacy-only', allowFinal: true }, 'main-p'),
     )
+    await seedOwnerTicket(service, projectId, 'main-p')
     const archived = await legacyTicketAt('done', (t) => {
       t.archived = true
     })

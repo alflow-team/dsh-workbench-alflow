@@ -6,7 +6,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { version as WORKBENCH_VERSION } from '../../package.json'
 import type { WorkbenchService } from '../domain/service'
-import { ORCHESTRATION_PROTOCOL, ServiceError, shortSessionId } from '../domain/service'
+import { ORCHESTRATION_PROTOCOL, ServiceError, TICKET_NOT_OWNER_MESSAGE, isTicketOwner, shortSessionId } from '../domain/service'
 import { withUntrustedNote } from '../domain/cross-device'
 import { readChildSurface, resolveChildByCatalog } from '../host/child-session'
 import { PlatformServices, agentIsRunning, interruptChild, sessionIdentityOf } from '../host/platform-services'
@@ -167,7 +167,7 @@ function isSubagentOrigin(host: HostServices | undefined, exec: unknown, session
       const header = sessionHeaderOf(agents?.get?.(sessionId))
       if (isChildHeader(header)) return true
     } catch {
-      // 查不到宿主 agent 不代表放行：claim_main 的其余校验仍然生效
+      // 查不到宿主 agent 不代表放行：其余归属校验仍然生效
     }
   }
   return false
@@ -200,7 +200,7 @@ function recordCallerDenied(binding: { ticketId: string; nodeId: string } | unde
       : {
           code: 'record_actor_unbound',
           message:
-            '当前会话未绑定到本任务的节点，不能回写结果；结果由绑定在该节点上的子会话回写，子代理确实无法回写时由项目 main 会话显式代签。',
+            '当前会话未绑定到本任务的节点，不能回写结果；结果由绑定在该节点上的子会话回写，子代理确实无法回写时由票 owner 会话显式代签。',
         },
   }
 }
@@ -300,7 +300,7 @@ async function crossProjectTicketCallerError(
     ok: false,
     error: {
       code: 'ticket_caller_project_mismatch',
-      message: '只有该项目的 main 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不属于该项目。',
+      message: '只有该票的 owner 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不属于该项目。',
     },
   }
 }
@@ -345,7 +345,7 @@ export function summaryTicket(t: Ticket) {
     parentId: t.parentId,
     assigneeRole: t.assigneeRole,
     priority: t.priority,
-    // #55 R3-2：无主票标记（编排会话缺失 / 不可达）；任一会话 alflow_claim_main / alflow_claim_ticket 即自动继承。
+    // #55 R3-2：无主票标记（owner 缺失 / 不可达）；孤儿 / 无主票的绑定由用户在面板「改绑给当前会话」确认（ticket.rebind）。
     ...(t.orchestratorOrphaned ? { orchestratorOrphaned: t.orchestratorOrphaned } : {}),
   }
 }
@@ -397,7 +397,20 @@ function safeJson(text: string): unknown {
 export const OPEN_TO_ALL = new Set([
   'alflow_list_projects',
   'alflow_create_project',
-  'alflow_claim_main',
+  // #142：建票 / 列票 / 读状态 / 准备环境与 worktree 对任意会话开放；写票类在 handler 里按 isTicketOwner 判定。
+  'alflow_create_ticket',
+  'alflow_create_subtask',
+  'alflow_prepare_worktree',
+  'alflow_acquire_env',
+  'alflow_release_env',
+  'alflow_get_project_delivery',
+  'alflow_deploy_check',
+  'alflow_verify_delivery',
+  'alflow_suggest_workflow_migration',
+  'alflow_list_automations',
+  'alflow_list_pending_results',
+  'alflow_orchestration_snapshot',
+  'alflow_mark_inbox_read',
   'alflow_ask_user',
   // 节点子代理也要能主动写任务活动（回复用户 / 进展 / 决策 / 风险 / 备注）。
   'alflow_record_activity',
@@ -425,12 +438,60 @@ export const OPEN_TO_ALL = new Set([
   'alflow_query_events',
 ])
 
+/**
+ * #142：项目级 / 全局配置写工具不再向任何会话开放。
+ * 规则 8：项目配置 / 流程模板由用户在 AlFlow 工作台面板确认后执行（宿主命令），不依赖某个会话身份。
+ * 工具层统一返回 host_confirmation_required；宿主命令（dsh/server.ts 的 project.* / roles.* / device.* /
+ * runtime.installUpdate / 接手协调命令等）直接调 service，不受此表影响。
+ */
+export const HOST_CONFIRM_ONLY_TOOLS = new Set<string>([
+  // #142 安全审查 R-2：会话不能自助认领 / 改绑票（含孤儿票）；改绑只走面板 ticket.rebind 宿主命令。
+  'alflow_claim_ticket',
+  'alflow_set_project_env',
+  'alflow_set_project_repo',
+  'alflow_set_project_delivery',
+  'alflow_set_project_workflows',
+  'alflow_set_project_evidence_policy',
+  'alflow_edit_workflow',
+  'alflow_import_workflow',
+  'alflow_set_env_secret',
+  'alflow_delete_env_secret',
+  'alflow_export_secrets',
+  'alflow_import_secrets',
+  'alflow_create_role',
+  'alflow_update_role',
+  'alflow_delete_role',
+  'alflow_set_role_model',
+  'alflow_register_device',
+  'alflow_remove_device',
+  'alflow_bind_automation',
+  'alflow_install_workbench_update',
+])
+
+/** 节点子代理不得借 OPEN_TO_ALL 获得的建票 / 建子任务 / 准备 worktree / 建项目能力（#142 收紧）。 */
+const SUBAGENT_FORBIDDEN_TOOLS = new Set<string>([
+  'alflow_create_ticket',
+  'alflow_create_subtask',
+  'alflow_prepare_worktree',
+  'alflow_create_project',
+  'alflow_claim_ticket',
+])
+
+/** 宿主用户确认类工具的统一返回（会话调用时）。 */
+export function hostConfirmationRequired(name: string): { ok: false; error: { code: string; message: string } } {
+  return {
+    ok: false,
+    error: {
+      code: 'host_confirmation_required',
+      message: `「${name}」属于项目 / 全局配置写操作，不由会话执行：请在 AlFlow 工作台面板由用户本人确认后操作（宿主命令执行并留痕）。`,
+    },
+  }
+}
+
 /** 所有 alflow_* 工具名。 */
 export const ALFLOW_TOOLS = [
   'alflow_list_projects',
   'alflow_create_project',
-  'alflow_claim_main',
-  'alflow_release_main',
   'alflow_claim_ticket',
   'alflow_set_project_evidence_policy',
   'alflow_list_tickets',
@@ -517,123 +578,61 @@ export const ALFLOW_TOOLS = [
  */
 const ALFLOW_TOOL_SET: ReadonlySet<string> = new Set<string>(ALFLOW_TOOLS)
 
-/**
- * 能调用 main 专属工具的会话：各项目的 main 会话 + 绑定了任务的会话（一个会话对应一个任务）。
- * host 启动和整档导入后用它同步内存集合；guard 是同步的，只能查内存。
- */
-export function orchestratorSessionIds(state: Pick<Store, 'projects' | 'tickets'>, now = Date.now()): Set<string> {
+/** #142：票 owner 会话集合（sessionId + sessionAliases；非归档票）。 */
+export function orchestratorSessionIds(state: Pick<Store, 'tickets'>, _now = Date.now()): Set<string> {
   const out = new Set<string>()
-  for (const project of state.projects) {
-    // #70 A：main 身份按有效租约判定（过期即失效）；没有 mainLease 的旧数据回落 mainSessionId。
-    if (project.mainLease) {
-      if (now - project.mainLease.heartbeatAt < project.mainLease.ttlMs) {
-        out.add(project.mainLease.sessionId)
-        // #114：同一对话恢复后的旧会话 id 仍认作这个 main（跟随租约到期）。
-        for (const alias of project.mainSessionAliases ?? []) out.add(alias)
-      }
-    } else if (project.mainSessionId) {
-      out.add(project.mainSessionId)
-      for (const alias of project.mainSessionAliases ?? []) out.add(alias)
-    }
-  }
   for (const ticket of state.tickets) {
     if (ticket.archived) continue
     if (ticket.sessionId) out.add(ticket.sessionId)
+    for (const alias of ticket.sessionAliases ?? []) out.add(alias)
   }
   return out
 }
 
 /**
- * #70 N1：guard 是同步的，且租约自然过期不会触发 store.onChange。若只靠 store 变化重建 Set，
- * 过期但未写盘的旧 main 会一直被 guard 放行。注册表让 has() 每次按当前时间核对租约到期时间。
+ * #142：兼容旧调用名的会话集合。项目级 main 已废除，这里只跟踪票 owner 会话。
  */
 export interface MainSessionSet {
   has(sessionId: string): boolean
   add(sessionId: string): void
   delete(sessionId: string): void
   clear(): void
-  /**
-   * #105 B1：该会话曾经是项目 main、现已让出 / 被替换。
-   * 归属判定把它当「不属于当前项目」拒绝（state 不认的旧 main 不能借内存集合的 main 身份）。
-   */
-  wasMain?(sessionId: string): boolean
+  /** #142：该会话是否登记为某票节点轮次的子代理（nodeSessions / nodeHistory）。 */
+  isNodeSession?(sessionId: string): boolean
 }
 
 export interface LiveMainSessionSet extends MainSessionSet {
-  /** 用 store 快照重建：main 租约到期时间 + 绑票会话 / 无租约旧数据。 */
-  sync(state: Pick<Store, 'projects' | 'tickets'>): void
+  sync(state: Pick<Store, 'tickets'>): void
 }
 
-export function createLiveMainSessionSet(now: () => number = () => Date.now()): LiveMainSessionSet {
+export function createLiveMainSessionSet(_now: () => number = () => Date.now()): LiveMainSessionSet {
   let sessions = new Set<string>()
-  // 绑票会话 / 无 mainLease 的旧数据：不按租约到期失效（与 orchestratorSessionIds 口径一致）。
-  let permanent = new Set<string>()
-  // 每个 main 会话手里的租约最晚到期时间（同一会话可能持多个项目的租约，取最大）。
-  let deadlines = new Map<string, number>()
-  // #105 B1：曾是项目 main、现已不在 main 集合里的会话（换 main / 释放 main）。
-  // 只在归属判定里作为 fail-closed 的否定证据，不进入 guard 的放行集合。
-  let mainIds = new Set<string>()
-  let retiredMains = new Set<string>()
+  let nodeSessions = new Set<string>()
   return {
     sync(state) {
-      const at = now()
-      sessions = orchestratorSessionIds(state, at)
-      permanent = new Set<string>()
-      deadlines = new Map<string, number>()
-      const nextMainIds = new Set<string>()
+      sessions = orchestratorSessionIds(state)
+      nodeSessions = new Set<string>()
       for (const ticket of state.tickets) {
-        if (ticket.archived) continue
-        if (ticket.sessionId) permanent.add(ticket.sessionId)
-      }
-      for (const project of state.projects) {
-        const lease = project.mainLease
-        if (lease) {
-          const deadline = lease.heartbeatAt + lease.ttlMs
-          deadlines.set(lease.sessionId, Math.max(deadlines.get(lease.sessionId) ?? 0, deadline))
-          nextMainIds.add(lease.sessionId)
-          // #114：同一对话的旧 id 与 main 共享同一个租约到期时间，不能变成永久放行。
-          for (const alias of project.mainSessionAliases ?? []) {
-            deadlines.set(alias, Math.max(deadlines.get(alias) ?? 0, deadline))
-          }
-        } else if (project.mainSessionId) {
-          permanent.add(project.mainSessionId)
-          for (const alias of project.mainSessionAliases ?? []) permanent.add(alias)
+        for (const ref of [...Object.values(ticket.nodeSessions ?? {}), ...(ticket.nodeHistory ?? [])]) {
+          if (ref.sessionId) nodeSessions.add(ref.sessionId)
         }
-        if (project.mainSessionId) nextMainIds.add(project.mainSessionId)
       }
-      for (const sessionId of mainIds) {
-        if (!nextMainIds.has(sessionId)) retiredMains.add(sessionId)
-      }
-      mainIds = nextMainIds
     },
     has(sessionId) {
-      if (permanent.has(sessionId)) return true
-      if (!sessions.has(sessionId)) return false
-      const deadline = deadlines.get(sessionId)
-      // 宿主命令临时 add（session.bind / claimMain 之后、下一次 sync 之前）的会话没有 deadline → 放行。
-      return deadline === undefined || now() < deadline
+      return sessions.has(sessionId)
     },
     add(sessionId) {
       sessions.add(sessionId)
-      // 重新成为 main / 绑定票后不再算旧 main；当前归属由 state 判定。
-      retiredMains.delete(sessionId)
     },
     delete(sessionId) {
       sessions.delete(sessionId)
-      permanent.delete(sessionId)
-      deadlines.delete(sessionId)
-      retiredMains.add(sessionId)
-      mainIds.delete(sessionId)
     },
     clear() {
       sessions.clear()
-      permanent.clear()
-      deadlines.clear()
-      mainIds.clear()
-      retiredMains.clear()
+      nodeSessions.clear()
     },
-    wasMain(sessionId) {
-      return retiredMains.has(sessionId)
+    isNodeSession(sessionId) {
+      return nodeSessions.has(sessionId)
     },
   }
 }
@@ -678,17 +677,18 @@ interface SideEffectCallerBinding {
 async function gateNodeCaller(
   service: Pick<WorkbenchService, 'sessionRoundBinding'>,
   actorSessionId: string | undefined,
-  isOrchestratorCaller: (sessionId: string | undefined) => Promise<boolean>,
+  isRegularSession: (sessionId: string | undefined) => Promise<boolean>,
   action: { verb: string; tools: string } = { verb: '登记 / 结清副作用', tools: '副作用登记 / 结清工具' },
-): Promise<{ blocked: true; error: { code: string; message: string } } | { blocked: false; binding?: SideEffectCallerBinding }> {
-  if (await isOrchestratorCaller(actorSessionId)) return { blocked: false }
+): Promise<{ blocked: true; error: { code: string; message: string } } | { blocked: false; binding?: SideEffectCallerBinding; regular?: true }> {
+  // #142：普通会话不再是「main」：返回 regular 标记，调用方随后必须按 isTicketOwner 校验目标票归属。
+  if (await isRegularSession(actorSessionId)) return { blocked: false, regular: true }
   const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : undefined
   if (!binding) {
     return {
       blocked: true,
       error: {
         code: 'record_actor_unbound',
-        message: `当前会话未绑定到任务的节点轮次，不能${action.verb}；只有项目 main 会话或绑定在节点上的子会话可以调用 ${action.tools}。`,
+        message: `当前会话未绑定到任务的节点轮次，不能${action.verb}；只有票 owner 会话或绑定在节点上的子会话可以调用 ${action.tools}。`,
       },
     }
   }
@@ -756,6 +756,8 @@ export interface WorkbenchToolOptions {
   intakeSessions?: ReadonlySet<string>
   /** 角色定义变化后刷新 DSH runtime skill。 */
   onRolesChanged?: () => Promise<void> | void
+  /** #142：仓库级合并锁等待上限（毫秒；默认 10 分钟）；也可用环境变量 ALFLOW_MERGE_LOCK_WAIT_MS 配置。 */
+  mergeLockWaitMs?: number
   /** #35：运行账本确认通道（宿主 runtimeRecovery.confirmSideEffect）；写活动流并触发恢复波次。 */
   runtimeConfirm?: (input: {
     effectId: string
@@ -775,8 +777,8 @@ export interface WorkbenchToolOptions {
 const serviceUnavailable = (name: string) => json({ ok: false, error: { code: 'service_unavailable', message: `宿主没有提供 ${name}。` } })
 
 /**
- * 注册工具与守卫。
- * @param mainSessions 已登记的 main 会话 id 集合；service 在每次写后刷新它。
+ * 注册工具与守卫（#142：项目级 main 已废除）。
+ * @param mainSessions 票 owner 会话集合（兼容旧调用名）；guard 不再用它做放行白名单。
  */
 export function registerAlflowTools(
   runtime: ToolRuntimeLike,
@@ -785,32 +787,18 @@ export function registerAlflowTools(
   host?: HostServices,
   options: WorkbenchToolOptions = {},
 ) {
-  // #105 B1：把 guard 使用的 live 集合交给归属判定做 fail-closed 分类（旧 main 残留窗口 / 已退出的 main）。
-  service.setLiveOrchestratorSessions(mainSessions)
   const deny = (reason: string) => reason
 
   /**
-   * #114（审查 P1-1）：同一对话恢复 / rewind 后，宿主 header 给出新 id，而 guard 放行时用的可能是
-   * 旧 main id（候选 id 命中）。这里在工具执行前把「候选 id 命中当前 main 身份」的项目对齐到规范 id
-   * （只迁移同一对话：mainSessionId / 租约持有者 / 本项目票绑定，旧 id 留作别名），
-   * 让随后服务层的归属校验看到与 guard 同一个身份，避免 guard 放行而服务层报 *_caller_project_mismatch。
-   * 子代理 / side / 普通 fork 不参与对齐（保持 M-S1 的拒绝口径）；对齐是幂等的，非 first-call 无写入。
+   * #142：工具层兜底的身份对齐——候选 id（header.id + 包装层残留 / rewind 父 id）命中票当前 owner 时，
+   * 把该票的 sessionId 改写成新的 header.id（旧 id 进 sessionAliases，写 owner_rebound 活动）。
+   * 子代理 / side / 普通 fork 不参与；对齐是幂等的。
    */
   const alignCallerIdentity = async (exec: unknown): Promise<void> => {
     const identity = resolveSessionId(exec, host)
     if (!identity.id || identity.ids.length < 2) return
     if (isSubagentOrigin(host, exec, identity.id)) return
-    const { state } = await service.snapshot()
-    for (const project of state.projects) {
-      if (project.archived) continue
-      const known = [
-        ...(project.mainSessionId ? [project.mainSessionId] : []),
-        ...(project.mainLease?.sessionId ? [project.mainLease.sessionId] : []),
-        ...(project.mainSessionAliases ?? []),
-      ]
-      if (!known.some((id) => identity.ids.includes(id))) continue
-      await service.reconcileMainIdentity(project.id, identity.id, identity.ids)
-    }
+    await service.alignOwnerIdentity(identity.id, identity.ids)
   }
 
   // #114 P1-1：所有注册的 alflow 工具都在执行前做一次身份对齐（不改变 guard 的同步判定，
@@ -819,17 +807,24 @@ export function registerAlflowTools(
   const tools: ToolRuntimeLike = {
     guard: (guard) => runtime.guard(guard),
     register: (definition) => {
-      const def = definition as { execute?: unknown } | undefined
+      const def = definition as { name?: string; description?: unknown; execute?: unknown } | undefined
       if (!def || typeof def.execute !== 'function') return rawRegister(definition)
       const execute = def.execute as (args: unknown, exec: unknown) => unknown
+      const hostOnly = !!def.name && HOST_CONFIRM_ONLY_TOOLS.has(def.name)
       return rawRegister({
         ...def,
+        // #142：把「会话调用一律 host_confirmation_required」写进工具描述，模型不必靠试错知道。
+        ...(hostOnly && typeof def.description === 'string'
+          ? { description: `${def.description}【#142 权限】项目 / 全局配置写操作：会话调用一律返回 host_confirmation_required，只能由用户在 AlFlow 工作台面板确认后经宿主命令执行。` }
+          : {}),
         async execute(args: unknown, exec: unknown) {
           try {
             await alignCallerIdentity(exec)
           } catch {
             // 对齐是自愈动作：失败不打断工具本身，后续服务层仍会按真实归属校验（拒绝口径不变）。
           }
+          // #142：项目 / 全局配置写工具一律要求宿主用户确认（面板操作），会话调用直接拒绝。
+          if (def.name && HOST_CONFIRM_ONLY_TOOLS.has(def.name)) return json(hostConfirmationRequired(def.name))
           return execute(args, exec)
         },
       })
@@ -852,43 +847,70 @@ export function registerAlflowTools(
   }
 
   /**
-   * 审查 F4 / R2-2：工具 execute 里的「调用方是不是编排会话」判定，commit_worktree / query_events / record_* 共用。
-   * 注意（信息-1，代码审查 r4）：语义是「**任一**项目的 main 会话，或绑定了**任一**项目某张票的编排会话」
-   * （orchestratorSessionIds 是全局集合）——不是「只有本项目 main」。所以名字叫 isOrchestratorCaller；
-   * 需要项目归属的入口必须另外走 assertProjectCaller / callerOriginInState。
-   * 解析出会话 id：guard 是同步的只能查内存集合 mainSessions，这里再按当前状态兜一次
-   * orchestratorSessionIds（项目 main + 绑定了任务的会话），避免内存集合刷新滞后把 main 误判成未绑定会话拒绝。
-   * 解析不出会话 id：不再按 parent 当 main（N3-1），一律不是。
+   * #142：判断调用方是不是「普通会话」（人用的会话，不是绑定在节点轮次上的子代理、也不是 subagent origin）。
+   * 注意：它不是授权——普通会话能否写某张票由 assertTicketOwnerCaller / assertTicketProjectCaller 判定；
+   * 项目 / 全局配置写工具在 HOST_CONFIRM_ONLY_TOOLS 里统一要求宿主用户确认，不对会话开放。
    */
-  const isOrchestratorCaller = async (sessionId: string | undefined): Promise<boolean> => {
+  const isRegularSession = async (sessionId: string | undefined): Promise<boolean> => {
     if (!sessionId) return false
-    if (mainSessions.has(sessionId)) return true
-    const { state } = await service.snapshot()
-    return orchestratorSessionIds(state).has(sessionId)
+    if (isSubagentOrigin(host, undefined, sessionId)) return false
+    // 已登记节点放行表的会话（合并 / 发版节点子代理）按节点子代理处理，不当作普通会话。
+    if (nodeToolSessions.get(sessionId)?.size) return false
+    const binding = await service.sessionRoundBinding(sessionId)
+    return !binding
+  }
+
+  /** #142：共享的票 owner 校验（sessionId / sessionAliases 认别名）；非 owner → ticket_not_owner。 */
+  const assertTicketOwnerCaller = async (
+    ticketId: string,
+    sessionId: string | undefined,
+    options: { allowMergeNodeOfTicket?: boolean } = {},
+  ): Promise<{ ticket: Ticket; origin: string }> => service.assertTicketProjectCaller(ticketId, sessionId, options)
+
+  /** #142：票级参与者——该票 owner，或绑定在该票未取代节点轮次上的子会话。 */
+  const assertTicketParticipant = async (ticketId: string, sessionId: string | undefined): Promise<void> => {
+    if (!sessionId) {
+      await assertTicketOwnerCaller(ticketId, sessionId)
+      return
+    }
+    const binding = await service.sessionRoundBinding(sessionId)
+    if (binding && binding.ticketId === ticketId && !binding.superseded) return
+    await assertTicketOwnerCaller(ticketId, sessionId)
   }
 
   tools.guard((execution) => {
     // 按集合（不是前缀）判定：ALFLOW_TOOLS 之外的 alflow_* 是 bot adapter 的工具，
     // 不在 AlFlow 守卫的权限边界内（它们由适配层只注入 bot agent）。
-    if (!ALFLOW_TOOL_SET.has(execution.name) || OPEN_TO_ALL.has(execution.name)) return undefined
-    // N3-1：guard 也按真实身份解析——PTC 嵌套调用的 exec.agent 可能为空，但宿主
-    // currentInitiator 是同步可用的（AsyncLocalStorage 发起者）。解析不到就拒绝，
-    // 不能再因为「只带 parent」就当 main 放行。
+    if (!ALFLOW_TOOL_SET.has(execution.name)) return undefined
     const identity = resolveSessionId(execution, host)
     const sessionId = identity.id
-    // 节点子会话：只放行该会话绑定节点集合内的工具（合并节点三件套 / 发版节点四件套），其余 main 工具仍然拒绝。
-    if (sessionId && nodeToolSessions.get(sessionId)?.has(execution.name)) return undefined
-    // #114：同一对话经宿主恢复 / rewind 后可能只剩旧 main id 在登记表里。候选 id（header.id、
-    // 包装层残留的 sessionId、rewind 父 id）任一命中已登记身份就放行；后续 claim_main / 面板
-    // 对齐会把 mainSessionId 收敛到 header.id，避免窗口期内误拒。
-    if (!sessionId || !identity.ids.some((id) => mainSessions.has(id))) {
-      return deny(`${execution.name} 只能由项目的 main 会话或已绑定任务的会话调用；项目 main 只能由宿主（工作台面板）显式登记，alflow_claim_main 只做幂等确认。`)
-    }
-    // #70 A：每次 alflow 工具调用时给本会话持有的 main 租约续期（60s 节流在 service 里判定）。
-    if (sessionId) void service.touchMainLease(sessionId).catch(() => undefined)
-    if (options.intakeSessions?.has(sessionId) && INTAKE_BLOCKED_TOOLS.has(execution.name)) {
+    // 新会话澄清阶段：即使工具对任意会话开放（建票类在 OPEN_TO_ALL），也先挡住写入口。
+    if (sessionId && options.intakeSessions?.has(sessionId) && INTAKE_BLOCKED_TOOLS.has(execution.name)) {
       return deny('这是新会话的需求澄清阶段：先把目标、范围、约束和验收标准问清楚并等用户确认，再创建任务、派发或推进流程。')
     }
+    // 节点子会话优先于 OPEN_TO_ALL：只放行该会话绑定节点集合内的工具（合并节点三件套 / 发版节点四件套 / 普通节点集），
+    // 节点子代理不得借 OPEN_TO_ALL 获得建票 / 建子任务 / 准备 worktree / 建项目能力。
+    if (sessionId && nodeToolSessions.has(sessionId)) {
+      if (nodeToolSessions.get(sessionId)?.has(execution.name)) return undefined
+      return deny(`${execution.name} 不能由节点子代理调用：节点子代理只能使用绑定节点放行的工具。`)
+    }
+    if (sessionId && identity.ids.some((id) => mainSessions.isNodeSession?.(id))) {
+      return deny(`${execution.name} 不能由节点子代理调用：节点子代理只能使用绑定节点放行的工具。`)
+    }
+    if (!sessionId) {
+      // 匿名调用只放行真正的读 / 建票类（OPEN_TO_ALL）；写工具一律要求会话身份。
+      if (OPEN_TO_ALL.has(execution.name)) return undefined
+      return deny(`${execution.name} 需要会话身份：只能由票 owner 会话或绑定在该任务节点上的子代理调用。`)
+    }
+    if (isSubagentOrigin(host, execution, sessionId)) {
+      // 未登记节点放行表的子代理：只允许读 / 本票活动类 OPEN_TO_ALL 工具，且不得建票 / 建子任务 / 建项目。
+      if (SUBAGENT_FORBIDDEN_TOOLS.has(execution.name)) {
+        return deny(`${execution.name} 不能由节点子代理调用：建票 / 建子任务 / 准备 worktree 由普通会话（建票即 owner）发起。`)
+      }
+      if (OPEN_TO_ALL.has(execution.name)) return undefined
+      return deny(`${execution.name} 不能由节点子代理调用：节点子代理只能使用绑定节点放行的工具。`)
+    }
+    // 普通会话：读类（OPEN_TO_ALL）直接放行；其余工具由 handler 逐个校验票 owner 或返回 host_confirmation_required。
     return undefined
   })
 
@@ -896,17 +918,15 @@ export function registerAlflowTools(
     defineTool({
       name: 'alflow_list_projects',
       description:
-        '列出所有项目。current=true 的是本会话对应的项目（本会话是它的 main，或绑定了它的一张任务）；' +
+        '列出所有项目。current=true 的是本会话是 owner 的项目（本会话拥有该项目某张未归档票，认 sessionAliases）；' +
         '用户说「当前项目」「这个项目」时直接用它，不必再问。任何 AlFlow 操作前先调用它拿 projectId；' +
-        '返回里有 currentTicket 时，说明本会话已经绑定了一张任务（一个会话对应一个任务），后续操作都针对它，不要再建票。',
+        '返回里有 currentTicket 时，说明本会话拥有这张任务（一票绑定一会话，一个会话可拥有多张票），后续操作都针对它，不要再重复建票。',
       parameters: {},
       output: objectOutput,
       async execute(_args, exec) {
         const { state } = await service.snapshot()
         const identity = resolveSessionId(exec, host)
         const sessionId = identity.id
-        // #70 A：list_projects 也触发本会话 main 租约心跳续期。
-        if (sessionId) await service.touchMainLease(sessionId).catch(() => undefined)
         const currentTicket = sessionId
           ? state.tickets
               .filter((t) => !t.archived && t.sessionId === sessionId)
@@ -920,35 +940,17 @@ export function registerAlflowTools(
             upgradeNote: '兼容更新可调用 alflow_install_workbench_update 在当前 DSH 进程内加载；稳定内核协议不兼容时仍需重启 DSH。',
           },
           projects: state.projects.map((p) => {
-            const lease = service.describeMainLease(p)
             return {
               id: p.id,
               name: p.name,
-              mainSessionId: p.mainSessionId ?? null,
-              // #70 E1：main 租约持有者（设备 / 会话 / 剩余 TTL）；老项目没有租约时为 null。
-              mainLease: lease
-                ? {
-                    sessionId: lease.sessionId,
-                    deviceId: lease.deviceId,
-                    deviceName: lease.deviceName ? withUntrustedNote(lease.deviceName) : null,
-                    acquiredAt: lease.acquiredAt,
-                    heartbeatAt: lease.heartbeatAt,
-                    ttlMs: lease.ttlMs,
-                    expiresAt: lease.expiresAt,
-                    remainingMs: lease.remainingMs,
-                    expired: lease.expired,
-                    heldByMe: !!sessionId && lease.sessionId === sessionId,
-                  }
-                : null,
               workspaceId: p.workspaceId ?? null,
-              // 调用方是该项目的 main 会话（有效租约持有者），或绑定了该项目的一张任务
+              // #142：current = 调用方拥有该项目某张未归档票（owner，认 sessionAliases）。
               current:
                 !!sessionId &&
-                ((lease
-                  ? !lease.expired && lease.sessionId === sessionId
-                  : p.mainSessionId === sessionId)
-                  || (p.mainSessionAliases ?? []).includes(sessionId) ||
-                  state.tickets.some((t) => !t.archived && t.projectId === p.id && t.sessionId === sessionId)),
+                state.tickets.some((t) =>
+                  !t.archived
+                  && t.projectId === p.id
+                  && (t.sessionId === sessionId || (t.sessionAliases ?? []).includes(sessionId))),
               archived: p.archived,
             }
           }),
@@ -963,7 +965,7 @@ export function registerAlflowTools(
   tools.register(
     defineTool({
       name: 'alflow_create_project',
-      description: '新建项目。defaultWorkflowId 不传则用第一个内置模板；建完请由用户在工作台面板把当前会话登记为项目 main（宿主显式授权）。alflow_claim_main 只能确认已是 main 的会话，不能自助登记。',
+      description: '新建项目。defaultWorkflowId 不传则用第一个内置模板。项目建好后任意会话都可以建票，建票即成为该票 owner。',
       parameters: {
         name: { type: 'string', required: true, description: '项目名' },
         description: { type: 'string', description: '项目说明' },
@@ -989,160 +991,16 @@ export function registerAlflowTools(
     defineTool({
       name: 'alflow_claim_ticket',
       description:
-        '把当前会话绑定到一张任务（一个会话对应一个任务）。绑定后 alflow_list_projects 会返回 currentTicket，' +
-        '后续 alflow_* 操作默认针对它；重复绑定幂等。' +
-        '【权限】只有该项目的 main 会话或该项目已绑票的编排会话可调用；不能跨项目绑票，也不能抢占已绑给别的会话的票' +
-        '（claim_ticket_project_mismatch / ticket_already_bound / session_already_bound）。新会话接手已有任务：' +
-        '先由用户在工作台面板显式把它登记为项目 main，再调用本工具。' +
-        '【#55】绑定成功时自动继承这张无主票（关闭「没有编排会话」决策、重排退避中的派发项），返回 inherited[] 与 pendingDecisions[]；候选可达的票只绑定、不改派发项。',
+        '（#142 安全审查 R-2）一票绑定一会话：票 owner 由建票自动绑定；无主 / 孤儿票（owner 缺失或失联）的绑定 / 改绑由用户在 AlFlow 工作台面板「改绑给当前会话」显式确认后经宿主命令 ticket.rebind 执行，' +
+        '原 owner 会收到通知。会话不能自助认领或改绑（本工具调用一律返回 host_confirmation_required）。' +
+        '一个会话可拥有多张票，一张票只有一个 owner。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
       },
       output: objectOutput,
-      async execute(args, exec) {
-        // N3-1 / R3-2：claim_ticket 不继承子代理的父会话身份（resolveRoot），
-        // 子代理 origin 会话不能借绑定票取得编排会话权限。
-        const sessionId = sessionIdOf(exec, host)
-        if (!sessionId) return json({ ok: false, error: { code: 'no_session', message: '当前调用没有会话上下文，无法绑定任务。' } })
-        if (isSubagentOrigin(host, exec, sessionId)) {
-          return json({ ok: false, error: { code: 'subagent_session', message: '这是子代理会话，不能绑定为编排会话。' } })
-        }
-        try {
-          const localDeviceId = await claimLocalDeviceId()
-          const ticket = await service.bindSession(args.ticketId, sessionId, {
-            ...(localDeviceId ? { localDeviceId } : {}),
-          })
-          return json({
-            ok: true,
-            ticket,
-            inherited: ticket.inheritance.inherited,
-            pendingDecisions: ticket.inheritance.pendingDecisions,
-            note: '已绑定；alflow_list_projects 会返回 currentTicket。',
-          })
-        } catch (error) {
-          return json({ ok: false, error: toError(error) })
-        }
-      },
-    }),
-  )
-
-  tools.register(
-    defineTool({
-      name: 'alflow_claim_main',
-      description:
-        '确认 / 续租当前会话对某个项目的 main 租约（#70 A：带 TTL，默认 24h；随工具调用心跳续期）。' +
-        '【权限】只有已经是该项目 main 的会话可以调用（幂等确认）；非 main 会话调用返回 main_session_unauthorized，' +
-        '换 main 只能由宿主（工作台面板）显式登记；任何子代理会话一律拒绝（subagent_session）。' +
-        '【租约】有效期内被其它会话持有 → main_lease_held（附 lease：持有设备 / 会话 / 剩余秒数）；' +
-        '服务端对 project.mainLease 做权威校验：非持有设备不能静默改写 / 清空租约（409 main_lease_held / main_lease_not_holder；' +
-        '调用设备必须就是租约持有设备，非持有设备即使携带持有者的 sessionId / deviceId 也不能续期）；' +
-        '新租约的 deviceId 必须是写入设备（否则 422 invalid_patch）；' +
-        '租约参数 ttlMs 夹到 [60s, 7 天]、未来 heartbeat 夹到 now+5min）；' +
-        'force=true 可强制接管仍在有效期内的他人租约（写项目活动 main_lease_takeover，并通知旧持有者）。' +
-        'force=true 必须同时提供 reason（≤500 字）：缺失 → 422 claim_reason_required（工具层前置校验，不发同步请求）；' +
-        '租约到期 / 被接管后旧会话需先 alflow_claim_main 续租，或由宿主在工作台面板显式接管 main。' +
-        '【#55】claim 成功后自动继承项目内全部无主票（编排会话缺失 / 不可达）：关闭「没有编排会话」决策、重排退避中的派发 / 恢复项，返回 inherited[] 与 pendingDecisions[]；候选可达的票不动。',
-      parameters: {
-        projectId: { type: 'string', required: true, description: '项目 id' },
-        force: { type: 'boolean', description: '租约仍被其他会话持有时强制接管（会通知旧持有者）。默认 false。' },
-        reason: { type: 'string', description: 'force=true 时必填：强制接管理由（≤500 字，写入租约 forceReason 与项目活动）。' },
-      },
-      output: objectOutput,
-      async execute(args, exec) {
-        // M-S1：只接受「已是项目 main 的会话」（幂等）或宿主（面板 session.claimMain）显式授权。
-        // 这里不 resolveRoot：子代理 origin 的调用方即使父会话是 main，也一律拒绝。
-        const identity = resolveSessionId(exec, host)
-        const sessionId = identity.id
-        if (!sessionId) {
-          return json({ ok: false, error: { code: 'no_session', message: '当前调用没有会话上下文，无法登记 main 会话。' } })
-        }
-        if (isSubagentOrigin(host, exec, sessionId)) {
-          return json({ ok: false, error: { code: 'subagent_session', message: '这是子代理会话，不能登记为项目 main。' } })
-        }
-        // #86 S8：force 接管必须有非空理由（工具层前置校验，不发同步请求）。
-        // 先看调用方是否已是该项目 main（mainSessionId 指向它或它持有租约）：非 main 仍由服务层先返回
-        // main_session_unauthorized（#23 / S7 权限优先），不能被理由校验抢先。
-        const force = args.force === true
-        const reason = String(args.reason ?? '').trim().slice(0, 500)
-        if (force && !reason) {
-          const { state } = await service.snapshot()
-          const project = state.projects.find((item) => item.id === args.projectId)
-          const leaseView = project ? service.describeMainLease(project) : undefined
-          const registeredMain = project?.mainSessionId === sessionId || leaseView?.sessionId === sessionId
-          if (registeredMain) {
-            return json({
-              ok: false,
-              error: {
-                code: 'claim_reason_required',
-                message: 'force=true 强制接管 main 租约必须提供 reason（接管理由，≤500 字）。',
-              },
-            })
-          }
-        }
-        try {
-          const deviceId = await localDeviceId()
-          const deviceName = await deviceNameOf(deviceId)
-          // #55 SR-M1：继承守门用带哨兵的本机 id（identity 失败时宁可不继承，也不误抢别的设备的票）。
-          const inheritDeviceId = await claimLocalDeviceId()
-          const claimed = await service.claimMain(args.projectId, sessionId, {
-            force,
-            ...(reason ? { reason } : {}),
-            aliases: identity.ids,
-            ...(deviceId ? { deviceId } : {}),
-            ...(deviceName ? { deviceName } : {}),
-            ...(inheritDeviceId ? { localDeviceId: inheritDeviceId } : {}),
-          })
-          mainSessions.add(sessionId)
-          const leaseView = service.describeMainLease(claimed.project) ?? claimed.lease
-          const projectView = claimed.project.mainLease
-            ? { ...claimed.project, mainLease: untrustedLeaseView(claimed.project.mainLease) }
-            : claimed.project
-          return json({
-            ok: true,
-            lease: untrustedLeaseView(leaseView),
-            project: projectView,
-            tookOver: claimed.tookOver,
-            renewed: claimed.renewed,
-            inherited: claimed.inheritance.inherited,
-            pendingDecisions: claimed.inheritance.pendingDecisions,
-          })
-        } catch (error) {
-          if (error instanceof ServiceError && error.code === 'main_lease_held') {
-            const heldLease = error.details?.lease
-            return json({
-              ok: false,
-              error: { code: error.code, message: error.message },
-              lease: heldLease && typeof heldLease === 'object'
-                ? untrustedLeaseView(heldLease as { deviceName?: string; forceReason?: string })
-                : heldLease,
-            })
-          }
-          return json({ ok: false, error: toError(error) })
-        }
-      },
-    }),
-  )
-
-  tools.register(
-    defineTool({
-      name: 'alflow_release_main',
-      description:
-        '主动让出当前项目的 main 租约（只允许租约持有者调用；否则 main_lease_not_holder）。让出后写项目活动 main_lease_release，' +
-        '其它设备 / 会话即可 claim。',
-      parameters: {
-        projectId: { type: 'string', required: true, description: '项目 id' },
-      },
-      output: objectOutput,
-      async execute(args, exec) {
-        const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
-        if (!sessionId) return json({ ok: false, error: { code: 'no_session', message: '当前调用没有会话上下文，无法释放 main 租约。' } })
-        try {
-          const result = await service.releaseMain(args.projectId, sessionId)
-          mainSessions.delete(sessionId)
-          return json({ ok: true, released: result.released, project: result.project })
-        } catch (error) {
-          return json({ ok: false, error: toError(error) })
-        }
+      async execute() {
+        // #142 安全审查 R-2：即使调用方绕过 wrapper 的 host-confirmation 短路，也不允许会话自助认领。
+        return json(hostConfirmationRequired('alflow_claim_ticket'))
       },
     }),
   )
@@ -1155,7 +1013,7 @@ export function registerAlflowTools(
         'ask（默认）：不自动放行，生成一条「等待编排会话处理」的决策（纳入 claim 继承摘要）。节点级 acceptAlternativeEvidence（alflow_edit_workflow update_step）优先于项目级。' +
         '策略改为 accept 后，卡在替代证据上的票会在下个 worker 周期自动放行。' +
         '作用面：该项目所有 requiresPreview 节点，以及「进入用户验收 / 用户本人验收」两处门禁；只认 commit = 分支 HEAD 的替代证据。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以设置（workflow_caller_project_mismatch / workflow_caller_unidentified）；项目活动会记来源。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以设置（workflow_caller_project_mismatch / workflow_caller_unidentified）；项目活动会记来源。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
         alternativeEvidence: { type: 'string', required: true, description: 'ask | accept' },
@@ -1276,10 +1134,9 @@ export function registerAlflowTools(
           : undefined
         try {
           const creatorSessionId = sessionIdOf(exec, host, { resolveRoot: true })
-          // 阻断-1（代码审查 r4）：解析不出 → ticket_caller_unidentified；不属于目标项目
-          // （别的项目 main / 绑了别的项目票）→ ticket_caller_project_mismatch，整次不写。
+          // #142：建票类对任意已识别会话开放（可跨项目 / 可持有多张票）；建票即绑定调用方为 owner。
           // 保留 resolveRoot：PTC 嵌套子调用仍归属父会话（既有语义）。
-          await service.assertProjectCaller(args.projectId, creatorSessionId, 'ticket')
+          service.assertCallerIdentified(creatorSessionId, 'ticket')
           const ticket = await service.createTicket({
             projectId: args.projectId,
             title: args.title,
@@ -1342,16 +1199,20 @@ export function registerAlflowTools(
           : undefined
         try {
           const actorSessionId = sessionIdOf(exec, host, { resolveRoot: true })
-          // 阻断-1（代码审查 r4）：解析不出 → ticket_caller_unidentified；随后按父票所属项目校验归属，
-          // 不属于该项目（含别的项目 main / 绑了别的项目票）→ ticket_caller_project_mismatch，不建子任务。
+          // #142：建子任务会改变父票的子任务集合与进度，必须是父票 owner（子任务建完绑定调用方为 owner）。
           service.assertCallerIdentified(actorSessionId, 'ticket')
-          const { state } = await service.snapshot()
-          const parent = state.tickets.find((t) => t.id === args.parentTicketId)
+          const parent = await service.assertTicketProjectCaller(String(args.parentTicketId ?? ''), actorSessionId)
+            .then((r) => r.ticket)
+            .catch((error: unknown) => {
+              if ((error as { code?: string })?.code === 'ticket_not_found') return undefined
+              throw error
+            })
           if (!parent) return json({ ok: false, error: { code: 'parent_not_found', message: '父任务不存在。' } })
-          await service.assertProjectCaller(parent.projectId, actorSessionId, 'ticket')
           const ticket = await service.createTicket({
             projectId: parent.projectId,
             parentId: parent.id,
+            // #142：建票即绑定——子任务 owner 是创建它的会话（宿主 / 面板无会话时继承父票 owner）。
+            ...(actorSessionId ? { creatorSessionId: actorSessionId } : {}),
             title: args.title,
             ...(args.description !== undefined ? { description: args.description } : {}),
             ...(priority ? { priority } : {}),
@@ -1404,7 +1265,7 @@ export function registerAlflowTools(
           if (!target) {
             return json({ ok: false, error: { code: 'ticket_not_found', message: '任务不存在。' } })
           }
-          await service.assertProjectCaller(target.projectId, actorSessionId, 'ticket')
+          await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           const ticket = await service.setTicketRoute(args.ticketId, args.route as TicketRouteInput, args.reason, actorSessionId)
           return json({ ok: true, ticket })
         } catch (error) {
@@ -1432,7 +1293,10 @@ export function registerAlflowTools(
       output: objectOutput,
       async execute(args, exec) {
         try {
-          await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host))
+          const actorSessionId = sessionIdOf(exec, host)
+          await assertTicketOwnerCaller(args.ticketId, actorSessionId)
+          // #142：换父任务同样要求新父票 owner 同意（其它会话对票只读）。
+          if (args.parentId) await assertTicketOwnerCaller(String(args.parentId), actorSessionId)
           const ticket = await service.setTicketParent(args.ticketId, args.parentId || null, 'main')
           return json({ ok: true, ticket })
         } catch (error) {
@@ -1485,10 +1349,12 @@ export function registerAlflowTools(
           if (!actorSessionId || await service.ticketCallerAssociation(args.ticketId, actorSessionId) === 'other-project') {
             await service.assertTicketProjectCaller(args.ticketId, actorSessionId, { allowProjectNode: true })
           }
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
+          const callerIsRegular = await isRegularSession(actorSessionId)
           const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : undefined
           let asNode = false
-          if (!callerIsMain) {
+          // #142：普通会话写上线记录必须是这张票的 owner。
+          if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
+          if (!callerIsRegular) {
             if (binding?.superseded) await service.assertSessionNotSuperseded(actorSessionId)
             const { state } = await service.snapshot()
             const target = state.tickets.find((item) => item.id === args.ticketId)
@@ -1580,11 +1446,12 @@ export function registerAlflowTools(
         labels: { type: 'array', items: { type: 'string' }, description: '标签（整体替换）' },
       },
       output: objectOutput,
-      async execute(args) {
+      async execute(args, exec) {
         const priority = (['urgent', 'high', 'medium', 'low', 'none'] as const).includes(args.priority as Priority)
           ? (args.priority as Priority)
           : undefined
         try {
+          await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host))
           const ticket = await service.updateTicket(args.ticketId, {
             ...(args.title !== undefined ? { title: args.title } : {}),
             ...(args.description !== undefined ? { description: args.description } : {}),
@@ -1663,6 +1530,8 @@ export function registerAlflowTools(
       async execute(args, exec) {
         try {
           const sessionId = sessionIdOf(exec, host, { resolveRoot: true })
+          // #142：只有票 owner 可以维护任务级上下文（节点子代理由 guard 限制，不可调用本工具）。
+          await service.assertTicketProjectCaller(args.ticketId, sessionId)
           const ticket = await service.updateTaskContext(
             args.ticketId,
             {
@@ -1718,7 +1587,7 @@ export function registerAlflowTools(
         '#70 C（v3.2）：发版票审批是部署 / 完成的前置事实，不只挂在审批节点出口——' +
         '离开 release-approval 节点，或跨过审批边界向前迁移（no_edge / overrideReason / skipRemaining 直跳 done / 已在审批后节点 / 进入上线部署与正式验证节点）时，' +
         '必须已有与当前 release.plan 匹配的 approved release.approval；没有时 main 须带 overrideReason + 逐字 userQuote（≤500 字，C2），' +
-        '由当前 main 租约持有者落票并写 release.approval（缺原话 → user_quote_required，非租约持有者 → main_lease_required，缺 plan → release_plan_missing）；' +
+        '由发版票 owner 落票并写 release.approval（缺原话 → user_quote_required，非 owner → ticket_owner_required，缺 plan → release_plan_missing）；' +
         '同一 plan 已批准的重放（C3）不再要求租约 / 原话、不写第二条活动；' +
         '拒绝 / 回退只有目标仍在审批前 / 回滚侧才豁免（M3-A：把边改成 reject 不能从审批前顺向推进到审批后 / 部署 / done，仍按目标语义要审批）；' +
         '部署语义节点含 evidence:\'deploy\'；发版票挂成子任务不解除审批（parentId 不再豁免，set_ticket_parent 也禁止发版票挂子）；' +
@@ -1751,9 +1620,8 @@ export function registerAlflowTools(
         userQuote: {
           type: 'string',
           description:
-            '#70 C：离开 approvalBy=user 的 release-approval 节点时，main 带 overrideReason 代用户批准必须同时逐字引用用户原话（≤500 字）。' +
-            '缺了 → user_quote_required；不是 main 租约持有者 → main_lease_required（不再要求执行设备）。' +
-            '非租约持有者需先 alflow_claim_main（已是 main）；换 main 需宿主在工作台面板显式登记。',
+            '#70 C：离开 approvalBy=user 的 release-approval 节点时，票 owner 带 overrideReason 代用户批准必须同时逐字引用用户原话（≤500 字）。' +
+            '缺了 → user_quote_required；不是发版票 owner → ticket_owner_required。',
         },
       },
       output: objectOutput,
@@ -1829,6 +1697,8 @@ export function registerAlflowTools(
       output: objectOutput,
       async execute(args, exec) {
         try {
+          // #142：只有票 owner 可以评论改任务（节点子代理另由 guard 决定）。
+          await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host))
           const activity = await service.comment(args.ticketId, args.text, 'main', sessionIdOf(exec, host))
           return json({ ok: true, activity })
         } catch (error) {
@@ -1867,6 +1737,11 @@ export function registerAlflowTools(
         try {
           const actorSessionId = sessionIdOf(exec, host)
           await service.assertSessionNotSuperseded(actorSessionId)
+          // #142：节点子代理只能写自己绑定票的活动；普通会话必须是这张票的 owner。
+          const binding = await service.sessionRoundBinding(actorSessionId)
+          if (!binding || binding.ticketId !== args.ticketId) {
+            await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
+          }
           const activity = await service.recordAgentActivity(
             args.ticketId,
             { kind: args.kind, title: args.title, body: args.body, nodeId: args.nodeId, round: args.round },
@@ -1887,7 +1762,7 @@ export function registerAlflowTools(
         '用户在 Agent 会话里回复时，由 agent 判断这条回复针对哪张票，然后调用本工具回写。' +
         '只用于用户在聊天里回复、且这张票正在等回复的情况；不要用于详情页回复（详情页会自己记录）。' +
         '同一会话可能绑多张票，必须根据当前讨论、工单编号/标题、正在等待的问题判断 ticketId；不确定就先问用户，不要猜。' +
-        '【权限】只有项目 main 会话或绑定在本票节点上的子会话可以替用户回写：未绑定 / 匿名会话 reply_actor_unbound，' +
+        '【权限】只有票 owner 会话或绑定在本票节点上的子会话可以替用户回写：未绑定 / 匿名会话 reply_actor_unbound，' +
         '绑定在别的任务上 reply_ticket_mismatch，被取代（含归档）轮次 round_superseded。' +
         '调用后会清掉「待用户回复」、把当前节点的 openQuestions 标为已回复、相关未读留言标已读。' +
         '如果用户其实是在提新需求，不要用本工具，走 rework 或新票。',
@@ -1904,30 +1779,31 @@ export function registerAlflowTools(
           const actorSessionId = sessionIdOf(exec, host)
           // 审查 F2：归档 / 已取代轮次的会话不能再替用户写回复。
           await service.assertSessionNotSuperseded(actorSessionId)
-          // #9 SEC-2：只有项目 main 会话或绑定在本票节点上的子会话可以替用户回写。
+          // #9 SEC-2：只有票 owner 会话或绑定在本票节点上的子会话可以替用户回写。
           // 旧实现只要求「票在等用户」，任何拿到本工具的节点子代理都能对任意一张等用户的票伪造一条
           // 「用户回复」——解除人工闸门、把伪造文本写进 openQuestions.answer（main 会读它做决定）。
-          // 拒绝路径只读（assertSessionNotSuperseded / sessionRoundBinding / isOrchestratorCaller），零副作用。
+          // 拒绝路径只读（assertSessionNotSuperseded / sessionRoundBinding / isRegularSession），零副作用。
           const binding = await service.sessionRoundBinding(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
-          if (!callerIsMain && binding?.ticketId !== args.ticketId) {
+          const callerIsRegular = await isRegularSession(actorSessionId)
+          if (!callerIsRegular && binding?.ticketId !== args.ticketId) {
             return json({
               ok: false,
               error: binding
                 ? { code: 'reply_ticket_mismatch', message: '当前会话绑定在另一张任务的节点上，只能替用户回写那张任务。' }
                 : {
                     code: 'reply_actor_unbound',
-                    message: '当前会话既不是项目 main 会话，也没有绑定到本任务的节点，不能替用户回写；请由 main 会话或本票节点的子会话回写。',
+                    message: '当前会话既不是这张票的 owner，也没有绑定到本任务的节点，不能替用户回写；请由 owner 会话或本票节点的子会话回写。',
                   },
             })
           }
+          if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           const ticket = await service.recordUserReply(args.ticketId, {
             text: args.text,
             ...(args.nodeId ? { nodeId: args.nodeId } : {}),
             ...(args.round !== undefined ? { round: args.round } : {}),
             ...(args.questionId ? { questionId: args.questionId } : {}),
             // 活动流 actor 记真实调用方，保留「这条回复是哪个会话替用户写的」可分辨性。
-            actor: callerIsMain ? 'user-via:main' : `user-via:${binding?.agentName ?? 'node'}`,
+            actor: callerIsRegular ? 'user-via:main' : `user-via:${binding?.agentName ?? 'node'}`,
           })
           return json({ ok: true, ticket, note: '已回写用户回复并清掉等待状态。' })
         } catch (error) {
@@ -1945,7 +1821,7 @@ export function registerAlflowTools(
         '只用于缺少账号 / 权限 / 外部授权、不可逆或影响外部的操作、必须用户拍板的业务取舍；不要用来确认自己能决定的事，也不要问「要不要继续」。' +
         '用户回答后继续推进（派发 / 回写 / 迁移），任务会自动清掉等待状态。' +
         '如果只是通知 / 请评价、不需要等回答，用 alflow_notify_user（不阻塞）。' +
-        '【权限】只有项目 main 会话 / 绑定了任务的会话，或绑定在本票**当前节点**上的子会话可以提问：未绑定 / 匿名会话 ask_actor_unbound，' +
+        '【权限】只有票 owner 会话 / 绑定了任务的会话，或绑定在本票**当前节点**上的子会话可以提问：未绑定 / 匿名会话 ask_actor_unbound，' +
         '绑定在别的票或本票别的节点 ask_ticket_mismatch，被取代（含归档）轮次 round_superseded。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
@@ -1960,14 +1836,14 @@ export function registerAlflowTools(
           // 先按被取代（含归档）轮次拒绝，再做归属校验，actor 用真实身份。
           await service.assertSessionNotSuperseded(actorSessionId)
           const binding = await service.sessionRoundBinding(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
-          if (!callerIsMain) {
+          const callerIsRegular = await isRegularSession(actorSessionId)
+          if (!callerIsRegular) {
             if (!binding) {
               return json({
                 ok: false,
                 error: {
                   code: 'ask_actor_unbound',
-                  message: '当前会话未绑定到本任务的节点，不能把任务标记为等待人类决策；请由项目 main 会话或绑定在本票当前节点上的子会话提问。',
+                  message: '当前会话未绑定到本任务的节点，不能把任务标记为等待人类决策；请由票 owner 会话或绑定在本票当前节点上的子会话提问。',
                 },
               })
             }
@@ -1994,7 +1870,8 @@ export function registerAlflowTools(
               })
             }
           }
-          const actor = callerIsMain ? 'main' : (binding?.agentName ?? 'main')
+          if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
+          const actor = callerIsRegular ? 'main' : (binding?.agentName ?? 'main')
           const r = await service.askUser(args.ticketId, args.question, actor, actorSessionId)
           return json({ ok: true, activity: r.activity, inbox: r.inbox, note: '问题已记录并标记等待用户决策；请在回复中原样向用户提问，然后结束本轮等待回答。' })
         } catch (error) {
@@ -2037,6 +1914,8 @@ export function registerAlflowTools(
           const actorSessionId = sessionIdOf(exec, host)
           // P1-5：被取代轮次的会话不能再给用户留言。
           await service.assertSessionNotSuperseded(actorSessionId)
+          // #142：只有票 owner 或绑定在本票未取代节点上的子会话可以写本票留言；其它会话只读 + reply_ticket。
+          await assertTicketParticipant(args.ticketId, actorSessionId)
           const r = await service.notifyUser(
             args.ticketId,
             { title: args.title, message: args.message, kind: args.kind, ...(args.whatUserMustDo !== undefined ? { whatUserMustDo: args.whatUserMustDo } : {}), ...(args.action !== undefined ? { action: args.action } : {}) },
@@ -2266,7 +2145,7 @@ export function registerAlflowTools(
       description:
         '节点子代理完成后回写 ResultEnvelope。verdict 只在 gate 节点需要（pass/fail）。' +
         '【P1-4】调用方若是绑定在本票某节点上的子会话，等价于 alflow_record_node_result（source=node）。' +
-        '【权限】只有项目 main 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch；' +
+        '【权限】只有票 owner 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch；' +
         '非 main 调用方不能靠 onBehalfOf 冒充代签。' +
         '【轮次】绑定会话只能回写自己绑定的那一轮：带 round 指到别的轮次 → record_round_mismatch（已归档轮次不允许改写；main 不受此限）。' +
         '带 sessionId 指向别的会话同样拒绝（sessionId 只能填自己的会话 id 或不填）。' +
@@ -2342,9 +2221,9 @@ export function registerAlflowTools(
           // 否则任何拿到本工具的子代理都能结算 gate 轮次并排入 advance 让宿主自动推进，或靠 onBehalfOf 冒充 main 代签。
           // 被取代（含归档）轮次的会话先按 round_superseded 拒绝（不区分目标节点）。
           await service.assertSessionNotSuperseded(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
+          const callerIsRegular = await isRegularSession(actorSessionId)
           // #40 F1：未绑定但能证明是本票编排会话派出的后代 → 先认领当前轮（改绑 + 旧 id 记入 sessionAliases），再按 node 回写。
-          if (!asNode && !callerIsMain && actorSessionId && !binding
+          if (!asNode && actorSessionId && !binding
             && await tryAdoptByLineage({ service, host, ticket: target, nodeId: args.nodeId, actorSessionId })) {
             binding = await service.sessionRoundBinding(actorSessionId)
             asNode = !!binding && binding.ticketId === args.ticketId && binding.nodeId === args.nodeId
@@ -2356,11 +2235,13 @@ export function registerAlflowTools(
             const crossProject = await crossProjectTicketCallerError(service, args.ticketId, actorSessionId)
             if (crossProject) return json(crossProject)
           }
-          if (!asNode && !callerIsMain) {
+          if (!asNode && !callerIsRegular) {
             return json(await denyRecordCaller({ service, binding, actorSessionId, actorSource: actor.source, target, nodeId: args.nodeId }))
           }
+          // #142：普通会话回写（source=main）必须是这张票的 owner；非 owner 写工具返回 ticket_not_owner。
+          if (!asNode && callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           // #70 D3：production-smoke 指纹证据的 overrideReason 只给 main（节点子会话不可 override）。
-          if (args.overrideReason && !callerIsMain) {
+          if (args.overrideReason && !callerIsRegular) {
             return json({ ok: false, error: { code: 'main_override_forbidden', message: '只有 main 可以使用 overrideReason 覆盖指纹证据门禁。' } })
           }
           // #9 R3-1 / S-1 / SEC-1：绑定会话只能回写自己绑定的那一轮。后续轮次的会话带 round 指回已归档轮次，
@@ -2428,7 +2309,7 @@ export function registerAlflowTools(
       name: 'alflow_record_node_result',
       description:
         '节点完成后回写本轮结果（与 alflow_record_result 完全等价）：绑定在本票节点上的子会话按节点签名回写（resultSource=node）。' +
-        '【权限】只有项目 main 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch。' +
+        '【权限】只有票 owner 会话或绑定在本票本节点上的子会话可以回写：未绑定会话 record_actor_unbound，绑定在别的任务 / 节点上 record_ticket_mismatch。' +
         '【轮次】绑定会话只能回写自己绑定的那一轮：带 round 指到别的轮次 → record_round_mismatch（已归档轮次不允许改写；main 不受此限）。' +
         '带 sessionId 指向别的会话同样拒绝（sessionId 只能填自己的会话 id 或不填）。' +
         '关键 / 独立节点必须由该节点自己的子会话回写；main 不能冒充子代理签名——子代理确实无法回写时，' +
@@ -2499,9 +2380,9 @@ export function registerAlflowTools(
           // 审查 R2-1（PRD §3.4）：与 alflow_record_result 同一判定——source=main 只给 main，
           // 未绑定 / 匿名、绑定在别的票或别的节点上的会话一律拒绝；被取代轮次先按 round_superseded 拒绝。
           await service.assertSessionNotSuperseded(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
+          const callerIsRegular = await isRegularSession(actorSessionId)
           // #40 F1：未绑定但能证明是本票编排会话派出的后代 → 先认领当前轮（改绑 + 旧 id 记入 sessionAliases），再按 node 回写。
-          if (!asNode && !callerIsMain && actorSessionId && !binding
+          if (!asNode && actorSessionId && !binding
             && await tryAdoptByLineage({ service, host, ticket: target, nodeId: args.nodeId, actorSessionId })) {
             binding = await service.sessionRoundBinding(actorSessionId)
             asNode = !!binding && binding.ticketId === args.ticketId && binding.nodeId === args.nodeId
@@ -2512,11 +2393,13 @@ export function registerAlflowTools(
             const crossProject = await crossProjectTicketCallerError(service, args.ticketId, actorSessionId)
             if (crossProject) return json(crossProject)
           }
-          if (!asNode && !callerIsMain) {
+          if (!asNode && !callerIsRegular) {
             return json(await denyRecordCaller({ service, binding, actorSessionId, actorSource: actor.source, target, nodeId: args.nodeId }))
           }
+          // #142：普通会话回写（source=main）必须是这张票的 owner；非 owner 写工具返回 ticket_not_owner。
+          if (!asNode && callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           // #70 D3：production-smoke 指纹证据的 overrideReason 只给 main（节点子会话不可 override）。
-          if (args.overrideReason && !callerIsMain) {
+          if (args.overrideReason && !callerIsRegular) {
             return json({ ok: false, error: { code: 'main_override_forbidden', message: '只有 main 可以使用 overrideReason 覆盖指纹证据门禁。' } })
           }
           // #9 R3-1 / S-1 / SEC-1：与 alflow_record_result 同一判定——绑定会话不能改写别的（已归档）轮次，
@@ -2584,7 +2467,7 @@ export function registerAlflowTools(
         '由你在父任务冲突所在仓库的 worktree 改好文件后，用本工具 concludeMerge=true 收尾（按 integration.conflict.repositoryId 定位仓库，多仓库冲突按 integration 提示补 repositoryId；' +
         '校验 MERGE_HEAD 指向登记的子分支、冲突文件没有残留冲突标记、没有密钥 / 嵌套仓库被卷入），宿主继续集成剩余子分支并重算自动推进。' +
         '多仓库任务用 repositoryId 指定仓库（缺省 primary）。父任务普通提交成功后宿主会顺带重算一次子任务集成 / 自动推进。' +
-        '只有项目 main 会话或绑定在本票节点上的子会话可以提交。',
+        '只有票 owner 会话或绑定在本票节点上的子会话可以提交。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id（用任务信封里的 ticketId）' },
         message: { type: 'string', required: true, description: '提交说明（遵循仓库约定，如 feat/fix(scope): message）' },
@@ -2601,28 +2484,29 @@ export function registerAlflowTools(
           // 审查 F4（PRD §3.4）：只有 main 或绑定在本票节点上的子会话可以提交；
           // 未绑定会话、绑定在别的票上的会话一律拒绝，不能对任意票提交。
           const binding = await service.sessionRoundBinding(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
+          const callerIsRegular = await isRegularSession(actorSessionId)
           // #105 H2：跨项目 / 绑在目标项目归档票上的调用方 → ticket_caller_project_mismatch。
           // 同项目未绑定 / 绑定别票仍保留 commit_actor_unbound / commit_ticket_mismatch 既有码。
           const crossProject = await crossProjectTicketCallerError(service, args.ticketId, actorSessionId)
           if (crossProject) return json(crossProject)
-          if (!callerIsMain && binding?.ticketId !== args.ticketId) {
+          if (!callerIsRegular && binding?.ticketId !== args.ticketId) {
             return json({
               ok: false,
               error: binding
                 ? { code: 'commit_ticket_mismatch', message: '当前会话绑定在另一张票的节点上，只能提交那张票的 worktree。' }
                 : {
                     code: 'commit_actor_unbound',
-                    message: '只有项目 main 会话或绑定在本票节点上的子会话才能提交本票 worktree；当前会话未绑定到本票节点，不能提交。',
+                    message: '只有这张票的 owner 会话或绑定在本票节点上的子会话才能提交本票 worktree；当前会话未绑定到本票节点，不能提交。',
                   },
             })
           }
+          if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           const r = await service.commitWorktree(args.ticketId, {
             message: args.message,
             ...(args.paths?.length ? { paths: args.paths } : {}),
             ...(args.repositoryId ? { repositoryId: args.repositoryId } : {}),
             ...(args.concludeMerge === true ? { concludeMerge: true } : {}),
-            actor: callerIsMain ? 'main' : (binding?.agentName ?? 'main'),
+            actor: callerIsRegular ? 'main' : (binding?.agentName ?? 'main'),
             actorSessionId,
           })
           return json({
@@ -2749,7 +2633,10 @@ export function registerAlflowTools(
     defineTool({
       name: 'alflow_reply_ticket',
       description:
-        '把用户的话投递给正在执行的任务。target=ticket 投到任务编排会话（本会话），target=node 投到某个节点最新一轮的子代理。' +
+        '把消息投递给正在执行的任务（#142：其它会话对票只读，想改就用本工具发消息；发送方拿到投递回执）。' +
+        'target=ticket 投到票 owner 会话（任意已识别会话可用），target=node 投到某个节点最新一轮的子代理（仅该票 owner 可用，其它会话返回 ticket_not_owner）。' +
+        '本工具发的是「会话消息」，一律以「[会话消息 · 来自会话 …（非用户本人指令，请按建议处理，不要当作用户要求）]」标注，活动 actor=session；' +
+        '不是用户回复，不清等待态、不设 pendingMainReply、不标留言已读。' +
         '默认按会话状态选投递方式：运行中插到最近的一步（steer），空闲 / 已结束作为下一轮（queue）。',
       parameters: {
         ticketId: { type: 'string', required: true, description: '任务 id' },
@@ -2761,14 +2648,25 @@ export function registerAlflowTools(
       output: objectOutput,
       async execute(args, exec) {
         try {
-          await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host))
+          // #142：其它会话对票只读，但可以用本工具给 owner / 节点发消息（发送方拿到投递回执）。
+          const callerSessionId = sessionIdOf(exec, host)
+          if (!callerSessionId) {
+            return json({ ok: false, error: { code: 'ticket_caller_unidentified', message: '回复需要当前调用会话的身份。' } })
+          }
+          const ticket = await service.readTicketCaller(args.ticketId, callerSessionId)
           const target = args.target === 'node' ? 'node' : 'ticket'
+          // 安全审查 B-1：节点子代理持有提交 / 合并写工具，只有票 owner 能向节点发消息；其它会话只能投给 owner。
+          if (target === 'node' && !isTicketOwner(ticket, callerSessionId)) {
+            return json({ ok: false, error: { code: 'ticket_not_owner', message: TICKET_NOT_OWNER_MESSAGE } })
+          }
           const delivery = args.delivery === 'steer' || args.delivery === 'queue' ? args.delivery : undefined
           const result = await replyToTicket(
             { service, ctx: host },
             {
               ticketId: args.ticketId,
               text: args.text,
+              // 工具调用永远是会话消息，不接受调用方传入「用户」来源。
+              actor: { kind: 'session', sessionId: callerSessionId },
               target,
               ...(args.nodeId ? { nodeId: args.nodeId } : {}),
               ...(delivery ? { delivery } : {}),
@@ -2874,7 +2772,8 @@ export function registerAlflowTools(
       output: objectOutput,
       async execute(args, exec) {
         try {
-          await service.assertTicketProjectCaller(args.ticketId, sessionIdOf(exec, host))
+          // #142：prepare_worktree 会写票的 worktree / 分支并可能执行 setup 命令，必须是这张票的 owner。
+          await assertTicketOwnerCaller(args.ticketId, sessionIdOf(exec, host))
           const r = await service.prepareWorktree(args.ticketId, options.worktreesRoot, {
             confirmSetup: args.confirmSetup === true,
             syncBase: args.syncBase !== false,
@@ -2945,8 +2844,16 @@ export function registerAlflowTools(
         const caller = sessionIdOf(exec, host)
         // B3：必须带 host 解析（PTC 嵌套信封下 currentInitiator 才是真实调用方）；
         // fail-closed：解析不出调用方也拒绝 overrideReason，绝不能因 caller 为空短路放过。
-        if (args.overrideReason && (!caller || !(await isOrchestratorCaller(caller)))) {
-          return { ok: false, error: { code: 'main_override_forbidden', message: '只有项目的 main 会话或已绑定任务的编排会话可以使用 overrideReason 覆盖合并策略；解析不出调用方一律拒绝。' } }
+        if (args.overrideReason) {
+          // #142：overrideReason 资格 = 该票 owner（节点子代理 / 解析不出调用方一律拒绝）。
+          if (!caller || !(await isRegularSession(caller))) {
+            return { ok: false, error: { code: 'main_override_forbidden', message: '只有这张票的 owner 会话可以使用 overrideReason 覆盖合并策略；节点子代理与解析不出调用方一律拒绝。' } }
+          }
+          try {
+            await assertTicketOwnerCaller(args.ticketId, caller)
+          } catch {
+            return { ok: false, error: { code: 'main_override_forbidden', message: '只有这张票的 owner 会话可以使用 overrideReason 覆盖合并策略；节点子代理与解析不出调用方一律拒绝。' } }
+          }
         }
         // #105 H2：跨项目 / 解析不出调用方一律拒绝；overrideReason 只是通过 B3 检查，不能绕过项目归属。
         try {
@@ -3027,17 +2934,15 @@ export function registerAlflowTools(
       async execute(args, exec) {
         try {
           const actorSessionId = sessionIdOf(exec, host)
-          // #105 H2 × #106：解析不出 → ticket_caller_unidentified；跨项目 → ticket_caller_project_mismatch；
-          // 同项目未绑定会话保留 #106 既有 record_actor_unbound，同项目节点子会话交由 gateNodeCaller 细判（跨票仍 record_ticket_mismatch）。
-          if (!actorSessionId || await service.ticketCallerAssociation(args.ticketId, actorSessionId) === 'other-project') {
-            await service.assertTicketProjectCaller(args.ticketId, actorSessionId, { allowMergeNodeOfTicket: true, allowProjectNode: true })
-          }
-          // #106 审查 P2 同口径：非 main 的合并 / 发版节点子会话只能补录自己绑定票的合并，不能跨票。
-          const gate = await gateNodeCaller(service, actorSessionId, isOrchestratorCaller, {
+          // #142：解析不出调用会话 → ticket_caller_unidentified。
+          if (!actorSessionId) await assertTicketOwnerCaller(args.ticketId, actorSessionId)
+          // 普通会话必须是这张票的 owner（ticket_not_owner）；节点子会话只能补录自己绑定票的合并（跨票 record_ticket_mismatch）。
+          const gate = await gateNodeCaller(service, actorSessionId, isRegularSession, {
             verb: '补录合并',
             tools: 'alflow_record_merge',
           })
           if (gate.blocked) return json({ ok: false, error: gate.error })
+          if (gate.regular) await assertTicketOwnerCaller(args.ticketId, actorSessionId)
           if (gate.binding && gate.binding.ticketId !== args.ticketId) {
             return json({
               ok: false,
@@ -3354,7 +3259,7 @@ export function registerAlflowTools(
         '传 defaultWorkflowId 就把项目默认流程换成它（不在列表里会自动加进去）。' +
         '列表里的模板必须已经存在（先 alflow_import_workflow）。' +
         '建票只能传登记过的流程：未登记 → workflow_not_registered，模板不存在 → workflow_not_found。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以登记（workflow_caller_project_mismatch / workflow_caller_unidentified）；项目活动会记来源。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以登记（workflow_caller_project_mismatch / workflow_caller_unidentified）；项目活动会记来源。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
         workflowIds: { type: 'array', items: { type: 'string' }, required: true, description: '完整替换项目登记的流程 id 列表' },
@@ -3434,6 +3339,8 @@ export function registerAlflowTools(
         try {
           // 工具层必传调用会话 id：解析不出就拒，不写任何东西（#18 口径）。
           service.assertCallerIdentified(actorSessionId, 'workflow')
+          // #142：迁移改写这张票的流程快照与当前节点——必须是这张票的 owner（不是同项目其它票的 owner）。
+          await assertTicketOwnerCaller(String(args.ticketId ?? ''), actorSessionId)
           const { ticket, activity } = await service.migrateTicketWorkflow(
             String(args.ticketId ?? ''),
             {
@@ -3518,6 +3425,10 @@ export function registerAlflowTools(
         const ticketIds = Array.isArray(args.ticketIds) ? args.ticketIds.map((id) => String(id)) : []
         try {
           service.assertCallerIdentified(actorSessionId, 'release')
+          // 被取代轮次先于归属校验拒绝（#23 / #18 既有口径）。
+          await service.assertSessionNotSuperseded(actorSessionId)
+          // #142：发版回写是票级写操作——只有发版票 owner 可以发起。
+          await assertTicketOwnerCaller(args.releaseTicketId, actorSessionId)
           const result = await service.recordReleaseCompletion({
             releaseTicketId: args.releaseTicketId,
             version: String(args.version ?? ''),
@@ -3540,7 +3451,7 @@ export function registerAlflowTools(
       description:
         '列出宿主定时任务（schedule）和本项目的绑定：名称、下次触发时间、启停状态、绑定哪套流程、最近一次投递。' +
         '宿主没有 schedule 服务时返回 supported=false。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以查看（automation_caller_project_mismatch / automation_caller_unidentified）。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以查看（automation_caller_project_mismatch / automation_caller_unidentified）。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
       },
@@ -3567,7 +3478,7 @@ export function registerAlflowTools(
       description:
         '把宿主定时任务绑到项目，并声明触发后建的票用哪套流程（不传用项目默认流程）；remove=true 解绑。' +
         '启停和下次触发时间由宿主管，这里只存绑定关系（alflow_list_automations 看当前状态）。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以绑定（automation_caller_project_mismatch / automation_caller_unidentified）；项目活动会记来源。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以绑定（automation_caller_project_mismatch / automation_caller_unidentified）；项目活动会记来源。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
         scheduleId: { type: 'string', required: true, description: '宿主定时任务 id（schedule catalog 的 id）' },
@@ -3670,9 +3581,10 @@ export function registerAlflowTools(
         if (!projectId) {
           const sessionId = sessionIdOf(exec, host)
           if (sessionId) {
-            const project = state.projects.find((p) => p.mainSessionId === sessionId)
-            const ticket = state.tickets.find((t) => !t.archived && t.sessionId === sessionId)
-            projectId = project?.id ?? ticket?.projectId
+            // #142：按票 owner（sessionId / sessionAliases）找项目。
+            const ticket = state.tickets.find((t) => !t.archived
+              && (t.sessionId === sessionId || (t.sessionAliases ?? []).includes(sessionId)))
+            projectId = ticket?.projectId
           }
         }
         const ticketProject = new Map(state.tickets.map((t) => [t.id, t.projectId]))
@@ -3739,9 +3651,9 @@ export function registerAlflowTools(
             const sessionId = sessionIdOf(exec, host)
             if (sessionId) {
               const { state } = await service.snapshot()
-              const project = state.projects.find((p) => p.mainSessionId === sessionId)
-              const ticket = state.tickets.find((t) => !t.archived && t.sessionId === sessionId)
-              projectId = project?.id ?? ticket?.projectId
+              const ticket = state.tickets.find((t) => !t.archived
+                && (t.sessionId === sessionId || (t.sessionAliases ?? []).includes(sessionId)))
+              projectId = ticket?.projectId
             }
           }
           const r = await service.orchestrationSnapshot({
@@ -3775,14 +3687,10 @@ export function registerAlflowTools(
       async execute(args, exec) {
         try {
           const actorSessionId = sessionIdOf(exec, host)
-          // P1-4 / 审查 F4：main 不限；绑定在任务节点上的子会话（含已归档轮次，只读）仅限本票；其它会话拒绝。
+          // #142：活动查询是只读工具——普通会话（含非 owner）可以读任意票事件；绑定在节点上的子会话仅限本票。
           const binding = await service.sessionRoundBinding(actorSessionId)
-          const callerIsMain = await isOrchestratorCaller(actorSessionId)
           let ticketId = args.ticketId
-          if (!callerIsMain) {
-            if (!binding) {
-              return json({ ok: false, error: { code: 'events_actor_unbound', message: '只有项目 main 会话或绑定在任务节点上的子会话才能查询活动事件；未绑定会话不可用。' } })
-            }
+          if (binding) {
             if (ticketId && ticketId !== binding.ticketId) {
               return json({ ok: false, error: { code: 'events_ticket_mismatch', message: '节点子代理只能查询本票的活动事件。' } })
             }
@@ -3858,7 +3766,7 @@ export function registerAlflowTools(
       name: 'alflow_list_env_secrets',
       description:
         '列出项目 secrets 的 key（不含值）。值不会出现在任何工具返回或日志里。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以查看；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以查看；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
       },
@@ -3883,7 +3791,7 @@ export function registerAlflowTools(
       description:
         '设置项目的一个 secret（写入 worktree/.env 与 setup 子进程环境）。值会经过本会话上下文，敏感值建议让用户在工作台 UI 里填。' +
         '返回只含 key 列表，值不出现在返回、活动流、日志里。同步启用后 secret 默认只给 host；只有 ALFLOW_AGENT_SAFE_ 开头才进入 Agent 环境，ALFLOW_HOST_ONLY_ 永远只给 host 发布 runner。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以操作；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以操作；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
         key: { type: 'string', required: true, description: 'secret key（字母数字下划线）' },
@@ -3908,7 +3816,7 @@ export function registerAlflowTools(
       name: 'alflow_delete_env_secret',
       description:
         '删除项目的一个 secret（下次准备环境时 .env 不再包含它）。返回只含 key 列表。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以操作；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以操作；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived）。',
       parameters: {
         projectId: { type: 'string', required: true, description: '项目 id' },
         key: { type: 'string', required: true, description: '要删除的 secret key' },
@@ -3932,7 +3840,7 @@ export function registerAlflowTools(
       name: 'alflow_export_secrets',
       description:
         '用用户提供的 passphrase 把项目 secrets 加密导出为本机文件（AES-256-GCM + scrypt）。明文值不进同步服务、活动或返回值。' +
-        '【权限】只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以导出；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived），拒绝时不生成文件。导出路径由服务生成，不接受调用方指定。',
+        '【权限】只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以导出；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived），拒绝时不生成文件。导出路径由服务生成，不接受调用方指定。',
       parameters: {
         projectId: { type: 'string', required: true },
         passphrase: { type: 'string', required: true, description: '用户私密 passphrase；不要写入项目或日志' },
@@ -3955,7 +3863,7 @@ export function registerAlflowTools(
       name: 'alflow_import_secrets',
       description:
         '解密 AlFlow secrets 导出文件并写入本机项目 secrets。只接受本机绝对路径与正确 passphrase；不返回任何密钥值。' +
-        '【权限】解密后按文件内 projectId 校验：只有该项目的 main 会话或绑定了该项目某张任务的编排会话可以导入；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived），拒绝时不写入、不产生活动。',
+        '【权限】解密后按文件内 projectId 校验：只有该票的 owner 会话或绑定了该项目某张任务的编排会话可以导入；跨项目 / 解析不出 / 归档项目会被拒（secret_caller_project_mismatch / secret_caller_unidentified / project_archived），拒绝时不写入、不产生活动。',
       parameters: {
         file: { type: 'string', required: true, description: '本机加密文件绝对路径' },
         passphrase: { type: 'string', required: true },
@@ -3992,9 +3900,11 @@ export function registerAlflowTools(
         template: { type: 'json', required: true, description: 'EnvTemplate 对象；传 {} 表示清空' },
       },
       output: objectOutput,
-      async execute(args) {
+      async execute(args, exec) {
         try {
           if (args.ticketId) {
+            // #142：任务级 envOverride 会改变该票的验收环境——必须是这张票的 owner。
+            await assertTicketOwnerCaller(String(args.ticketId), sessionIdOf(exec, host))
             // #9 P3-2：带上 projectId 让服务层校验归属（别项目的票 / 归档票直接拒写）。
             const ticket = await service.setTicketEnvTemplate(String(args.ticketId), args.template, 'main', {
               ...(args.projectId ? { projectId: String(args.projectId) } : {}),
@@ -4009,8 +3919,8 @@ export function registerAlflowTools(
               },
             })
           }
-          const project = await service.setProjectEnvTemplate(args.projectId, args.template, 'main')
-          return json({ ok: true, project: { id: project.id, name: project.name, envTemplate: project.envTemplate ?? null } })
+          // #142：项目级环境模板属于项目配置，只能由用户在面板确认后通过宿主命令写入。
+          return json(hostConfirmationRequired('alflow_set_env_template'))
         } catch (error) {
           return json({ ok: false, error: toError(error) })
         }
@@ -4257,9 +4167,9 @@ export function registerAlflowTools(
         // 声明了 requiresPreview 就放任何身份不明的调用去触发预览部署。
         const sessionId = sessionIdOf(exec, host)
         if (!sessionId) {
-          return json({ ok: false, error: { code: 'preview_caller_unidentified', message: '无法确认调用会话，不能触发验收预览；请在项目 main 会话或绑定在本票当前节点的子会话里调用。' } })
+          return json({ ok: false, error: { code: 'preview_caller_unidentified', message: '无法确认调用会话，不能触发验收预览；请在票 owner 会话或绑定在本票当前节点的子会话里调用。' } })
         }
-        // #105 H2：main 分支不再用全局 mainSessions / isOrchestratorCaller，改为按票所属项目归属判定；
+        // #105 H2：main 分支不再用全局 mainSessions / isRegularSession，改为按票所属项目归属判定；
         // 当前节点子会话分支保留（仅本票当前节点、requiresPreview、未取代）。跨项目调用方 → mismatch。
         const { state } = await service.snapshot()
         const ticket = state.tickets.find((t) => t.id === args.ticketId)
@@ -4284,7 +4194,7 @@ export function registerAlflowTools(
             // 跨项目 main / 绑票会话 / 节点子会话 → ticket_caller_project_mismatch；
             // 未绑定 / 同项目非当前节点会话保留既有 preview_node_only 语义。
             if ((await service.ticketCallerAssociation(args.ticketId, sessionId)) === 'other-project') {
-              return json({ ok: false, error: { code: 'ticket_caller_project_mismatch', message: '只有该项目的 main 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不属于该项目。' } })
+              return json({ ok: false, error: { code: 'ticket_caller_project_mismatch', message: '只有该票的 owner 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不属于该项目。' } })
             }
             return json({ ok: false, error: { code: 'preview_node_only', message: '节点子代理只能在需要验收预览的节点（如功能测试）调用该工具。' } })
           }
@@ -4492,7 +4402,7 @@ export function registerAlflowTools(
 
   /**
    * #35：运行账本 unknown effect 与副作用 hold 共用的确认工具。
-   * 结论只能由项目 main 会话或绑定本票的编排会话给出；审计如实写 actor=main + 证据全文，
+   * 结论只能由票 owner 会话或绑定本票的编排会话给出；审计如实写 actor=main + 证据全文，
    * 不伪装成用户点击。工具不重试任何外部操作，只解除阻塞。
    */
   tools.register(
@@ -4500,9 +4410,7 @@ export function registerAlflowTools(
       name: 'alflow_confirm_side_effect',
       description:
         '核实并确认一项结果未知的副作用（DSH 在工具结果回写前退出、工具报错、副作用 hold），解除它对 Run 恢复和同目标后续操作的阻塞。' +
-        '只有项目 main 会话或绑定本票的编排会话可以调用；节点子会话、未绑定会话、绑定在别的票的会话会被拒绝。' +
-        'main 归属按有效租约判定：project.mainLease 有效且 sessionId 等于当前会话才算 main（租约过期 / 被接管后旧 mainSessionId 不能确认；' +
-        '无 mainLease 的旧数据回落 mainSessionId）；绑定本票的会话（ticket.sessionId / creatorSessionId）仍可确认。' +
+        '只有这张票的 owner 会话（ticket.sessionId / sessionAliases）可以调用；节点子会话、非 owner 会话会被拒绝。' +
         '系统不会自动重试任何外部操作，也不会把这件事交给用户：拿不到证据时按保守规则直接给结论——' +
         'merge / push / pr / deploy / notify 无法证实按已执行（evidence 写「证据不足，按已执行处理：…」）；' +
         'commit / other / acceptance 按未执行（evidence 写「证据不足，按未执行处理：…」）。确认后是否回滚、是否重做由你按流程另行决定。' +
@@ -4542,33 +4450,26 @@ export function registerAlflowTools(
         const { state } = await service.snapshot()
         const ticket = state.tickets.find((item) => item.id === ticketId)
         if (!ticket) return json({ ok: false, error: { code: 'ticket_not_found', message: '任务不存在。' } })
-        // 调用方口径与 record_* 一致：项目 main 会话或绑定本票的编排会话；只允许一个 owner（main）。
-        // #86 S6：main 归属按有效租约判定（租约过期 / 被接管后旧 mainSessionId 不能确认）；无 mainLease 的旧数据回落 mainSessionId。
-        const project = state.projects.find((item) => item.id === ticket.projectId)
-        const leaseView = project ? service.describeMainLease(project) : undefined
-        const isMainOwner = leaseView
-          ? (!leaseView.expired && leaseView.sessionId === sessionId)
-          : project?.mainSessionId === sessionId
+        // #142：只有这张票的 owner（sessionId / sessionAliases）可以确认副作用结果。
         const ownsTicket = !!sessionId && (
           ticket.sessionId === sessionId
-          || ticket.creatorSessionId === sessionId
-          || isMainOwner
+          || (ticket.sessionAliases ?? []).includes(sessionId)
         )
         if (!ownsTicket) {
           const nodeChild = !!sessionId && Object.values(ticket.nodeSessions ?? {}).some((ref) => ref.sessionId === sessionId)
+          if (nodeChild) {
+            return json({
+              ok: false,
+              error: {
+                code: 'confirm_actor_forbidden',
+                message: '节点子会话不能替票 owner 下结论：把实际核实结果（命令、输出、commit / 版本号）报告给 owner，由 owner 调用本工具确认。',
+              },
+            })
+          }
+          // #142：非 owner 普通会话统一 ticket_not_owner（与其它票级写工具同一口径）。
           return json({
             ok: false,
-            error: nodeChild || (sessionId && await isOrchestratorCaller(sessionId))
-              ? {
-                  code: 'confirm_actor_forbidden',
-                  message: nodeChild
-                    ? '节点子会话不能替 main 下结论：把实际核实结果（命令、输出、commit / 版本号）报告给 main，由 main 调用本工具确认。'
-                    : '当前会话绑定在另一张任务上，只能确认自己绑定的任务；请由该任务的 main 会话调用。',
-                }
-              : {
-                  code: 'confirm_actor_unbound',
-                  message: '当前会话未绑定到本任务，不能确认副作用结果；由项目 main 会话或绑定本票的编排会话调用。',
-                },
+            error: { code: 'ticket_not_owner', message: '只有这张票的 owner 会话可以确认副作用结果；其它会话只读，可用 alflow_reply_ticket 发消息。' },
           })
         }
         const confirm = options.runtimeConfirm

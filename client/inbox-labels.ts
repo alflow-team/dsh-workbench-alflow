@@ -9,7 +9,7 @@ import {
   type InboxType,
 } from '../src/domain/types'
 
-export const INBOX_TYPE_LABEL: Record<InboxType, string> = {
+export const INBOX_TYPE_LABEL: Partial<Record<InboxType, string>> = {
   task_timeout: '节点超时',
   task_stuck: '停滞',
   user_action_required: '需用户决策',
@@ -17,11 +17,10 @@ export const INBOX_TYPE_LABEL: Record<InboxType, string> = {
   env_ready: '测试环境就绪',
   env_failed: '测试环境失败',
   agent_message: 'Agent 留言',
-  main_changed: 'main 会话变更',
 }
 
 export function inboxTypeLabel(event: Pick<InboxEvent, 'type'>): string {
-  return INBOX_TYPE_LABEL[event.type]
+  return INBOX_TYPE_LABEL[event.type] ?? '提醒'
 }
 
 /** 留言意图标签（请评价 / 请确认 / 进展）；非 agent_message 或没有 kind 时返回 undefined，UI 不渲染。 */

@@ -123,9 +123,16 @@ async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<void> {
 
 describe('AutoUpdateManager', () => {
   it('宿主启动竞态：durable runtime 里 active / recovering 的 Run 也会阻止更新重启', () => {
-    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active' } } })).toBe(true)
+    const now = 10_000
+    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active', kind: 'main', checkpoint: { turnOpen: true } } } }, now)).toBe(true)
+    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active', kind: 'child', checkpoint: { turnOpen: false } } } }, now)).toBe(true)
     expect(hasActiveRuntimeWork({ runs: { a: { phase: 'recovering' } } })).toBe(true)
     expect(hasActiveRuntimeWork({ runs: { a: { phase: 'completed' }, b: { phase: 'interrupted' } } })).toBe(false)
+    // 旧版本遗留的空闲 active（已 turn/end）不能把自动更新永久卡住。
+    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active', kind: 'main', checkpoint: { turnOpen: false }, owner: { leaseUntil: now + 30_000 } } } }, now)).toBe(false)
+    // 没有 checkpoint 的历史记录只认仍有效的 owner 租约。
+    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active', owner: { leaseUntil: now + 1 } } } }, now)).toBe(true)
+    expect(hasActiveRuntimeWork({ runs: { a: { phase: 'active', owner: { leaseUntil: now - 1 } } } }, now)).toBe(false)
   })
 
 

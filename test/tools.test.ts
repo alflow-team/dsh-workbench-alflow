@@ -6,6 +6,7 @@ import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import { ALFLOW_TOOLS, allowMergeNodeSession, limitSurface, orchestratorSessionIds, registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
 import type { WorkflowDef } from '../src/domain/types'
+import { seedOwnerTicket } from './helpers/owners'
 
 type AnyTool = { name: string; execute(args: any, exec: any): Promise<any> }
 
@@ -51,11 +52,10 @@ const tool = (name: (typeof ALFLOW_TOOLS)[number]) => {
   return t
 }
 
-/** 宿主显式授权（面板 session.claimMain）的测试等价：service 授权登记 + 同步 guard 的内存集合。 */
+/** #142 测试夹具：为会话在项目里建一张它拥有的票（项目级 / 票级写权限来源；不再有项目 main）。 */
 const hostSetMain = async (sessionId: string, pid: string = projectId) => {
-  const project = await service.setMainSession(pid, sessionId, { hostAuthorized: true })
   mainSessions.add(sessionId)
-  return project
+  return seedOwnerTicket(service, pid, sessionId, `夹具 owner ${sessionId}`)
 }
 
 beforeEach(async () => {
@@ -100,7 +100,7 @@ describe('注册', () => {
     expect(second.note).not.toContain('宿主会继续处理')
   })
 
-  it('alflow_install_workbench_update 只转交插件内热更新器，不触碰 DSH 安装器', async () => {
+  it('alflow_install_workbench_update 会话调用一律 host_confirmation_required（面板 runtime.installUpdate 宿主命令才执行）', async () => {
     const hot = new FakeTools()
     const calls: unknown[] = []
     const sessions = new Set(['main-1'])
@@ -119,10 +119,10 @@ describe('注册', () => {
       },
     })
     const update = hot.registered.get('alflow_install_workbench_update')!
-    expect(hot.guardFn?.({ name: update.name, agent: { sessionId: 'child-1' } })).toContain('只能由')
+    expect(hot.guardFn?.({ name: update.name, agent: { sessionId: 'child-1' } })).toBeUndefined()
     const result = await update.execute({ tgzPath: '/tmp/new.tgz', expectedSha256: 'abc' }, exec('main-1'))
-    expect(result).toMatchObject({ ok: true, update: { application: 'applied' } })
-    expect(calls).toEqual([{ tgzPath: '/tmp/new.tgz', expectedSha256: 'abc' }])
+    expect(result).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    expect(calls).toEqual([])
   })
 
   it('#41 alflow_install_workbench_update：依赖变更被拒时 ok=false 且带结构化 error.code；已写入待重启时 ok=true + nextStep=restart', async () => {
@@ -155,15 +155,12 @@ describe('注册', () => {
           },
     })
     const update = hot.registered.get('alflow_install_workbench_update')!
+    // #142 规则 8：热更新属于宿主动作，会话工具层一律拒绝；真正执行走面板 runtime.installUpdate。
     const refused = await update.execute({ tgzPath: '/tmp/new.tgz' }, exec('main-1'))
-    expect(refused).toMatchObject({
-      ok: false,
-      error: { code: 'update_dependency_change', message: '请在插件目录安装依赖。' },
-    })
+    expect(refused).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
     next = 'restart'
     const written = await update.execute({ tgzPath: '/tmp/new.tgz' }, exec('main-1'))
-    expect(written).toMatchObject({ ok: true, update: { application: 'restart-required', nextStep: 'restart' } })
-    expect(written).not.toHaveProperty('error')
+    expect(written).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
   })
 
 })
@@ -175,7 +172,7 @@ describe('决策快照', () => {
   })
 
   it('alflow_orchestration_snapshot 返回未绑定轮次和 suggestedAction', async () => {
-    const ticket = await service.createTicket({ projectId, title: '快照票' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '快照票' })
     await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
     const r = await tool('alflow_orchestration_snapshot').execute({}, exec('main-1'))
     expect(r.ok).toBe(true)
@@ -186,10 +183,10 @@ describe('决策快照', () => {
 
   it('alflow_orchestration_snapshot 默认只看当前会话所属项目', async () => {
     const p2 = await service.createProject({ name: 'P2', defaultWorkflowId: 't-gate' })
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
-    await service.setMainSession(p2.id, 'main-2', { hostAuthorized: true })
-    const t1 = await service.createTicket({ projectId, title: 'P1 票' })
-    const t2 = await service.createTicket({ projectId: p2.id, title: 'P2 票' })
+    await seedOwnerTicket(service, projectId, 'main-1', '夹具 owner main-1')
+    await seedOwnerTicket(service, p2.id, 'main-2', '夹具 owner main-2')
+    const t1 = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'P1 票' })
+    const t2 = await service.createTicket({ creatorSessionId: 'main-2', projectId: p2.id, title: 'P2 票' })
     await service.dispatch({ ticketId: t1.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
     await service.dispatch({ ticketId: t2.id, nodeId: 'spec', orchestratorSessionId: 'main-2' })
 
@@ -208,7 +205,7 @@ describe('决策快照', () => {
   })
 
   it('alflow_query_events 按票过滤活动，不读原始日志', async () => {
-    const ticket = await service.createTicket({ projectId, title: '事件票' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '事件票' })
     await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', orchestratorSessionId: 'main-1' })
     const r = await tool('alflow_query_events').execute({ ticketId: ticket.id, type: 'dispatch' }, exec('main-1'))
     expect(r.ok).toBe(true)
@@ -224,9 +221,9 @@ describe('可见性 guard', () => {
     expect(limitSurface({ id: 's', messages: [1, 2, 3, 4, 5] }, 2)).toEqual({ id: 's', messages: [4, 5] })
   })
 
-  it('非 main 会话调用受限工具被拒绝', () => {
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
-    expect(tools.guardFn!({ name: 'alflow_move_ticket' })).toMatch(/main 会话/)
+  it('普通会话可调（写票类由 handler 按 owner 拒绝）；匿名调用仍被 guard 拒绝', () => {
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 's-other' } })).toBeUndefined()
+    expect(tools.guardFn!({ name: 'alflow_move_ticket' })).toMatch(/owner 会话/)
   })
 
   it('守卫改为 ALFLOW_TOOLS 集合：适配层 alflow_ui_navigate / alflow_ticket_status 不被 AlFlow 守卫误拒', () => {
@@ -236,8 +233,8 @@ describe('可见性 guard', () => {
     expect(tools.guardFn!({ name: 'alflow_ui_navigate', agent: { sessionId: 'bot-session' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_ticket_status', agent: { sessionId: 'ordinary-session' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_not_a_real_tool', agent: { sessionId: 'ordinary-session' } })).toBeUndefined()
-    // AlFlow 自己注册的工具仍按原规则拒绝非 main 会话。
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'ordinary-session' } })).toMatch(/main 会话/)
+    // #142：AlFlow 自己注册的工具对任意普通会话开放；写票类在 handler 按 isTicketOwner 拒绝。
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'ordinary-session' } })).toBeUndefined()
   })
 
   it('回归：registerAlflowTools 注册的 alflow_* 工具集合 === ALFLOW_TOOLS（集合守卫无遗漏）', () => {
@@ -248,20 +245,21 @@ describe('可见性 guard', () => {
     expect(tools.registered.has('alflow_ticket_status')).toBe(false)
   })
 
-  it('合并节点子会话只放行合并三件套，其他 main 工具仍拒绝', () => {
+  it('合并节点子会话放行合并三件套；普通会话同样可调但仍由 handler 校验 owner', () => {
     allowMergeNodeSession('child-merge')
     expect(tools.guardFn!({ name: 'alflow_merge_check', agent: { sessionId: 'child-merge' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_merge', agent: { sessionId: 'child-merge' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_record_merge', agent: { sessionId: 'child-merge' } })).toBeUndefined()
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'child-merge' } })).toMatch(/main 会话/)
-    // 普通子会话仍然不能合并
-    expect(tools.guardFn!({ name: 'alflow_merge', agent: { sessionId: 's-other' } })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'child-merge' } })).toMatch(/节点子代理/)
+    expect(tools.guardFn!({ name: 'alflow_merge', agent: { sessionId: 's-other' } })).toBeUndefined()
   })
 
-  it('list_projects / create_project / claim_main / ask_user / notify_user 对所有会话开放；非 alflow_ 工具不受影响', () => {
+  it('list_projects / create_project / create_ticket / ask_user / notify_user 对所有会话开放；非 alflow_ 工具不受影响', () => {
     expect(tools.guardFn!({ name: 'alflow_list_projects' })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_create_project' })).toBeUndefined()
-    expect(tools.guardFn!({ name: 'alflow_claim_main' })).toBeUndefined()
+    expect(tools.guardFn!({ name: 'alflow_create_ticket', agent: { sessionId: 'fresh' } })).toBeUndefined()
+    expect(ALFLOW_TOOLS).not.toContain('alflow_claim_main')
+    expect(ALFLOW_TOOLS).not.toContain('alflow_release_main')
     expect(tools.guardFn!({ name: 'alflow_ask_user', agent: { sessionId: 'x' } })).toBeUndefined()
     // M30：节点子代理（带自己的 sessionId）也能给用户留言，不需要是 main。
     expect(tools.guardFn!({ name: 'alflow_notify_user', agent: { sessionId: 'x' } })).toBeUndefined()
@@ -272,9 +270,9 @@ describe('可见性 guard', () => {
     expect(tools.guardFn!({ name: 'read_file', agent: { sessionId: 'x' } })).toBeUndefined()
   })
 
-  it('登记后 main 会话放行', async () => {
-    await hostSetMain('main-1')
-    expect(tools.guardFn!({ name: 'alflow_list_tickets', agent: { sessionId: 'main-1' } })).toBeUndefined()
+  it('任意普通会话（不要求先登记 main）可调用工具；写票类由 handler 按 owner 校验', async () => {
+    expect(tools.guardFn!({ name: 'alflow_list_tickets', agent: { sessionId: 'fresh-ownerless' } })).toBeUndefined()
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'fresh-ownerless' } })).toBeUndefined()
   })
 
   it('新会话首轮澄清门禁：禁止建票/派发/推进，但允许只读查询；本轮结束后自动放行', () => {
@@ -307,8 +305,8 @@ describe('可见性 guard', () => {
     expect(intakeTools.guardFn!({ name: 'alflow_record_release', agent: { sessionId: 'main-intake' } })).toBeUndefined()
   })
 
-  it('list_projects 把调用方登记为 main 的项目标成 current（用户说「当前项目」时不用再问）', async () => {
-    await hostSetMain('main-1')
+  it('list_projects 把调用方拥有票的项目标成 current（用户说「当前项目」时不用再问）', async () => {
+    await service.createTicket({ projectId, title: 'current 票', creatorSessionId: 'main-1' })
     const asMain = await tool('alflow_list_projects').execute({}, exec('main-1'))
     expect(asMain.projects.find((p: any) => p.id === projectId)).toMatchObject({ current: true })
     const asOther = await tool('alflow_list_projects').execute({}, exec('someone-else'))
@@ -318,14 +316,13 @@ describe('可见性 guard', () => {
   })
 
   it('N3-1：只带 parent、无 agent 的信封不按 main 放行（身份只认 agent / 宿主 currentInitiator）', () => {
-    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toMatch(/main 会话/)
-    expect(tools.guardFn!({ name: 'alflow_move_ticket' })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_move_ticket', parent: 'tok' })).toMatch(/owner 会话/)
+    expect(tools.guardFn!({ name: 'alflow_move_ticket' })).toMatch(/owner 会话/)
   })
 
-  it('一个会话一个任务：建票绑到项目 main 会话；绑了票的会话是 current 并拿到 currentTicket；orchestratorSessionIds 收齐', async () => {
-    await hostSetMain('main-1')
+  it('一个会话一个任务：建票即绑定调用方为 owner；绑了票的会话是 current 并拿到 currentTicket；orchestratorSessionIds 收齐', async () => {
     const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录' }, exec('main-1'))
-    // 票由项目 main 建出来 → 编排会话就是它
+    // 建票即绑定调用方为 owner（#142）
     expect(ticket.sessionId).toBe('main-1')
     expect(orchestratorSessionIds((await service.read()).state).has('main-1')).toBe(true)
     const asMain = await tool('alflow_list_projects').execute({}, exec('main-1'))
@@ -349,7 +346,8 @@ describe('工具行为', () => {
     const listed = await tool('alflow_list_projects').execute({}, exec('any'))
     expect(listed.ok).toBe(true)
     expect(listed.projects).toHaveLength(1)
-    expect(listed.projects[0].mainSessionId).toBeNull()
+    expect(listed.projects[0]).not.toHaveProperty('mainSessionId')
+    expect(listed.projects[0]).not.toHaveProperty('mainLease')
     const created = await tool('alflow_create_project').execute(
       { name: '新项目', defaultWorkflowId: 't-gate' },
       exec('any'),
@@ -359,31 +357,6 @@ describe('工具行为', () => {
     await hostSetMain('m', created.project.id)
     const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId: created.project.id, title: 't' }, exec('m'))
     expect(ticket.status).toBe('spec')
-  })
-
-  it('M-S1 claim_main 只接受已是 main 的会话（幂等）；未授权自封 main 被拒，宿主显式授权才能登记', async () => {
-    const denied = await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
-    expect(denied.ok).toBe(false)
-    expect(denied.error.code).toBe('main_session_unauthorized')
-    expect((await service.read()).state.projects[0]?.mainSessionId).toBeUndefined()
-
-    // 宿主（面板 session.claimMain）显式授权登记 → 之后工具调用幂等成功。
-    await hostSetMain('main-1')
-    expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
-    const b = await tool('alflow_claim_main').execute({ projectId }, exec('main-1'))
-    expect(b.ok).toBe(true)
-    expect(b.project.mainSessionId).toBe('main-1')
-    expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
-  })
-
-  it('claim_main 拒绝把节点子代理的会话登记成 main（「打开会话」后主视图可能停在它上面）', async () => {
-    await hostSetMain('main-1')
-    const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: 't' }, exec('main-1'))
-    await service.recordNodeSession(ticket.id, 'spec', { agentName: 'child', sessionId: 'child-session', round: 1 })
-    const r = await tool('alflow_claim_main').execute({ projectId }, exec('child-session'))
-    expect(r.ok).toBe(false)
-    expect(r.error.code).toBe('subagent_session')
-    expect((await service.read()).state.projects[0]?.mainSessionId).toBe('main-1')
   })
 
   it('一个工作区可以绑定多个项目，更新与归档恢复不会修改绑定', async () => {
@@ -411,13 +384,7 @@ describe('工具行为', () => {
     expect(bad.ok).toBe(false)
   })
 
-  it('没有会话上下文时 claim_main 拒绝', async () => {
-    const r = await tool('alflow_claim_main').execute({ projectId }, exec())
-    expect(r.ok).toBe(false)
-  })
-
   it('create_ticket 落入口节点，list_tickets 能查到', async () => {
-    await hostSetMain('main-1')
     const created = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录' }, exec('main-1'))
     expect(created.ok).toBe(true)
     expect(created.ticket.status).toBe('spec')
@@ -427,7 +394,6 @@ describe('工具行为', () => {
   })
 
   it('M28 list_tickets 默认摘要，full=true 返回完整任务', async () => {
-    await hostSetMain('main-1')
     await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '做登录', description: '详细描述' }, exec('main-1'))
     const summary = await tool('alflow_list_tickets').execute({ projectId }, exec('main-1'))
     expect(summary.tickets[0]).toMatchObject({ title: '做登录', status: 'spec' })
@@ -436,26 +402,30 @@ describe('工具行为', () => {
     expect(full.tickets[0].description).toBe('详细描述')
   })
 
-  it('M28 claim_ticket：新会话绑定任务后 currentTicket / current 生效', async () => {
-    await hostSetMain('main-1')
+  it('M28 / R-2 claim_ticket：会话不能自助认领 / 改绑（含无主 / 孤儿票）；面板改绑后 currentTicket / current 生效', async () => {
     const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '接手' }, exec('main-1'))
-    // 新会话由宿主（面板）登记为本项目 main 后，可以 claim 本项目已有的票（R3-2 后非 main 会话不能抢占已绑定的票）。
-    await hostSetMain('new-session')
-    const claimed = await tool('alflow_claim_ticket').execute({ ticketId: ticket.id }, exec('new-session'))
-    expect(claimed.ok).toBe(true)
+    // #142 安全审查 R-2：已有 owner 的票不能被 claim 抢占；改绑只能走面板 ticket.rebind。
+    const denied = await tool('alflow_claim_ticket').execute({ ticketId: ticket.id }, exec('new-session'))
+    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    // 无主 / 孤儿票也不能由会话自助认领，必须由用户在面板确认后改绑。
+    const orphan = await service.createTicket({ projectId, title: '无主票' })
+    const deniedOrphan = await tool('alflow_claim_ticket').execute({ ticketId: orphan.id }, exec('new-session'))
+    expect(deniedOrphan).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    expect((await service.read()).state.tickets.find((t) => t.id === orphan.id)?.sessionId).toBeUndefined()
+    // 宿主 ticket.rebind（面板「改绑给当前会话」，用户显式确认）才能绑定。
+    await service.rebindTicket(orphan.id, 'new-session')
     const listed = await tool('alflow_list_projects').execute({}, exec('new-session'))
     expect(listed.projects[0].current).toBe(true)
-    expect(listed.currentTicket).toMatchObject({ id: ticket.id, number: ticket.number })
+    expect(listed.currentTicket).toMatchObject({ id: orphan.id, number: orphan.number })
     expect(listed.meta.version).toBeTruthy()
   })
 
   it('M28 ask_user 标记等待用户决策并写收件箱；pending_results / mark_inbox_read 可用', async () => {
-    await hostSetMain('main-1')
     const { ticket } = await tool('alflow_create_ticket').execute({ route: { uiDesign: false, devKind: 'backend' }, projectId, title: '问用户' }, exec('main-1'))
     const asked = await tool('alflow_ask_user').execute({ ticketId: ticket.id, question: '要支持离线吗？' }, exec('main-1'))
     expect(asked.ok).toBe(true)
     expect(asked.inbox.type).toBe('user_action_required')
-    const after = (await service.read()).state.tickets[0]!
+    const after = (await service.read()).state.tickets.find((t) => t.id === ticket.id)!
     expect(after.waitReason).toBe('waiting_human')
     const pending = await tool('alflow_list_pending_results').execute({}, exec('main-1'))
     expect(pending.ok).toBe(true)

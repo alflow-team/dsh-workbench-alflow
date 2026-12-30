@@ -99,13 +99,10 @@ beforeEach(async () => {
   projectQ = (await service.createProject({ name: 'Q', defaultWorkflowId: 't-secret-own' })).id
   projectR = (await service.createProject({ name: '归档项目 R', defaultWorkflowId: 't-secret-own' })).id
 
-  await service.setMainSession(projectP, 'main-p', { hostAuthorized: true })
-  await service.setMainSession(projectQ, 'main-q', { hostAuthorized: true })
-  await service.setMainSession(projectR, 'main-r', { hostAuthorized: true })
 
-  ticketP = (await service.createTicket({ projectId: projectP, title: 'P 票', autoDispatch: false })).id
-  ticketQ = (await service.createTicket({ projectId: projectQ, title: 'Q 票', autoDispatch: false })).id
-  ticketR = (await service.createTicket({ projectId: projectR, title: '归档项目 R 的票', autoDispatch: false })).id
+  ticketP = (await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: 'P 票', autoDispatch: false })).id
+  ticketQ = (await service.createTicket({ creatorSessionId: 'main-q', projectId: projectQ, title: 'Q 票', autoDispatch: false })).id
+  ticketR = (await service.createTicket({ creatorSessionId: 'main-r', projectId: projectR, title: '归档项目 R 的票', autoDispatch: false })).id
   await service.bindSession(ticketP, 'bound-p', { hostAuthorized: true })
   await service.bindSession(ticketQ, 'bound-q', { hostAuthorized: true })
   await service.bindSession(ticketR, 'bound-r', { hostAuthorized: true })
@@ -124,111 +121,86 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-describe('secrets 五件套工具：项目归属矩阵', () => {
-  it('目标项目 main 五个工具全部放行：list / set / export(0600) / delete / import 恢复', async () => {
-    const main = exec('main-p')
-    const list = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, main)
-    expect(list.ok).toBe(true)
-    expect(list.keys).toEqual(expect.arrayContaining(['API_TOKEN', 'OTHER_TOKEN']))
+describe('secrets 工具：#142 读按 owner、写一律宿主确认', () => {
+  const WRITE_TOOLS = ['alflow_set_env_secret', 'alflow_delete_env_secret', 'alflow_export_secrets', 'alflow_import_secrets'] as const
 
-    const set = await tool('alflow_set_env_secret').execute({ projectId: projectP, key: 'ADDED_TOKEN', value: 'fake-added-value-123' }, main)
-    expect(set.ok).toBe(true)
-    expect(set.keys).toContain('ADDED_TOKEN')
-    expect(JSON.stringify(set)).not.toContain('fake-added-value-123')
-
-    const exported = await tool('alflow_export_secrets').execute({ projectId: projectP, passphrase: PASSPHRASE }, main)
-    expect(exported.ok).toBe(true)
-    expect((await stat(exported.file)).mode & 0o777).toBe(0o600)
-    expect(JSON.stringify(exported)).not.toContain(PASSPHRASE)
-
-    const deleted = await tool('alflow_delete_env_secret').execute({ projectId: projectP, key: 'API_TOKEN' }, main)
-    expect(deleted.ok).toBe(true)
-    expect(deleted.keys).not.toContain('API_TOKEN')
-
-    const imported = await tool('alflow_import_secrets').execute({ file: exported.file, passphrase: PASSPHRASE }, main)
-    expect(imported.ok).toBe(true)
-    expect(imported.keys).toContain('API_TOKEN')
-    expect(JSON.stringify(imported)).not.toContain(VALUE_P)
-    expect(JSON.stringify(imported)).not.toContain(PASSPHRASE)
+  it('list_env_secrets（只读）：目标项目 owner / 绑定同项目未归档票的会话可读', async () => {
+    // ticketP 在 beforeEach 已改绑给 bound-p；再给 main-p 一张自己拥有的票（建票即 owner）。
+    await service.createTicket({ projectId: projectP, title: 'main-p 的票', creatorSessionId: 'main-p', autoDispatch: false })
+    for (const caller of ['main-p', 'bound-p']) {
+      const list = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, exec(caller))
+      expect(list.ok, caller).toBe(true)
+      expect(list.keys, caller).toEqual(expect.arrayContaining(['API_TOKEN', 'OTHER_TOKEN']))
+      expect(JSON.stringify(list)).not.toContain(VALUE_P)
+    }
   })
 
-  it('绑定在目标项目未归档票上的编排会话五个工具全部放行', async () => {
-    const bound = exec('bound-p')
-    const list = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, bound)
-    expect(list.ok).toBe(true)
-    expect(list.keys).toContain('API_TOKEN')
+  it('list_env_secrets：别的项目 / 解析不出 / 归档项目 / 绑归档票 → 各自错误码且零副作用', async () => {
+    const before = await sideEffects(projectP)
+    for (const caller of ['main-q', 'main-r', 'stranger']) {
+      const r = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, exec(caller))
+      expect(r, caller).toMatchObject({ ok: false, error: { code: 'secret_caller_project_mismatch' } })
+    }
+    const unidentified = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, exec())
+    expect(unidentified).toMatchObject({ ok: false, error: { code: 'secret_caller_unidentified' } })
+    const archived = await tool('alflow_list_env_secrets').execute({ projectId: projectR }, exec('main-r'))
+    expect(archived).toMatchObject({ ok: false, error: { code: 'project_archived' } })
 
-    const set = await tool('alflow_set_env_secret').execute({ projectId: projectP, key: 'BOUND_TOKEN', value: 'fake-bound-value-123' }, bound)
-    expect(set.ok).toBe(true)
-
-    const exported = await tool('alflow_export_secrets').execute({ projectId: projectP, passphrase: PASSPHRASE }, bound)
-    expect(exported.ok).toBe(true)
-    expect((await stat(exported.file)).mode & 0o777).toBe(0o600)
-
-    const deleted = await tool('alflow_delete_env_secret').execute({ projectId: projectP, key: 'OTHER_TOKEN' }, bound)
-    expect(deleted.ok).toBe(true)
-    expect(deleted.keys).not.toContain('OTHER_TOKEN')
-
-    const imported = await tool('alflow_import_secrets').execute({ file: exported.file, passphrase: PASSPHRASE }, bound)
-    expect(imported.ok).toBe(true)
-    expect(imported.keys).toContain('OTHER_TOKEN')
+    const archivedTicket = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: '归档票', autoDispatch: false })
+    await service.bindSession(archivedTicket.id, 'bound-archived-ticket', { hostAuthorized: true })
+    await service.setTicketArchived(archivedTicket.id, true)
+    const fromArchivedTicket = await tool('alflow_list_env_secrets').execute({ projectId: projectP }, exec('bound-archived-ticket'))
+    expect(fromArchivedTicket).toMatchObject({ ok: false, error: { code: 'secret_caller_project_mismatch' } })
+    expect(await sideEffects(projectP)).toEqual(before)
   })
 
-  it('其他项目 main（含归档项目 main）操作目标项目：五个工具均 secret_caller_project_mismatch 且零副作用', async () => {
+  it('写工具（set / delete / export / import）任何会话一律 host_confirmation_required 且零副作用', async () => {
     const fileP = (await service.exportSecrets(projectP, PASSPHRASE)).file
     const before = await sideEffects(projectP)
-    for (const caller of ['main-q', 'main-r']) {
-      for (const call of fiveCalls(projectP, fileP)) {
+    const writes = [
+      { name: 'alflow_set_env_secret', args: { projectId: projectP, key: 'NEW_TOKEN', value: 'fake-cross-value-000' } },
+      { name: 'alflow_delete_env_secret', args: { projectId: projectP, key: 'API_TOKEN' } },
+      { name: 'alflow_export_secrets', args: { projectId: projectP, passphrase: PASSPHRASE } },
+      { name: 'alflow_import_secrets', args: { file: fileP, passphrase: PASSPHRASE } },
+    ]
+    for (const caller of ['main-p', 'bound-p', 'main-q', 'stranger', undefined]) {
+      for (const call of writes) {
         const r = await tool(call.name).execute(call.args, exec(caller))
-        expect(r.ok, `${call.name} by ${caller}`).toBe(false)
-        expect(r.error.code, `${call.name} by ${caller}`).toBe('secret_caller_project_mismatch')
+        expect(r, `${call.name} by ${String(caller)}`).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
         expect(JSON.stringify(r)).not.toContain(VALUE_P)
       }
     }
     expect(await sideEffects(projectP)).toEqual(before)
   })
 
-  it('解析不出调用方（无身份 / 仅 parent 信封）：五个工具均 secret_caller_unidentified 且零副作用', async () => {
-    const fileP = (await service.exportSecrets(projectP, PASSPHRASE)).file
-    const before = await sideEffects(projectP)
-    for (const [label, execution] of [['无身份', exec()], ['仅 parent 信封', ptcExec()]] as const) {
-      for (const call of fiveCalls(projectP, fileP)) {
-        const r = await tool(call.name).execute(call.args, execution)
-        expect(r.ok, `${call.name} (${label})`).toBe(false)
-        expect(r.error.code, `${call.name} (${label})`).toBe('secret_caller_unidentified')
-      }
+  it('宿主命令路径（service，面板 secrets.* / 面板确认）保持写入 / 0600 导出 / 删除 / 导入恢复，且不泄露明文', async () => {
+    const value = 'fake-secret-value-leak-987'
+    const pass = 'fake-passphrase-leak-321'
+    const added = await service.setEnvSecrets(projectP, { LEAK_TOKEN: value }, 'user')
+    expect(added.keys).toContain('LEAK_TOKEN')
+    const exported = await service.exportSecrets(projectP, pass)
+    expect((await stat(exported.file)).mode & 0o777).toBe(0o600)
+    expect(JSON.stringify(exported)).not.toContain(pass)
+    const deleted = await service.setEnvSecrets(projectP, { LEAK_TOKEN: null, API_TOKEN: null }, 'user')
+    expect(deleted.keys).not.toContain('LEAK_TOKEN')
+    const imported = await service.importSecrets(exported.file, pass, 'user')
+    expect(imported.keys).toContain('LEAK_TOKEN')
+    expect(JSON.stringify(imported)).not.toContain(value)
+    expect(JSON.stringify(imported)).not.toContain(pass)
+
+    const { state } = await service.read()
+    const serialized = JSON.stringify(state)
+    for (const secret of [VALUE_P, VALUE_P2, VALUE_R, value, pass]) expect(serialized).not.toContain(secret)
+    for (const activity of state.activities.filter((a) => a.type === 'secret')) {
+      for (const secret of [VALUE_P, VALUE_P2, VALUE_R, value, pass]) expect(activity.text).not.toContain(secret)
     }
-    expect(await sideEffects(projectP)).toEqual(before)
+    const raw = await readSecretFile()
+    expect(raw).toContain(value)
+    expect(raw).not.toContain(pass)
   })
 
-  it('目标项目归档：其 main / 绑票会话五个工具均 project_archived 且零副作用', async () => {
-    const fileR = (await service.exportSecrets(projectR, PASSPHRASE)).file
-    const before = await sideEffects(projectR)
-    for (const caller of ['main-r', 'bound-r']) {
-      for (const call of fiveCalls(projectR, fileR)) {
-        const r = await tool(call.name).execute(call.args, exec(caller))
-        expect(r.ok, `${call.name} by ${caller}`).toBe(false)
-        expect(r.error.code, `${call.name} by ${caller}`).toBe('project_archived')
-      }
-    }
-    expect(await sideEffects(projectR)).toEqual(before)
-  })
-
-  it('绑定在归档票上的会话不算有效归属：五个工具均 secret_caller_project_mismatch 且零副作用', async () => {
-    const archived = await service.createTicket({ projectId: projectP, title: '归档票', autoDispatch: false })
-    await service.bindSession(archived.id, 'bound-archived-ticket', { hostAuthorized: true })
-    await service.setTicketArchived(archived.id, true)
-    const fileP = (await service.exportSecrets(projectP, PASSPHRASE)).file
-    const before = await sideEffects(projectP)
-    for (const call of fiveCalls(projectP, fileP)) {
-      const r = await tool(call.name).execute(call.args, exec('bound-archived-ticket'))
-      expect(r.ok, call.name).toBe(false)
-      expect(r.error.code, call.name).toBe('secret_caller_project_mismatch')
-    }
-    expect(await sideEffects(projectP)).toEqual(before)
-  })
-
-  it('宿主 currentInitiator 解析出目标项目 main 时 PTC 嵌套调用放行；解析不出 / 子代理 initiator 被拒', async () => {
+  it('宿主 currentInitiator 解析出目标项目 owner 时 list 放行；解析不出 / 子代理被拒', async () => {
+    await service.createTicket({ projectId: projectP, title: 'main-p 的票', creatorSessionId: 'main-p', autoDispatch: false })
     const ptcHost = hostWithAgents({ currentInitiator: () => ({ id: 'main-p' }), get: () => undefined })
     const ptcTools = new FakeTools()
     registerAlflowTools(ptcTools, service, mainSessions, ptcHost as never)
@@ -249,61 +221,20 @@ describe('secrets 五件套工具：项目归属矩阵', () => {
     const childTools = new FakeTools()
     registerAlflowTools(childTools, service, mainSessions, childHost as never)
     const child = await tool('alflow_list_env_secrets', childTools).execute({ projectId: projectP }, ptcExec())
-    // 子代理会话不因 parentSession 是 main-p 放行（与 #23 N3-1 同口径）。
+    // 子代理会话不因 parentSession 是已授权会话放行（与 #23 N3-1 同口径）。
     expect(child).toMatchObject({ ok: false, error: { code: 'secret_caller_project_mismatch' } })
   })
 
-  it('返回值 / 错误 / 活动流 / state 不含 secret 值与 passphrase，值只在 secrets.json', async () => {
-    const value = 'fake-secret-value-leak-987'
-    const crossValue = 'fake-cross-value-leak-654'
-    const pass = 'fake-passphrase-leak-321'
-
-    const set = await tool('alflow_set_env_secret').execute({ projectId: projectP, key: 'LEAK_TOKEN', value }, exec('main-p'))
-    expect(set.ok).toBe(true)
-    expect(JSON.stringify(set)).not.toContain(value)
-
-    const exported = await tool('alflow_export_secrets').execute({ projectId: projectP, passphrase: pass }, exec('main-p'))
-    expect(exported.ok).toBe(true)
-    expect(JSON.stringify(exported)).not.toContain(pass)
-
-    const cross = await tool('alflow_set_env_secret').execute(
-      { projectId: projectP, key: 'CROSS_TOKEN', value: crossValue },
-      exec('main-q'),
-    )
-    expect(cross).toMatchObject({ ok: false, error: { code: 'secret_caller_project_mismatch' } })
-    expect(JSON.stringify(cross)).not.toContain(crossValue)
-
-    const { state } = await service.read()
-    const serialized = JSON.stringify(state)
-    for (const secret of [VALUE_P, VALUE_P2, VALUE_R, value, crossValue, pass]) {
-      expect(serialized).not.toContain(secret)
-    }
-    const secretActivities = state.activities.filter((a) => a.type === 'secret')
-    expect(secretActivities.length).toBeGreaterThan(0)
-    for (const activity of secretActivities) {
-      for (const secret of [VALUE_P, VALUE_P2, VALUE_R, value, crossValue, pass]) {
-        expect(activity.text).not.toContain(secret)
-      }
-    }
-    const raw = await readSecretFile()
-    expect(raw).toContain(value)
-    expect(raw).not.toContain(pass)
-
-    await tool('alflow_delete_env_secret').execute({ projectId: projectP, key: 'LEAK_TOKEN' }, exec('main-p'))
-    const imported = await tool('alflow_import_secrets').execute({ file: exported.file, passphrase: pass }, exec('main-p'))
-    expect(imported.ok).toBe(true)
-    expect(JSON.stringify(imported)).not.toContain(value)
-    expect(JSON.stringify(imported)).not.toContain(pass)
-  })
-
-  it('五个工具 description 写明项目归属限制与错误码', () => {
-    for (const name of FIVE_TOOLS) {
-      const description = tools.registered.get(name)?.description ?? ''
-      expect(description, name).toContain('该项目的 main 会话')
-      expect(description, name).toContain('绑定了该项目某张任务的编排会话')
-      expect(description, name).toContain('secret_caller_project_mismatch')
-      expect(description, name).toContain('secret_caller_unidentified')
-      expect(description, name).toContain('project_archived')
+  it('工具口径：list 写明 owner 归属与错误码；四个写工具在 HOST_CONFIRM_ONLY_TOOLS（会话调用 host_confirmation_required）', async () => {
+    const { HOST_CONFIRM_ONLY_TOOLS } = await import('../src/tools')
+    const listDesc = tools.registered.get('alflow_list_env_secrets')?.description ?? ''
+    expect(listDesc).toContain('该票的 owner 会话')
+    expect(listDesc).toContain('secret_caller_project_mismatch')
+    expect(listDesc).toContain('secret_caller_unidentified')
+    expect(listDesc).toContain('project_archived')
+    for (const name of WRITE_TOOLS) {
+      expect(HOST_CONFIRM_ONLY_TOOLS.has(name), name).toBe(true)
+      expect(tools.registered.get(name)?.description ?? '', name).toContain('host_confirmation_required')
     }
     expect(tools.registered.get('alflow_export_secrets')?.description).toContain('导出路径由服务生成')
     expect(tools.registered.get('alflow_import_secrets')?.description).toContain('本机绝对路径')

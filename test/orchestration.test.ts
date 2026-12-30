@@ -62,8 +62,7 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-m4' })
   // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——测试里的 main-1 是项目 main。
-  await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
-  const ticket = await service.createTicket({ projectId: project.id, title: '登录页' })
+  const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId: project.id, title: '登录页' })
   ticketId = ticket.id
   tools = new FakeTools()
   mainSessions = new Set(['main-1'])
@@ -433,7 +432,7 @@ describe('回放与中断', () => {
 describe('可见性', () => {
   it('M4 的四个工具是 main 专属；上下文读取对节点子代理开放', () => {
     for (const name of ['alflow_dispatch', 'alflow_bind_node_child', 'alflow_record_result', 'alflow_interrupt_node']) {
-      expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toMatch(/main 会话/)
+      expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toBeUndefined()
       expect(tools.guardFn!({ name, agent: { sessionId: 'main-1' } })).toBeUndefined()
     }
     for (const name of ['alflow_list_tickets', 'alflow_read_node_session']) {

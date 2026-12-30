@@ -62,7 +62,6 @@ beforeEach(async () => {
   // 工具层调用方归属（M-S2）：main-1 得是某个项目的 main 会话，否则 alflow_import_workflow 按
   // workflow_caller_not_orchestrator 拒绝（工具层测试走的是真实归属校验）。
   const project = await service.createProject({ name: 'P0', defaultWorkflowId: 't-a' })
-  await service.setMainSession(project.id, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -84,7 +83,7 @@ describe('导入覆盖保护（M-1）', () => {
 
   it('显式 overwrite → revision +1、message 写明 revision 变化、写项目级活动；在途票快照刷新', async () => {
     const projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-a' })).id
-    const ticket = await service.createTicket({ projectId, title: '旧票' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '旧票' })
 
     const overwritten = await service.importWorkflow(
       {
@@ -142,23 +141,21 @@ describe('导入覆盖保护（M-1）', () => {
     expect((await workflowOf('t-fake-builtin')).builtin).toBeUndefined()
   })
 
-  it('工具层 alflow_import_workflow：撞 id 拒绝、overwrite 放行、内置保护', async () => {
+  it('会话工具层 alflow_import_workflow 一律 host_confirmation_required；宿主命令（service.importWorkflow）保持撞 id 拒绝、overwrite 放行、内置保护', async () => {
     const workflow = { templateId: 't-a', name: '工具覆盖', version: '2', steps: [{ id: 'only', title: '唯一' }], edges: [] }
 
-    const rejected = await tool('alflow_import_workflow').execute({ workflow }, exec('main-1'))
-    expect(rejected).toMatchObject({ ok: false, error: { code: 'workflow_exists' } })
+    const denied = await tool('alflow_import_workflow').execute({ workflow }, exec('main-1'))
+    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
     expect((await workflowOf('t-a')).name).toBe('A 流程')
 
-    const overwritten = await tool('alflow_import_workflow').execute({ workflow, overwrite: true }, exec('main-1'))
+    await expect(service.importWorkflow(workflow)).rejects.toMatchObject({ code: 'workflow_exists' })
+    const overwritten = await service.importWorkflow(workflow, { overwrite: true })
     expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2 })
     expect(overwritten.message).toContain('覆盖了模板 t-a（revision 1 → 2）')
 
     await service.seedBuiltinTemplates([builtinFlow])
-    const builtin = await tool('alflow_import_workflow').execute(
-      { workflow: { ...builtinFlow, name: '覆盖内置' }, overwrite: true },
-      exec('main-1'),
-    )
-    expect(builtin).toMatchObject({ ok: false, error: { code: 'workflow_builtin_protected' } })
+    await expect(service.importWorkflow({ ...builtinFlow, name: '覆盖内置' }, { overwrite: true }))
+      .rejects.toMatchObject({ code: 'workflow_builtin_protected' })
   })
 })
 
@@ -215,13 +212,16 @@ describe('导入边界校验（M-2）', () => {
       .rejects.toMatchObject({ code: 'invalid_workflow' })
     await expect(service.importWorkflow({ name: 'x', steps: [{ id: 'a' }], edges: [{ from: 'a', to: { o: 1 } }] } as unknown as WorkflowDef))
       .rejects.toMatchObject({ code: 'invalid_workflow' })
-    // 工具层同样拒绝（不再 String() 强转）。
+    // 会话工具层只返回 host_confirmation_required；宿主命令（service.importWorkflow）走同一导入边界（不再 String() 强转）。
     const viaTool = await tool('alflow_import_workflow').execute(
       { workflow: { name: '脏', steps: [{ id: 'a', title: 42 }] } },
       exec('main-1'),
     )
-    expect(viaTool).toMatchObject({ ok: false, error: { code: 'invalid_workflow' } })
-    expect(viaTool.error.message).toContain('steps[0].title')
+    expect(viaTool).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    const dirtyDirect = await service.importWorkflow({ name: '脏', steps: [{ id: 'a', title: 42 }] } as unknown as WorkflowDef)
+      .catch((e: unknown) => e as { code: string; message: string })
+    expect(dirtyDirect).toMatchObject({ code: 'invalid_workflow' })
+    expect(dirtyDirect.message).toContain('steps[0].title')
   })
 
   it('规模上限：steps ≤ 200、edges ≤ 1000、整份 JSON ≤ 1 MiB，超限 workflow_too_large', async () => {
@@ -372,13 +372,17 @@ describe('导入边界：禁止键（安全审查 L-S1）', () => {
     expect((await workflowOf('t-unknown-ok')).steps[0]).toMatchObject({ legacyField: 1 })
   })
 
-  it('工具层同样拒绝（工具层与宿主命令走同一个导入边界）', async () => {
+  it('会话工具层 host_confirmation_required；宿主命令（service.importWorkflow）同样拒绝禁止键', async () => {
     const viaTool = await tool('alflow_import_workflow').execute(
       { workflow: fromJson('{"templateId":"t-proto-tool","name":"x","version":"1","steps":[{"id":"a","__proto__":{"gate":true}}],"edges":[]}') },
       exec('main-1'),
     )
-    expect(viaTool).toMatchObject({ ok: false, error: { code: 'invalid_workflow' } })
-    expect(viaTool.error.message).toContain('steps[0].__proto__')
+    expect(viaTool).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    const direct = await service.importWorkflow(
+      fromJson('{"templateId":"t-proto-tool","name":"x","version":"1","steps":[{"id":"a","__proto__":{"gate":true}}],"edges":[]}') as unknown as WorkflowDef,
+    ).catch((e: unknown) => e as { code: string; message: string })
+    expect(direct).toMatchObject({ code: 'invalid_workflow' })
+    expect(direct.message).toContain('steps[0].__proto__')
     expect((await service.read()).state.workflows.some((w) => w.templateId === 't-proto-tool')).toBe(false)
   })
 })

@@ -39,7 +39,7 @@ describe('Run recovery', () => {
     })
   })
 
-  it('auto-reconciles deterministic commit evidence even when the Agent is still live', async () => {
+  it('auto-reconciles deterministic commit evidence but does not claim an idle live main with no open turn', async () => {
     const state = await store()
     const run = await state.ensureRun({ kind: 'main', ticketId: 't1', sessionId: 'main-live', now: 1 })
     const effect = await state.startEffect({
@@ -70,11 +70,34 @@ describe('Run recovery', () => {
       autoRecovery: true,
       now: () => 100,
     })
-    expect(result.attached).toEqual([run.id])
+    expect(result.attached).toEqual([])
+    expect(result.skipped).toContain(run.id)
     expect((await state.read()).effects[effect.id]).toMatchObject({
       state: 'reconciled',
       confirmation: { outcome: 'not_executed' },
     })
+    expect((await state.read()).runs[run.id]).toMatchObject({ phase: 'interrupted' })
+  })
+
+  it('downgrades a stale active main with an idle live Agent to interrupted instead of renewing it forever', async () => {
+    const state = await store()
+    const run = await state.ensureRun({ kind: 'main', ticketId: 't1', sessionId: 'main-live', now: 1 })
+    await state.claim(run.id, 'old-plugin', 2, 99)
+    await state.checkpoint('main-live', { turnOpen: false, lastEventType: 'turn/end' }, 3)
+    // Re-claim after turn/end to reproduce the legacy persisted active + turnOpen=false state.
+    await state.claim(run.id, 'old-plugin', 4, 99)
+    const result = await recoverRuns({
+      store: state,
+      instanceId: 'plugin-b',
+      getAgent: (id) => id === 'main-live' ? { status: 'idle' } : undefined,
+      resumeMain: async () => { throw new Error('idle closed turn must not be resumed') },
+      shouldResumeMain: async (candidate) => candidate.checkpoint.turnOpen === true,
+      autoRecovery: true,
+      now: () => 100,
+    })
+    expect(result.skipped).toContain(run.id)
+    expect(result.attached).toEqual([])
+    expect((await state.read()).runs[run.id]).toMatchObject({ phase: 'interrupted' })
   })
 
   it('clears historical recovery_failed rows once the same session is live', async () => {

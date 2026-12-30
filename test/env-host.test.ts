@@ -69,9 +69,8 @@ describe('env 工具', () => {
     await service.importWorkflow(flow)
     projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-env-host' })).id
     // #105：工具层按票所属项目校验调用方；本文件用 main-1 作为项目 main 调用 env 工具。
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
-    ticketId = (await service.createTicket({ projectId, title: 'A' })).id
-    otherId = (await service.createTicket({ projectId, title: 'B' })).id
+    ticketId = (await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'A' })).id
+    otherId = (await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 'B' })).id
     // 模板里的命令相对 worktree 执行，工具测试先给两张票挂上 worktree。
     await store.update((state) => {
       for (const [id, dir] of [
@@ -90,7 +89,7 @@ describe('env 工具', () => {
     await rm(root, { recursive: true, force: true })
   })
 
-  it('四个 env 工具都注册；状态查询对所有会话开放，其余三个 main 专属', () => {
+  it('四个 env 工具都注册；状态查询 / 申请 / 释放对任意普通会话开放（guard 放行，写操作按 owner）', () => {
     for (const name of ENV_TOOLS) {
       expect(ALFLOW_TOOLS).toContain(name)
       expect(tools.registered.has(name)).toBe(true)
@@ -99,22 +98,27 @@ describe('env 工具', () => {
         // 只读状态：launch prompt 会在环境排队时让节点子代理查询。
         expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toBeUndefined()
       } else {
-        expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toMatch(/main 会话/)
+        expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toBeUndefined()
       }
     }
   })
 
-  it('set_env_template：合法保存；非法返回 invalid_env_template', async () => {
-    const bad = await tool('alflow_set_env_template').execute({ projectId, template: { portPool: { from: 1, count: 1 } } }, exec())
-    expect(bad.ok).toBe(false)
-    expect(bad.error.code).toBe('invalid_env_template')
-    const ok = await tool('alflow_set_env_template').execute(
-      { projectId, template: { portPool: { from: 8700, count: 4 }, services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }] } },
+  it('set_env_template：项目级模板会话调用 host_confirmation_required（宿主 project.setEnvTemplate 走 service）；非法 invalid_env_template；任务级 owner 可设', async () => {
+    const denied = await tool('alflow_set_env_template').execute(
+      { projectId, template: { portPool: { from: 8700, count: 4 } } },
       exec(),
     )
-    expect(ok.ok).toBe(true)
-    expect(ok.project.envTemplate.services[0].name).toBe('web')
+    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
 
+    await expect(service.setProjectEnvTemplate(projectId, { portPool: { from: 1, count: 1 } }))
+      .rejects.toMatchObject({ code: 'invalid_env_template' })
+    const ok = await service.setProjectEnvTemplate(
+      projectId,
+      { portPool: { from: 8700, count: 4 }, services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }] },
+    )
+    expect(ok.envTemplate?.services?.[0]?.name).toBe('web')
+
+    // 任务级 envOverride 是票级写操作：owner 可直接调用。
     const scoped = await tool('alflow_set_env_template').execute(
       {
         projectId,
@@ -148,18 +152,12 @@ describe('env 工具', () => {
   })
 
   it('acquire_env：拿到端口 / 独立库；device 非法直接拒；真机被占时排队', async () => {
-    await tool('alflow_set_env_template').execute(
-      {
-        projectId,
-        template: {
-          portPool: { from: 8700, count: 4 },
-          services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
-          db: { kind: 'command', create: 'createdb ${DB_NAME}', drop: 'dropdb ${DB_NAME}' },
-          device: { kind: 'real' },
-        },
-      },
-      exec(),
-    )
+    await service.setProjectEnvTemplate(projectId, {
+      portPool: { from: 8700, count: 4 },
+      services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
+      db: { kind: 'command', create: 'createdb ${DB_NAME}', drop: 'dropdb ${DB_NAME}' },
+      device: { kind: 'real' },
+    })
     const bad = await tool('alflow_acquire_env').execute({ ticketId, device: 'emulator' }, exec())
     expect(bad.ok).toBe(false)
     expect(bad.error.code).toBe('invalid_device')
@@ -179,17 +177,11 @@ describe('env 工具', () => {
   })
 
   it('release_env / env_status：释放拆干净；状态给出端口池与排队', async () => {
-    await tool('alflow_set_env_template').execute(
-      {
-        projectId,
-        template: {
-          portPool: { from: 8700, count: 4 },
-          services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
-          device: { kind: 'real' },
-        },
-      },
-      exec(),
-    )
+    await service.setProjectEnvTemplate(projectId, {
+      portPool: { from: 8700, count: 4 },
+      services: [{ name: 'web', start: 'run --port ${PORT}', health: 'http://127.0.0.1:${PORT}/health' }],
+      device: { kind: 'real' },
+    })
     await tool('alflow_acquire_env').execute({ ticketId }, exec())
     await tool('alflow_acquire_env').execute({ ticketId: otherId }, exec())
 

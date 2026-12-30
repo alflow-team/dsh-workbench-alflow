@@ -19,7 +19,6 @@ const baseState: AlflowVisibilityState = {
     workspaceId: 'ws-alflow',
     repoPath: '/work/alflow',
     worktreesRoot: '/tmp/alflow-worktrees',
-    mainSessionId: 'main-alflow',
     archived: false,
   }],
   tickets: [{
@@ -81,18 +80,17 @@ afterEach(() => {
 })
 
 describe('AlFlow 会话可见性判断', () => {
-  it('项目 main、绑定/创建会话、节点子代理、项目路径与工作区路径可见', () => {
+  it('(owner 已改绑的会话、孤儿票) 票 owner 会话、节点子代理、项目路径与工作区路径可见', () => {
     const index = buildAlflowVisibilityIndex(baseState, new Map([['ws-alflow', '/work/cloud-workspace']]))
     const visible = (agent: unknown, cwd?: string) => (
       isAlflowSessionVisible(alflowVisibilityFacts(agent, cwd), index)
     )
 
-    expect(visible({ id: 'main-alflow', session: { header: { cwd: '/work/other' } } })).toBe(true)
     expect(visible({ id: 'ticket-session' })).toBe(true)
     expect(visible({ id: 'creator-session' })).toBe(true)
     expect(visible({ id: 'node-session' })).toBe(true)
     expect(visible({ id: 'old-node-session' })).toBe(true)
-    expect(visible({ id: 'node-child', session: { header: { id: 'node-child', parentSession: 'main-alflow' } } })).toBe(true)
+    expect(visible({ id: 'node-child', session: { header: { id: 'node-child', parentSession: 'ticket-session' } } })).toBe(true)
     expect(visible({ id: 'repo-cwd', session: { header: { cwd: '/work/alflow/subdir' } } })).toBe(true)
     expect(visible({ id: 'worktree-cwd', session: { header: { cwd: '/tmp/alflow-worktrees/p1/t-1' } } })).toBe(true)
     expect(visible({ id: 'ticket-wt', session: { header: { cwd: '/tmp/ticket-wt' } } })).toBe(true)
@@ -117,10 +115,11 @@ describe('AlFlow 会话可见性判断', () => {
 })
 
 describe('工具 scope 裁剪', () => {
-  it('普通 Agent 被 deny 全部 alflow_* 工具；claimMain 后解除，下一轮恢复', async () => {
+  it('普通 Agent 被 deny 全部 alflow_* 工具；建票成为 owner 后解除，下一轮恢复', async () => {
     let state: AlflowVisibilityState = {
       ...baseState,
-      projects: [{ ...baseState.projects[0]!, mainSessionId: undefined }],
+      projects: [{ ...baseState.projects[0]! }],
+      tickets: [],
     }
     const ordinary = fakeAgent('ordinary', '/work/other')
     const manager = createAlflowVisibilityManager({
@@ -136,7 +135,7 @@ describe('工具 scope 裁剪', () => {
 
     state = {
       ...state,
-      projects: [{ ...state.projects[0]!, mainSessionId: 'ordinary' }],
+      tickets: [{ ...baseState.tickets[0]!, sessionId: 'ordinary', creatorSessionId: 'ordinary' }],
     }
     const second = await manager.syncAgent(ordinary.agent)
     expect(second).toEqual({ visible: true, changed: true, restricted: false })
@@ -148,7 +147,7 @@ describe('工具 scope 裁剪', () => {
   })
 
   it('AlFlow Agent 不加 deny；节点子代理只保留自己的 allow 裁剪', async () => {
-    const main = fakeAgent('main-alflow', '/work/other')
+    const main = fakeAgent('ticket-session', '/work/other')
     const node = fakeAgent('node-session', '/work/other')
     const manager = createAlflowVisibilityManager({
       snapshot: async () => ({ state: baseState }),
@@ -201,7 +200,7 @@ describe('工具 scope 裁剪', () => {
 
     let state: AlflowVisibilityState = {
       ...baseState,
-      projects: [{ ...baseState.projects[0]!, mainSessionId: undefined }],
+      projects: [{ ...baseState.projects[0]! }],
       tickets: [],
     }
     const manager = createAlflowVisibilityManager({
@@ -217,7 +216,7 @@ describe('工具 scope 裁剪', () => {
 
     state = {
       ...state,
-      projects: [{ ...state.projects[0]!, mainSessionId: 'ordinary' }],
+      tickets: [{ ...baseState.tickets[0]!, sessionId: 'ordinary', creatorSessionId: 'ordinary' }],
     }
     await manager.syncAgent(agent)
     expect(tools.schemas(agent).map((schema) => schema.name)).toContain('alflow_list_projects')

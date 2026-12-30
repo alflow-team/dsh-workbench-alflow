@@ -45,7 +45,7 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-user-reply' })
   projectId = project.id
-  const ticket = await service.createTicket({ projectId, title: '登录页' })
+  const ticket = await service.createTicket({ projectId, title: '登录页', creatorSessionId: 'main-1' })
   ticketId = ticket.id
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))

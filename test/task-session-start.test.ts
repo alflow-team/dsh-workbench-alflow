@@ -28,11 +28,12 @@ describe('工作台新建任务会话', () => {
     const result = await startTaskSession(service, 'ws-a', project)
     expect(result.sessionId).toBe('main-new')
     expect(result.seedResult).toEqual({ ok: true })
-    expect(commands.map((item) => item.op)).toEqual(['session.claimMain', 'platform.promptSession'])
-    expect(commands[1]?.input).toMatchObject({ sessionId: 'main-new' })
-    expect(commands[1]?.input.text).toBe(newTaskSeedText('项目一'))
-    expect(String(commands[1]?.input.text)).toMatch(/^\/alflow-role-main\b/)
-    expect(String(commands[1]?.input.text)).not.toContain('不要连续追问')
+    // #142：不再登记项目 main；只投递初始任务说明（建票时自动绑定该票 owner）。
+    expect(commands.map((item) => item.op)).toEqual(['platform.promptSession'])
+    expect(commands[0]?.input).toMatchObject({ sessionId: 'main-new' })
+    expect(commands[0]?.input.text).toBe(newTaskSeedText('项目一'))
+    expect(String(commands[0]?.input.text)).toMatch(/^\/alflow-role-main\b/)
+    expect(String(commands[0]?.input.text)).not.toContain('不要连续追问')
   })
 
   it('初始说明投递失败时保留会话并返回明确错误', async () => {

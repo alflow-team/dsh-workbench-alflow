@@ -31,7 +31,6 @@ import {
 import { Detail } from '../client/detail'
 import { Kanban } from '../client/kanban'
 import { confirmFactKey, runConfirmReply } from '../client/user-inbox'
-import { MAIN_CLAIM_FORCE_REASON, mainClaimFailure, mainClaimRequest, mainClaimResponseFailure } from '../client/main-claim'
 
 const flow: WorkflowDef = {
   templateId: 't',
@@ -313,42 +312,6 @@ describe('#131 代码审查 r2 修复守卫（B5 过程记录 / N8 N9 confirm / 
     expect(detail).not.toContain('confirmAdjustId === todo.id')
   })
 
-  it('N10：首次点击不带 force；main_lease_held 明确提示并需二次确认；确认后才带 force + reason 接管', async () => {
-    const first = mainClaimRequest('p', 's-1', false)
-    expect(first).toEqual({ projectId: 'p', sessionId: 's-1' })
-    expect('force' in first).toBe(false)
-    const second = mainClaimRequest('p', 's-1', true)
-    expect(second).toEqual({ projectId: 'p', sessionId: 's-1', force: true, reason: MAIN_CLAIM_FORCE_REASON })
-    const held = mainClaimFailure({ code: 'main_lease_held', message: '租约由其它设备持有，剩余 600 秒' })
-    expect(held.tone).toBe('error')
-    expect(held.needForce).toBe(true)
-    expect(held.text).toContain('租约由其它设备持有')
-    expect(held.text).toContain('确认强制接管')
-    const other = mainClaimFailure({ code: 'session_not_found', message: '目标会话不存在' })
-    expect(other.needForce).toBeUndefined()
-    expect(other.text).toContain('重新登记 main 失败')
-    const panel = await readFile(new URL('../client/panel.tsx', import.meta.url), 'utf8')
-    expect(panel).toContain('const claimCurrentSessionAsMain = async (force = false)')
-    expect(panel).toContain('mainClaimRequest(projectId, sessionId, force)')
-    expect(panel).toContain('data-testid="force-main"')
-    expect(panel).toContain('claimCurrentSessionAsMain(true)')
-    // 审查 r3 B6：必须同时看外层 r.ok 与 host 内层 result.ok（租约冲突为 {ok:true,result:{ok:false}}）。
-    expect(panel).toContain('const failure = mainClaimResponseFailure(r)')
-    expect(panel).not.toContain('mainClaimFailure(r.error)')
-    expect(mainClaimResponseFailure({ ok: true, result: { ok: false, error: { code: 'main_lease_held', message: '租约被占' } } }))
-      .toMatchObject({ tone: 'error', needForce: true })
-    expect(mainClaimResponseFailure({ ok: true, result: { ok: true } })).toBeNull()
-  })
-
-  it('N11：mainClaim 反馈绑定 projectId，切换项目不显示上一个项目的成功 / 失败文案', async () => {
-    const panel = await readFile(new URL('../client/panel.tsx', import.meta.url), 'utf8')
-    expect(panel).toContain("mainClaim.projectId === project.id && mainClaim.needForce")
-    expect(panel).toContain('mainClaim.text && mainClaim.projectId === project.id')
-    expect(panel).toContain('setMainClaim({ ...failure, projectId })')
-    expect(panel).toContain('if (failure) {')
-    expect(panel).toContain('mainClaimResponseFailure(r)')
-    expect(panel).toContain("setMainClaim({ busy: true, text: force ? '正在接管 main…' : '', tone: '', projectId })")
-  })
 })
 
 describe('#106 父任务直接回复：payload 与三态', () => {
@@ -666,17 +629,6 @@ describe('#131 代码审查 r1 修复守卫（B2 过程记录 / N5 main-settings
     expect(html).toContain('main 与 log 的历史记录')
     expect(html).not.toContain('未读互动')
     expect(html).not.toContain('全部已读')
-  })
-
-  it('N5：project + main-settings 有真实落点（设置区块 + 重新登记 main），不再只 setNotice', async () => {
-    const panel = await readFile(new URL('../client/panel.tsx', import.meta.url), 'utf8')
-    expect(panel).toContain('data-focus="main-settings"')
-    expect(panel).toContain('id="focus-main-settings"')
-    expect(panel).toContain('claimCurrentSessionAsMain')
-    expect(panel).toContain("op: 'session.claimMain'")
-    expect(panel).toContain("if (focus === 'main-settings') void claimCurrentSessionAsMain()")
-    expect(panel).not.toContain('请在项目设置里查看当前 main 会话')
-    expect(panel).toContain('重新设为 main')
   })
 
   it('N6：confirm 是真实处理区——锚点在待办卡，确认 / 需要调整（原因必填）走 ticket.reply；不再与回复框共用', () => {

@@ -11,6 +11,7 @@ import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 import { registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
+import { seedOwnerTicket } from './helpers/owners'
 
 const run = promisify(execFile)
 const git = async (cwd: string, args: string[]) => (await run('git', args, { cwd })).stdout.trim()
@@ -120,7 +121,6 @@ beforeEach(async () => {
   projectId = project.id
   await service.setProjectWorkflows({ projectId, workflowIds: ['release-flow', 't-release', 't-other-deploy'] })
   // #70 A/C：main-1 是宿主登记的项目 main 并持有租约 → 可以落对话批准。
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -316,10 +316,10 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
 
   it('别的项目 main 不算本票项目调用方 → 不补写 ticket.sessionId；自动推进照常', async () => {
     const other = await service.createProject({ name: '别的项目', defaultWorkflowId: 'release-flow' })
-    await service.setMainSession(other.id, 'main-other', { hostAuthorized: true })
     const t = await ticketAtReleaseApproval()
-    await clearSession(t.id)
+    // #142：跨审批边界的对话批准必须由票 owner 落票；先 move 再清空 owner，聚焦 autoAdvance 补写归属的判定。
     await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
+    await clearSession(t.id)
 
     const r = await service.recordDeployWithOutcome(t.id, '别的项目 main 调 record_deploy', 'main', {
       rev: head,
@@ -331,10 +331,11 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
   })
 
   it('本项目 main / 绑本项目票的编排会话照常补写 ticket.sessionId', async () => {
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     const t = await ticketAtReleaseApproval()
-    await clearSession(t.id)
     await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
+    await clearSession(t.id)
+    // #142：项目级权限来自「拥有该项目某张未归档票」——main-1 另有种子票；owner 缺失的票仍按项目归属补写。
+    await seedOwnerTicket(service, projectId, 'main-1', '夹具：main-1 的 owner 种子票')
     const r = await service.recordDeployWithOutcome(t.id, '本项目 main 调 record_deploy', 'main', {
       rev: head,
       artifactSha256: ARTIFACT_SHA,
@@ -347,8 +348,8 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     const boundTicket = await ticketAtReleaseApproval()
     await service.bindSession(boundTicket.id, 'bound-orch', { hostAuthorized: true })
     const second = await ticketAtReleaseApproval()
-    await clearSession(second.id)
     await service.moveTicket({ ticketId: second.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
+    await clearSession(second.id)
     const r2 = await service.recordDeployWithOutcome(second.id, '绑本项目票的会话调 record_deploy', 'main', {
       rev: head,
       artifactSha256: ARTIFACT_SHA,

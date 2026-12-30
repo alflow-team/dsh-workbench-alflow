@@ -496,6 +496,7 @@ export function reconcileMessagesInState(state: Store, options: ReconcileOptions
           break
         case 'user.review':
         case 'user.confirm':
+        case 'user.owner_rebound':
           if (nodeChanged) mark('resolved', 'user_replied')
           break
         case 'user.effect_confirm':

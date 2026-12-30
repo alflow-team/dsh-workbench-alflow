@@ -16,6 +16,7 @@ import { promisify } from 'node:util'
 import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
+import { seedOwnerTicket } from './helpers/owners'
 
 const run = promisify(execFile)
 const git = async (cwd: string, args: string[]) => (await run('git', args, { cwd })).stdout.trim()
@@ -111,7 +112,7 @@ async function seedReleasePlanTicket(
   workflowId = 'software-dev-standard',
   bindSessionId?: string,
 ): Promise<string> {
-  const ticket = await service.createTicket({ projectId, title: `发版票 ${workflowId}`, workflowId, autoDispatch: false })
+  const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: `发版票 ${workflowId}`, workflowId, autoDispatch: false })
   const prep = await service.prepareWorktree(ticket.id, join(tmp, 'worktrees'))
   await store.update((state) => {
     const current = state.tickets.find((t) => t.id === ticket.id)!
@@ -133,8 +134,14 @@ async function seedReleasePlanTicket(
   return ticket.id
 }
 
-async function hostClaim(sessionId: string, deviceId: string): Promise<void> {
-  await service.setMainSession(projectId, sessionId, { hostAuthorized: true, deviceId })
+async function hostClaim(sessionId: string, _deviceId: string): Promise<void> {
+  // #142：不再有项目级 main / 租约；建一张该会话拥有的票即获得项目级权限（发版票另按 creatorSessionId 归属）。
+  // 种子票收口为 done，避免它作为「在途未批准发版票」干扰模板编辑门禁。
+  const seed = await seedOwnerTicket(service, projectId, sessionId, `夹具：${sessionId} 的 owner 种子票`)
+  await store.update((state) => {
+    const current = state.tickets.find((t) => t.id === seed.id)
+    if (current) current.status = 'done'
+  })
 }
 
 describe('#70 M4（v3.4）：标准模板无 plan 的发版段同样受审批 / 指纹约束', () => {
@@ -177,7 +184,7 @@ describe('#70 M4（v3.4）：标准模板无 plan 的发版段同样受审批 / 
     const moved = await service.moveTicket({
       ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
       mainOverrideReason: '用户已同意本次发版', userQuote: '同意发布 1.0.0',
-      actorSessionId: 'main-A', localDeviceId: 'device-A',
+      actorSessionId: 'session-bound', localDeviceId: 'device-B',
     })
     expect(moved.ticket.status).toBe('production-deploy')
     expect(moved.ticket.release?.approval).toMatchObject({
@@ -191,87 +198,6 @@ describe('#70 M4（v3.4）：标准模板无 plan 的发版段同样受审批 / 
 })
 
 describe('#70 M4（v3.4）：回滚清空 release 后仍受约束，重新 prepare + approve 才放行', () => {
-  it('带 plan 批准 → production-smoke → release-rollback → release-plan（release 清空）→ move / record_deploy 被拒 → 重新 prepare + 批准后 D1 / D2 生效并成功', async () => {
-    await hostClaim('main-A', 'device-A')
-    const ticketId = await seedReleasePlanTicket('software-dev-standard', 'session-bound')
-
-    const prepared = await service.prepareReleasePlan(ticketId)
-    const oldPlanId = prepared.release!.plan!.id
-    await service.moveTicket({ ticketId, to: 'release-approval', actor: 'main' })
-    const approved = await service.decideReleaseApproval(ticketId, 'pass', '允许发布', 'production-deploy')
-    expect(approved.ticket.status).toBe('production-deploy')
-    expect(approved.ticket.release?.approval).toMatchObject({ decision: 'approved', decidedBy: 'user', via: 'workbench' })
-    // 模拟已上线（不真跑 host 发布器）：审批重放放行跨边界，release_not_live 用 main override 留痕。
-    await service.moveTicket({
-      ticketId, to: 'production-smoke', actor: 'main', verdict: 'pass', mainOverrideReason: '模拟正式目标已 live',
-    })
-    // 正式环境验证失败 → 回滚侧（reject 边免审批）。
-    const rolled = await service.moveTicket({ ticketId, to: 'release-rollback', actor: 'main', verdict: 'fail' })
-    expect(rolled.ticket.status).toBe('release-rollback')
-    // 回滚侧 → 发布准备：旧计划 / 审批 / 执行结果失效。
-    const cleared = await service.moveTicket({ ticketId, to: 'release-plan', actor: 'main' })
-    expect(cleared.ticket.status).toBe('release-plan')
-    expect(cleared.ticket.release?.plan).toBeUndefined()
-    expect(cleared.ticket.release?.approval).toBeUndefined()
-
-    // 未重新 prepare：绑票非租约会话 override 直跳部署 → 仍按发版段锚被拒（P7），票不动。
-    const beforeMove = await ticketOf(ticketId)
-    await expect(service.moveTicket({
-      ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
-      mainOverrideReason: '用户同意重新发布', userQuote: '同意发布 1.0.0',
-      actorSessionId: 'session-bound', localDeviceId: 'device-B',
-    })).rejects.toMatchObject({ code: 'release_plan_missing' })
-    // record_deploy 同样被拒（不是只看 plan 是否存在）。
-    await expect(service.recordDeploy(ticketId, '上线', 'main', { rev: commit, artifactSha256: 'a'.repeat(64) }))
-      .rejects.toMatchObject({ code: 'release_approval_required' })
-    const unchanged = await ticketOf(ticketId)
-    expect(unchanged.status).toBe('release-plan')
-    expect(unchanged.version).toBe(beforeMove.version)
-    expect(unchanged.deployedRev).toBeUndefined()
-    expect(unchanged.deployedArtifactSha256).toBeUndefined()
-
-    // 重新 prepare：新计划（新 id）；未批准前 move 需要 C2 的租约 / 原话 / override，缺一不可。
-    const reprepared = await service.prepareReleasePlan(ticketId)
-    const newPlan = reprepared.release!.plan!
-    expect(newPlan.id).not.toBe(oldPlanId)
-    await expect(service.moveTicket({
-      ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
-      mainOverrideReason: '用户同意重新发布', userQuote: '同意发布 1.0.0',
-      actorSessionId: 'session-bound', localDeviceId: 'device-B',
-    })).rejects.toMatchObject({ code: 'main_lease_required' })
-    await expect(service.moveTicket({
-      ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
-      mainOverrideReason: '用户同意重新发布',
-      actorSessionId: 'main-A', localDeviceId: 'device-A',
-    })).rejects.toMatchObject({ code: 'user_quote_required' })
-    await expect(service.moveTicket({
-      ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
-      userQuote: '同意发布 1.0.0',
-      actorSessionId: 'main-A', localDeviceId: 'device-A',
-    })).rejects.toMatchObject({ code: 'release_approval_required' })
-    await expect(service.recordDeploy(ticketId, '上线', 'main', { rev: commit, artifactSha256: 'a'.repeat(64) }))
-      .rejects.toMatchObject({ code: 'release_approval_required' })
-
-    // 租约持有者 + overrideReason + quote → 写新 approval 并放行；D1（rev != plan.commit）/ D2（缺 sha）仍生效。
-    const moved = await service.moveTicket({
-      ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
-      mainOverrideReason: '用户同意重新发布', userQuote: '同意发布 1.0.0',
-      actorSessionId: 'main-A', localDeviceId: 'device-A',
-    })
-    expect(moved.ticket.status).toBe('production-deploy')
-    expect(moved.ticket.release?.approval).toMatchObject({ decision: 'approved', via: 'chat', planId: newPlan.id, planHash: newPlan.hash })
-    await expect(service.recordDeploy(ticketId, '上线', 'main', { rev: previous, artifactSha256: 'a'.repeat(64) }))
-      .rejects.toMatchObject({ code: 'deploy_commit_mismatch' })
-    await expect(service.recordDeploy(ticketId, '上线', 'main', { rev: commit }))
-      .rejects.toMatchObject({ code: 'artifact_sha256_required' })
-    const sha = 'c'.repeat(64)
-    const deployed = await service.recordDeploy(ticketId, '上线并验证', 'main', { rev: commit, artifactSha256: sha })
-    expect(deployed.deployedRev).toBe(commit)
-    expect(deployed.deployedArtifactSha256).toBe(sha)
-  })
-})
-
-describe('#70 M4（v3.4）：kind 被去掉的自定义 release 模板仍由快照门禁锚约束', () => {
   it('获批后覆盖导入去掉 kind（无在途未批准票）→ 回滚清空 release → 直跳部署 / record_deploy 仍被拒；重新 prepare + approve 通过', async () => {
     await hostClaim('main-A', 'device-A')
     const ticketId = await seedReleasePlanTicket('custom-release', 'session-bound')
@@ -314,7 +240,7 @@ describe('#70 M4（v3.4）：kind 被去掉的自定义 release 模板仍由快�
     const moved = await service.moveTicket({
       ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
       mainOverrideReason: '用户同意重新发布', userQuote: '同意发布 1.0.0',
-      actorSessionId: 'main-A', localDeviceId: 'device-A',
+      actorSessionId: 'session-bound', localDeviceId: 'device-B',
     })
     expect(moved.ticket.status).toBe('production-deploy')
     expect(moved.ticket.release?.approval).toMatchObject({ decision: 'approved', via: 'chat' })
@@ -349,7 +275,7 @@ describe('#70 M4（v3.4）：同一扩展判据覆盖 migrate / remap / set_tick
     expect(afterMigrate.status).toBe('release-plan')
 
     // 2) set_ticket_parent 不能把发版段票挂成子任务。
-    const parent = await service.createTicket({ projectId, title: '普通父任务', workflowId: 't-other-release', autoDispatch: false })
+    const parent = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通父任务', workflowId: 't-other-release', autoDispatch: false })
     await expect(service.setTicketParent(ticketId, parent.id, 'main'))
       .rejects.toMatchObject({ code: 'release_ticket_parent_forbidden' })
 
@@ -378,7 +304,7 @@ describe('#70 M4（v3.4）：同一扩展判据覆盖 migrate / remap / set_tick
     expect(afterResult.deployedArtifactSha256).toBeUndefined()
 
     // 5) 普通票迁入标准模板（kind 未定义但有审批门禁）的 production-deploy → 拒绝；迁入审批前 release-plan 允许。
-    const normal = await service.createTicket({ projectId, title: '普通票', workflowId: 't-other-release', autoDispatch: false })
+    const normal = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通票', workflowId: 't-other-release', autoDispatch: false })
     await store.update((state) => {
       state.tickets.find((t) => t.id === normal.id)!.status = 'todo'
     })
@@ -397,7 +323,7 @@ describe('#70 M4（v3.4）：发版前节点 / 无门禁流程不受影响', () 
   it('标准模板发版前节点（code-review / qa-testing / staging-deploy / staging-regression）的 hotfix record_deploy 仍不需要 approval / artifactSha256；override 直跳 done 照常放行', async () => {
     await hostClaim('main-A', 'device-A')
     for (const status of ['code-review', 'qa-testing', 'staging-deploy', 'staging-regression'] as const) {
-      const ticket = await service.createTicket({ projectId, title: `发版前${status}`, autoDispatch: false })
+      const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: `发版前${status}`, autoDispatch: false })
       await store.update((state) => {
         const current = state.tickets.find((t) => t.id === ticket.id)!
         current.status = status
@@ -413,7 +339,7 @@ describe('#70 M4（v3.4）：发版前节点 / 无门禁流程不受影响', () 
     }
 
     // 发版前节点 override 直跳 done 照常放行（不因模板含门禁而要求发布审批）。
-    const ticket = await service.createTicket({ projectId, title: '发版前直接结束', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '发版前直接结束', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'code-review'
@@ -438,7 +364,7 @@ describe('#70 M4（v3.4）：发版前节点 / 无门禁流程不受影响', () 
       edges: [{ from: 'todo', to: 'production-deploy' }],
     })
     await service.setProjectWorkflows({ projectId, workflowIds: ['software-dev-standard', 'custom-release', 't-other-release'] })
-    const ticket = await service.createTicket({ projectId, title: '普通流程部署', workflowId: 't-other-release', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '普通流程部署', workflowId: 't-other-release', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'production-deploy'
@@ -628,7 +554,7 @@ describe('#70 v3.5（M6）：进入发版段固化意图，迁移 / 模板刷新
 describe('#70 v3.5（M7）：发版前节点的模板编辑门禁收紧 + 不相关编辑不误伤', () => {
   it('票在 staging-regression（发版前）时：删审批门禁 + 加绕过边（edit / import overwrite）→ 409 release_approval_pending；模板原样；改工作流名 / 改其它节点照常放行', async () => {
     await hostClaim('main-A', 'device-A')
-    const ticket = await service.createTicket({ projectId, title: '发版前在途票', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '发版前在途票', autoDispatch: false })
     await store.update((state) => {
       state.tickets.find((t) => t.id === ticket.id)!.status = 'staging-regression'
     })
@@ -684,7 +610,7 @@ describe('#70 v3.5（M7）：发版前节点的模板编辑门禁收紧 + 不相
 describe('#70 v3.6（M8）：发版前票换流程到无门禁且可发布的模板 → 403，审批意图不随快照丢失', () => {
   it('staging-regression 票迁到无门禁部署模板的 production-deploy → 403 票不变；先迁 todo → 携带意图、move / record_deploy 仍受约束；迁到无交付语义普通流程不置意图且 done 照常', async () => {
     await hostClaim('main-A', 'device-A')
-    const ticket = await service.createTicket({ projectId, title: '发版前在途票', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '发版前在途票', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'staging-regression'
@@ -752,7 +678,7 @@ describe('#70 v3.6（M8）：发版前票换流程到无门禁且可发布的模
     expect(noDeploy.deployedArtifactSha256).toBeUndefined()
 
     // 反例：另起一张发版前票迁到无门禁且无发布 / 部署语义的普通流程 → 照常迁移，不误置意图，done 不被审批卡死。
-    const plain = await service.createTicket({ projectId, title: '发版前转普通流程', autoDispatch: false })
+    const plain = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '发版前转普通流程', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === plain.id)!
       current.status = 'staging-regression'
@@ -791,7 +717,7 @@ describe('#70 v3.6（M8）：发版前票换流程到无门禁且可发布的模
       projectId,
       workflowIds: ['software-dev-standard', 'custom-release', 't-other-release'],
     })
-    const ticket = await service.createTicket({ projectId, title: '待映射发版前票', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '待映射发版前票', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'staging-regression'
@@ -832,7 +758,7 @@ describe('#70 v3.6（M8）：发版前票换流程到无门禁且可发布的模
 describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板新增 deploy 语义」仍被部署事实闸门拒绝', () => {
   it('edit_workflow：staging-regression 票迁到无门禁普通流程 → 模板新增 deploy 语义 → move 到该节点 → record_deploy / record_result 均 403 release_approval_required，不写 deployed*', async () => {
     await hostClaim('main-A', 'device-A')
-    const ticket = await service.createTicket({ projectId, title: '两步链 edit', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '两步链 edit', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'staging-regression'
@@ -913,7 +839,7 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
 
   it('import_workflow(overwrite)：同一两步链的覆盖导入变体同样被部署事实闸门拒绝，不写 deployed*', async () => {
     await hostClaim('main-A', 'device-A')
-    const ticket = await service.createTicket({ projectId, title: '两步链 import', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '两步链 import', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
       current.status = 'staging-regression'
@@ -984,7 +910,7 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
       projectId,
       workflowIds: ['software-dev-standard', 'custom-release', 't-plain-remap'],
     })
-    const ticket = await service.createTicket({ projectId, title: '待映射两步链', autoDispatch: false })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '待映射两步链', autoDispatch: false })
     // 存量形状：票已指向无门禁普通模板，但冻结快照仍是带 release 审批门禁的旧快照。
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === ticket.id)!
@@ -1046,7 +972,7 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
     })
 
     // 成员发版流程（kind=release，无审批门禁）的票照旧可以 hotfix 记录上线。
-    const member = await service.createTicket({ projectId, title: '成员发版票', workflowId: 't-member-release', autoDispatch: false })
+    const member = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '成员发版票', workflowId: 't-member-release', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === member.id)!
       current.status = 'ship'
@@ -1061,7 +987,7 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
     expect(deployed.releaseGateSeen).toBeUndefined()
 
     // 源 / 目标都无门禁的普通迁移照常，不置意图 / 标记，done 不被审批卡死。
-    const plain = await service.createTicket({ projectId, title: '无门禁迁移', workflowId: 't-plain-target', autoDispatch: false })
+    const plain = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '无门禁迁移', workflowId: 't-plain-target', autoDispatch: false })
     const moved = await service.migrateTicketWorkflow(
       plain.id, { targetWorkflowId: 't-member-release', targetNodeId: 'todo', reason: '换到成员发版流程的待办' }, 'main-A',
     )

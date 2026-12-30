@@ -144,6 +144,8 @@ type DesktopBridge = {
 
 export const DSH_RESTART_TIMEOUT_MS = 210_000
 
+type RuntimeReader = () => Promise<{ autoUpdate?: AutoUpdateStatus }>
+
 type RestartBridgeResult =
   | { ok: true }
   | { ok: false; error: string; retryable?: boolean }
@@ -186,12 +188,57 @@ function releaseRestartLease(key: string, claimOwner: string): void {
   }
 }
 
+interface RunningVersionVerifyOptions {
+  readRuntime: RuntimeReader
+  wait: (ms: number) => Promise<void>
+  now: () => number
+  verifyDelayMs: number
+  verifyPollMs: number
+  verifyTimeoutMs: number
+  isCancelled?: () => boolean
+}
+
+/**
+ * #138 后续：shell 兜底先返回「已安排重启」，随后才退出应用、再重新拉起。
+ * 固定 1.5s 单次回读既可能撞上退出窗口，也可能在慢启动时误报失败；改为在总预算内
+ * 轮询运行版本，只有真正超时仍是旧版才交给用户手动处理。
+ */
+async function waitForRunningVersion(
+  status: AutoUpdateStatus,
+  options: RunningVersionVerifyOptions,
+): Promise<{ switched: boolean; lastVersion?: string; cancelled: boolean }> {
+  const deadline = options.now() + options.verifyTimeoutMs
+  let lastVersion: string | undefined = status.currentVersion
+  await options.wait(options.verifyDelayMs)
+  while (!(options.isCancelled?.() ?? false)) {
+    let version: string | undefined
+    try {
+      version = (await options.readRuntime()).autoUpdate?.currentVersion
+    } catch {
+      // 重启期间 Host / 本地端口会短暂不可达，属于预期状态。
+    }
+    if (version !== undefined) {
+      lastVersion = version
+      if (version === status.version) return { switched: true, lastVersion, cancelled: false }
+    }
+    const remaining = deadline - options.now()
+    if (remaining <= 0) break
+    await options.wait(Math.min(options.verifyPollMs, remaining))
+  }
+  return { switched: false, lastVersion, cancelled: options.isCancelled?.() ?? false }
+}
+
 export function launchNativeRestart(
   status: AutoUpdateStatus,
   deps: {
     restart?: () => Promise<RestartBridgeResult>
     reportRestartFailed?: (message: string) => Promise<unknown>
+    readRuntime?: RuntimeReader
+    wait?: (ms: number) => Promise<void>
     now?: () => number
+    verifyDelayMs?: number
+    verifyPollMs?: number
+    verifyTimeoutMs?: number
   } = {},
 ): boolean {
   if (!requiresNativeRestart(status)) return false
@@ -202,14 +249,31 @@ export function launchNativeRestart(
   const restart = deps.restart ?? (() => restartDshHarness())
   const reportRestartFailed = deps.reportRestartFailed
     ?? ((message: string) => command({ op: 'workbench.restartFailed', input: { message } }))
-  void restart().then((result) => {
-    if (result.ok) return
+  const release = () => {
     directRestartKeys.delete(key)
     releaseRestartLease(key, panelRestartOwner)
-    return reportRestartFailed(result.error)
+  }
+  void restart().then(async (result) => {
+    if (!result.ok) {
+      release()
+      await reportRestartFailed(result.error)
+      return
+    }
+    const verified = await waitForRunningVersion(status, {
+      readRuntime: deps.readRuntime ?? (() => fetchRuntime()),
+      wait: deps.wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
+      now: deps.now ?? Date.now,
+      verifyDelayMs: deps.verifyDelayMs ?? 1_500,
+      verifyPollMs: deps.verifyPollMs ?? 1_500,
+      verifyTimeoutMs: deps.verifyTimeoutMs ?? DSH_RESTART_TIMEOUT_MS,
+    })
+    if (verified.switched || verified.cancelled) return
+    release()
+    await reportRestartFailed(
+      `DSH 报告已重启，但运行版本仍为 ${verified.lastVersion || '旧版本'}。请完整退出并重开 DSH。`,
+    )
   }).catch(() => {
-    directRestartKeys.delete(key)
-    releaseRestartLease(key, panelRestartOwner)
+    release()
   })
   return true
 }
@@ -306,13 +370,17 @@ export async function restartDshHarnessWithTimeout(
 }
 
 export interface UpdateWatcherDeps {
-  readRuntime?: () => Promise<{ autoUpdate?: AutoUpdateStatus }>
+  readRuntime?: RuntimeReader
   restart?: () => Promise<RestartBridgeResult>
   reportRestartFailed?: (message: string) => Promise<unknown>
   checkUpdate?: () => Promise<unknown>
   intervalMs?: number
   verifyDelayMs?: number
+  /** 重启命令返回成功后，等待运行版本真正切换的最长时间；期间 Host 暂时不可达不算失败。 */
+  verifyTimeoutMs?: number
+  verifyPollMs?: number
   wait?: (ms: number) => Promise<void>
+  now?: () => number
   claimRestart?: (version: string, owner: string, now: number) => boolean
   releaseRestart?: (version: string, owner: string) => void
   ownerId?: string
@@ -334,7 +402,10 @@ export function startUpdateWatcher(deps: UpdateWatcherDeps = {}): () => void {
   const checkUpdate = deps.checkUpdate ?? (() => command({ op: 'workbench.checkUpdate', input: {} }))
   const intervalMs = deps.intervalMs ?? 5_000
   const verifyDelayMs = deps.verifyDelayMs ?? 1_500
+  const verifyTimeoutMs = deps.verifyTimeoutMs ?? DSH_RESTART_TIMEOUT_MS
+  const verifyPollMs = deps.verifyPollMs ?? 1_500
   const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const now = deps.now ?? Date.now
   const owner = deps.ownerId ?? `alflow-client-${Date.now()}-${Math.random().toString(36).slice(2)}`
   const claimRestart = deps.claimRestart ?? claimRestartLease
   const releaseRestart = deps.releaseRestart ?? releaseRestartLease
@@ -352,19 +423,28 @@ export function startUpdateWatcher(deps: UpdateWatcherDeps = {}): () => void {
     claimedKeys.clear()
   }
 
+  const readCurrentVersion = async (): Promise<string | undefined> => {
+    try {
+      return (await readRuntime()).autoUpdate?.currentVersion
+    } catch {
+      // 重启期间 Host / 本地端口会短暂不可达，属于预期状态。
+      return undefined
+    }
+  }
+
   const tick = async () => {
     if (disposed || running) return
     running = true
     try {
       const runtime = await readRuntime()
       const status = runtime.autoUpdate
-      const now = Date.now()
+      const checkedAt = now()
       if (requiresNativeRestart(status)) {
         const restartKey = restartKeyOf(status)!
         if (
           !directRestartKeys.has(restartKey)
           && attemptedVersion !== restartKey
-          && claimRestart(restartKey, owner, now)
+          && claimRestart(restartKey, owner, checkedAt)
         ) {
           attemptedVersion = restartKey
           directRestartKeys.add(restartKey)
@@ -372,12 +452,7 @@ export function startUpdateWatcher(deps: UpdateWatcherDeps = {}): () => void {
           const result = await restart()
           if (!result.ok) {
             await wait(verifyDelayMs)
-            let settledVersion: string | undefined
-            try {
-              settledVersion = (await readRuntime()).autoUpdate?.currentVersion
-            } catch {
-              // Host 尚未恢复时保持原失败路径，交给下一轮重试。
-            }
+            const settledVersion = await readCurrentVersion()
             directRestartKeys.delete(restartKey)
             claimedKeys.delete(restartKey)
             releaseRestart(restartKey, owner)
@@ -385,19 +460,21 @@ export function startUpdateWatcher(deps: UpdateWatcherDeps = {}): () => void {
               await reportRestartFailed(result.error).catch(() => undefined)
             }
           } else {
-            await wait(verifyDelayMs)
-            let settledVersion: string | undefined
-            try {
-              settledVersion = (await readRuntime()).autoUpdate?.currentVersion
-            } catch {
-              // 重启中的 Host 暂时不可达，按“尚未确认切换”处理。
-            }
-            if (settledVersion !== status.version) {
+            const verified = await waitForRunningVersion(status, {
+              readRuntime,
+              wait,
+              now,
+              verifyDelayMs,
+              verifyPollMs,
+              verifyTimeoutMs,
+              isCancelled: () => disposed,
+            })
+            if (!verified.switched && !verified.cancelled) {
               directRestartKeys.delete(restartKey)
               claimedKeys.delete(restartKey)
               releaseRestart(restartKey, owner)
               await reportRestartFailed(
-                `DSH 报告已重启，但运行版本仍为 ${settledVersion || '旧版本'}。请完整退出并重开 DSH。`,
+                `DSH 报告已重启，但运行版本仍为 ${verified.lastVersion || '旧版本'}。请完整退出并重开 DSH。`,
               ).catch(() => undefined)
             }
           }

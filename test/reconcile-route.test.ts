@@ -101,8 +101,6 @@ beforeEach(async () => {
   await service.importWorkflow(bareFlow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-route' })).id
   bareProjectId = (await service.createProject({ name: 'Bare', defaultWorkflowId: 't-bare' })).id
-  await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
-  await service.setMainSession(bareProjectId, 'main-bare', { hostAuthorized: true })
 })
 afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
@@ -304,7 +302,7 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     expect(after.inbox).toBe(before.inbox)
   }
 
-  it('B-1：别的项目 main / 绑了他项目票的会话 → ticket_caller_project_mismatch，票 / 边 / 活动 / 工作项零变化', async () => {
+  it('B-1：#142 非本票 owner 改路线 → ticket_not_owner，票 / 边 / 活动 / 工作项零变化', async () => {
     const tools = new FakeTools()
     registerAlflowTools(tools, service, new Set(['main-1', 'main-bare', 'bound-p', 'bound-bare', 'node-qa']))
     const setRoute = tools.registered.get('alflow_set_ticket_route')!
@@ -328,14 +326,14 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     ] as const) {
       const before = await snapshot()
       const denied = await setRoute.execute({ ticketId: target, route: routeChange, reason: `越权：${caller}` }, exec(caller))
-      expect(denied).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
+      expect(denied).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
       expectZeroSideEffect(before, await snapshot())
     }
 
     // 服务层纵深：绕过工具直接调 setTicketRoute，跨项目同样被拒且零副作用。
     const beforeService = await snapshot()
     await expect(service.setTicketRoute(pTicket.id, routeChange, '服务层跨项目', 'main-bare'))
-      .rejects.toMatchObject({ code: 'ticket_caller_project_mismatch' })
+      .rejects.toMatchObject({ code: 'ticket_not_owner' })
     expectZeroSideEffect(beforeService, await snapshot())
   })
 
@@ -368,7 +366,7 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     const state = await readState()
     const activity = state.activities.filter((item) => item.ticketId === ticket.id && item.text.includes('路线变更')).pop()
     expect(activity?.actorSessionId).toBe('main-1')
-    expect(activity?.text).toContain('（由项目 main 会话 main-1 发起）')
+    expect(activity?.text).toContain('（由票 #1 的 owner 会话 main-1 发起）')
   })
 
   it('B-1：绑定在本项目票上的编排会话 → 放行，活动来源写明绑票', async () => {
@@ -385,7 +383,7 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
       .slice(before)
       .find((item) => item.ticketId === ticket.id && item.text.includes('路线变更'))
     expect(activity?.actorSessionId).toBe('bound-p')
-    expect(activity?.text).toContain(`（由绑定在 #${ticket.number} 的会话 bound-p 发起）`)
+    expect(activity?.text).toContain(`（由票 #${ticket.number} 的 owner 会话 bound-p 发起）`)
   })
 
   it('B-1：节点子代理被 guard 挡住且无该工具；归档项目 / 归档票 → 拒绝且零副作用', async () => {
@@ -394,7 +392,7 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     const setRoute = tools.registered.get('alflow_set_ticket_route')!
 
     // 节点子代理不在 main 集合：guard 挡住；该工具仍在澄清阶段禁用清单里。
-    expect(tools.guardFn!({ name: 'alflow_set_ticket_route', agent: { sessionId: 'node-qa' } })).toMatch(/只能由项目的 main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_set_ticket_route', agent: { sessionId: 'node-qa' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_set_ticket_route', agent: { sessionId: 'main-1' } })).toBeUndefined()
     expect(isIntakeBlockedTool('alflow_set_ticket_route')).toBe(true)
 
@@ -402,7 +400,7 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     // 绕过 guard 直接 execute：节点子代理既不是项目 main 也没绑定票 → mismatch，零副作用。
     const beforeDirect = await snapshot()
     const direct = await setRoute.execute({ ticketId: ticket.id, route: routeChange, reason: '节点子代理' }, exec('node-qa'))
-    expect(direct).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
+    expect(direct).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
     expectZeroSideEffect(beforeDirect, await snapshot())
 
     await service.setProjectArchived(projectId, true)
@@ -421,57 +419,38 @@ describe('#112 安全审查 r1（B-1）：set_ticket_route 调用方 / 项目归
     expectZeroSideEffect(beforeArchivedTicket, await snapshot())
   })
 
-  it('B-1 同批：create_ticket / create_subtask 的 route 入参不可跨项目（零写入）；本项目绑票会话显式 route 允许', async () => {
+  it('B-1 同批（#142）：建票对任意会话开放（跨项目也能建，建票即绑定调用方为 owner）；建子任务必须父票 owner', async () => {
     const tools = new FakeTools()
     registerAlflowTools(tools, service, new Set(['main-1', 'main-bare', 'bound-q', 'bound-p']))
     const createTicket = tools.registered.get('alflow_create_ticket')!
     const createSubtask = tools.registered.get('alflow_create_subtask')!
 
-    // 别的项目 main 带 route 在 P 建票 → 拒绝，不建票 / 不写活动。
-    const beforeCreate = await snapshot()
-    const deniedCreate = await createTicket.execute(
-      { projectId, title: '越权路线建票', route: routeChange },
+    const created = await createTicket.execute(
+      { projectId, title: '别的会话建的票', route: routeChange },
       exec('main-bare'),
     )
-    expect(deniedCreate).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
-    expectZeroSideEffect(beforeCreate, await snapshot())
+    expect(created.ok).toBe(true)
+    expect(created.ticket.sessionId).toBe('main-bare')
+    expect(created.ticket.route).toMatchObject({ uiDesign: true, devKind: 'frontend', source: 'create' })
 
-    // 绑在 Q 票上的会话带显式 route 在 P 建子任务 → 拒绝，不建子票。
-    const qTicket = await service.createTicket({
-      projectId: bareProjectId,
-      title: 'Q 绑定票',
-      creatorSessionId: 'main-bare',
-      route: { uiDesign: false, devKind: 'backend' },
-    })
-    await service.bindSession(qTicket.id, 'bound-q', { hostAuthorized: true })
+    // 别人的父票：非 owner 建子任务被拒 ticket_not_owner（改变父票子任务集合属于父票写操作）。
     const parent = await makeTicket('P 父票', backendRoute())
-    const beforeSub = await snapshot()
-    const deniedSub = await createSubtask.execute(
+    const denied = await createSubtask.execute(
       { parentTicketId: parent.id, title: '越权子票', route: routeChange },
       exec('bound-q'),
     )
-    expect(deniedSub).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
-    expectZeroSideEffect(beforeSub, await snapshot())
-    const deniedSubByOtherMain = await createSubtask.execute(
-      { parentTicketId: parent.id, title: '越权子票 2', route: routeChange },
-      exec('main-bare'),
-    )
-    expect(deniedSubByOtherMain).toMatchObject({ ok: false, error: { code: 'ticket_caller_project_mismatch' } })
+    expect(denied).toMatchObject({ ok: false, error: { code: 'ticket_not_owner' } })
 
-    // 同项目绑票会话显式 route 建子任务：允许，route 按传入值（source=create）。
-    const pOther = await service.createTicket({
-      projectId,
-      title: 'P 另一票',
-      creatorSessionId: 'main-1',
-      route: { uiDesign: false, devKind: 'backend' },
-    })
-    await service.bindSession(pOther.id, 'bound-p', { hostAuthorized: true })
-    const allowed = await createSubtask.execute(
-      { parentTicketId: parent.id, title: '同项目显式路线子票', route: routeChange },
-      exec('bound-p'),
+    // 自己建的父票：owner 建子任务成功，子任务 owner 是建它的会话。
+    const own = await createTicket.execute({ projectId, title: 'bound-q 的父票', route: routeChange }, exec('bound-q'))
+    expect(own.ok).toBe(true)
+    const sub = await createSubtask.execute(
+      { parentTicketId: own.ticket.id, title: '自己的子票', route: routeChange },
+      exec('bound-q'),
     )
-    expect(allowed.ok).toBe(true)
-    expect(allowed.ticket.route).toMatchObject({ uiDesign: true, devKind: 'frontend', source: 'create' })
+    expect(sub.ok).toBe(true)
+    expect(sub.ticket.sessionId).toBe('bound-q')
+    expect(sub.ticket.route).toMatchObject({ uiDesign: true, devKind: 'frontend', source: 'create' })
   })
 
   it('B-1：改路线只收口本票当前节点旧 advance；路由内 held 与其它票工作项不被误关', async () => {

@@ -69,6 +69,7 @@ import {
 } from '../src/runtime/auto-update'
 import type { HotUpdateNotice } from '../src/runtime/hot-update'
 import { sanitizeGitCommandLineConfig } from '../src/runtime/git-environment'
+import { planMacDesktopRestart } from '../src/runtime/restart-via-shell'
 import { createHostRuntimeRecovery } from '../src/host/runtime-recovery'
 import type { ToolEffectExecution, ToolEffectResult } from '../src/runtime/effects'
 // #133：构建时由 scripts/build.mjs 用 package.json.version 内联（esbuild define），
@@ -254,8 +255,8 @@ type Command =
   | { op: 'ticket.targets'; input: { ticketId: string } }
   | { op: 'ticket.comment'; input: { ticketId: string; text: string; actor?: string } }
   | { op: 'session.bind'; input: { ticketId: string; sessionId: string } }
-  | { op: 'session.claimMain'; input: { projectId: string; sessionId: string; force?: boolean; reason?: string } }
-  | { op: 'session.reconcileMain'; input: { projectId: string; sessionId: string } }
+  // #142：面板「改绑给当前会话」（显式确认）——不受 ticket_already_bound 限制，原 owner 收到通知。
+  | { op: 'ticket.rebind'; input: { ticketId: string; sessionId: string } }
   | { op: 'ticket.dispatch'; input: Parameters<WorkbenchService['dispatch']>[0] }
   | { op: 'ticket.recordResult'; input: Parameters<WorkbenchService['recordResult']>[0] }
   | { op: 'ticket.bindChild'; input: { ticketId: string; nodeId: string; childSessionId: string } }
@@ -395,6 +396,11 @@ type Command =
   | { op: 'project.setEnvTemplate'; input: { projectId: string; template: unknown } }
   | { op: 'ticket.setEnvTemplate'; input: { ticketId: string; template: unknown } }
   | { op: 'project.setDelivery'; input: { projectId: string; config: unknown } }
+  /** #142 规则 8：项目配置 / 流程模板 / 全局配置只能由用户在面板确认后经宿主命令执行。 */
+  | { op: 'project.setRepo'; input: { projectId: string; repoPath: string; worktreesRoot?: string; baseBranch?: string } }
+  | { op: 'project.setEvidencePolicy'; input: { projectId: string; alternativeEvidence: 'ask' | 'accept' } }
+  | { op: 'secrets.export'; input: { projectId: string; passphrase: string } }
+  | { op: 'secrets.import'; input: { file: string; passphrase: string } }
   | { op: 'ticket.verifyDelivery'; input: { ticketId: string; quiet?: boolean } }
   | { op: 'env.acquire'; input: { ticketId: string; device?: 'mumu' | 'real' | 'none'; online?: boolean } }
   | { op: 'env.release'; input: { ticketId: string } }
@@ -494,9 +500,9 @@ export function apply(ctx: HostContext, config: { root: string }) {
       throw error
     }
   }
-  /** 本票 DSH 会话的工作区：归属设备侧作用域 ③（按 creatorSessionId / sessionId 在 workspaceRegistry 里反查）。 */
+  /** 本票 DSH 会话的工作区：归属设备侧作用域 ③（按当前 owner sessionId 在 workspaceRegistry 里反查，缺 owner 才回落 creator）。 */
   const sessionWorkspacePathFor = (ticket: Ticket): string | undefined => {
-    const sessionId = ticket.creatorSessionId ?? ticket.sessionId
+    const sessionId = ticket.sessionId ?? ticket.creatorSessionId
     if (!sessionId) return undefined
     try {
       return sessionWorkspacePathFromRegistry(PlatformServices.workspaceRegistry(ctx), sessionId)
@@ -709,9 +715,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
       warn: (message) => console.warn(`[alflow-workbench] ${message}`),
     })
   }
-  // main 会话登记表：guard 是同步的，所以用内存注册表，启动时从 store 预热，工具写入时同步更新。
-  // 一个会话对应一个任务：除了各项目的 main，绑定了任务的会话也能调 main 专属工具。
-  // #70 N1：租约自然过期不写盘，注册表的 has() 会按当前时间核对租约到期时间（不再等下一次 store 变化）。
+  // #142：票 owner 会话注册表（兼容旧调用名）；guard 不再用它做放行白名单。
   const mainSessions = createLiveMainSessionSet()
   const intakeSessions = new Set<string>()
   const resyncMainSessions = async () => {
@@ -719,8 +723,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
     mainSessions.sync(state)
   }
   void resyncMainSessions().catch(() => undefined)
-  // #70 A：main 身份从 mainLease（有效期内）派生 —— 每次状态变化后重建内存集合，
-  // 这样强制接管 / 释放之后旧持有会话不再被 guard 放行；租约自然过期由 has() 的实时到期判断兜住。
+  // 状态变化后重建票 owner 会话集合（仅兼容查询用）。
   store.onChange(() => {
     void resyncMainSessions().catch(() => undefined)
   })
@@ -825,7 +828,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
 
   // #15：页面操作 Host 服务。一个操作两个调用方；只读 snapshot + 内存导航意图，零写入。
   // bot adapter 通过 inject: ['alflowWorkbench'] 使用它的 navigate / ticketStatus / resolveTicket，
-  // 以及 #90 QA r1 的只读 projectInfo（读项目 mainSessionId）；本服务没有任何写入口。
+  // 以及 #90 QA r1 的只读 projectInfo；本服务没有任何写入口。
   const alflowWorkbench = createAlflowWorkbenchService({
     snapshot: () => service.snapshot(),
     agents: () => PlatformServices.agents(ctx),
@@ -1093,79 +1096,6 @@ export function apply(ctx: HostContext, config: { root: string }) {
             if (sessionId) mainSessions.add(sessionId)
             break
           }
-          case 'session.claimMain': {
-            // M-S1（#23）：面板命令是用户动作 = 宿主显式授权（传输层只认宿主命令，不接受工具参数伪造）。
-            // 但子代理 origin（含尚未写进 nodeSessions 的派发中 / 嵌套子代理）仍然一律拒绝：
-            // 判据读宿主 Agent header，不只看 store 里有没有记录。
-            // #77 R1-1：目标会话必须可解析（不存在 / 已结束 → 404 session_not_found，store 不变）。
-            const sessionId = command.input.sessionId
-            const target = sessionId ? PlatformServices.agents(ctx)?.get?.(sessionId) : undefined
-            if (sessionId && !target) {
-              throw new ServiceError('目标会话不存在或已结束，不能登记为项目 main。', 404, 'session_not_found')
-            }
-            const header = target?.session?.header
-            // #114：rewind 子会话是同一段对话继承的新 id（header.parentSession 指向被接替的源会话），
-            // 不是子代理；允许登记 / 对齐，否则会话恢复后永远回不到 main。
-            if (header?.origin === 'subagent' || (!!header?.parentSession && header.origin !== 'rewind')) {
-              throw new ServiceError('这是子代理会话，不能登记为项目 main。', 422, 'subagent_session')
-            }
-            // #70 A：与 alflow_claim_main 同一套租约语义（宿主显式授权通道，默认不 force）。
-            // 被拒时不报错、照常打开会话并绑票，只是不当 main。
-            // #114：以宿主 header.id 为规范身份，同时带上同一对话的候选旧 id（包装层残留 sessionId /
-            // rewind 父会话 id），服务层据此判断「同一对话换 id」而不是「换 main」。
-            const identity = sessionIdentityOf(target)
-            const claimSessionId = identity.id ?? command.input.sessionId
-            const aliasIds = identity.ids.filter((id) => id !== claimSessionId)
-            // #86 S8：force 接管（含宿主力换 main）必须写入可审计理由；面板未带 reason 时用固定理由。
-            const hostClaimReason = (typeof command.input.reason === 'string' && command.input.reason.trim())
-              || (command.input.force === true ? 'host 面板显式换 main' : undefined)
-            try {
-              const claimed = await service.claimMain(command.input.projectId, claimSessionId, {
-                hostAuthorized: true,
-                force: command.input.force === true,
-                aliases: aliasIds,
-                ...(hostClaimReason ? { reason: hostClaimReason } : {}),
-              })
-              mainSessions.add(claimSessionId)
-              for (const id of identity.ids) mainSessions.add(id)
-              result = { ok: true, lease: service.describeMainLease(claimed.project) ?? claimed.lease }
-            } catch (error) {
-              if (error instanceof ServiceError && error.code === 'main_lease_held') {
-                result = { ok: false, error: { code: error.code, message: error.message }, lease: error.details?.lease }
-              } else {
-                throw error
-              }
-            }
-            break
-          }
-          case 'session.reconcileMain': {
-            // #114：面板打开会话时的「同一对话 id 对齐」——不是 claim。只有当前会话的候选 id 与项目
-            // 现有 main 身份有交集（会话恢复 / rewind 后的新旧 id）才会更新 main；切到别的工作 / 别的
-            // 对话的会话时是 no-op，绝不改 main。
-            const target = command.input.sessionId ? PlatformServices.agents(ctx)?.get?.(command.input.sessionId) : undefined
-            if (!target) {
-              result = { ok: true, changed: false }
-              break
-            }
-            const header = target.session?.header
-            if (header?.origin === 'subagent' || (!!header?.parentSession && header.origin !== 'rewind')) {
-              result = { ok: true, changed: false }
-              break
-            }
-            const identity = sessionIdentityOf(target)
-            if (!identity.id) {
-              result = { ok: true, changed: false }
-              break
-            }
-            const reconciled = await service.reconcileMainIdentity(
-              command.input.projectId,
-              identity.id,
-              identity.ids.filter((id) => id !== identity.id),
-            )
-            if (reconciled.changed) for (const id of identity.ids) mainSessions.add(id)
-            result = { ok: true, changed: reconciled.changed }
-            break
-          }
           case 'ticket.dispatch':
             result = await service.dispatch(command.input)
             break
@@ -1179,8 +1109,10 @@ export function apply(ctx: HostContext, config: { root: string }) {
             break
           case 'ticket.reply':
             {
+              // #142 安全审查 B-1：宿主 ticket.reply 命令 = 真实用户渠道（面板 / 跨设备 / IM 机器人渠道）。
+              const userReply = { ...command.input, actor: { kind: 'user' as const } }
               let delivered = false
-              if (!delivered) result = await replyToTicket(sessionDeps, command.input)
+              if (!delivered) result = await replyToTicket(sessionDeps, userReply)
             }
             break
           case 'ticket.redispatch': {
@@ -1192,6 +1124,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
             try {
               await replyToTicket(sessionDeps, {
                 ticketId: r.ticket.id,
+                actor: { kind: 'user' },
                 target: 'ticket',
                 toBound: true,
                 text:
@@ -1215,6 +1148,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
             try {
               await replyToTicket(sessionDeps, {
                 ticketId: r.ticket.id,
+                actor: { kind: 'user' },
                 target: 'ticket',
                 text:
                   `[AlFlow 用户操作 · 请求派发] 任务 #${r.ticket.number}「${r.ticket.title}」当前在节点「${nodeTitle}」，` +
@@ -1236,6 +1170,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
             try {
               await replyToTicket(sessionDeps, {
                 ticketId: r.ticket.id,
+                actor: { kind: 'user' },
                 target: 'ticket',
                 text:
                   `[AlFlow 用户操作 · 请求打包部署] 任务 #${r.ticket.number}「${r.ticket.title}」\n` +
@@ -1269,6 +1204,26 @@ export function apply(ctx: HostContext, config: { root: string }) {
             // 首次写 sessionId 时仍走 bindSession 的跨项目归属 / 子代理校验（不再绕过）。
             result = await service.bindCreator(command.input.ticketId, command.input.sessionId, 'user', { hostAuthorized: true })
             break
+          case 'ticket.rebind': {
+            // #142：改绑给当前会话（用户在工作台面板显式确认）。不受 ticket_already_bound 限制；
+            // 目标会话必须可解析且不是子代理（rewind 子会话接替源会话，允许）。
+            const sessionId = command.input.sessionId
+            const target = sessionId ? PlatformServices.agents(ctx)?.get?.(sessionId) : undefined
+            if (!sessionId || !target) {
+              throw new ServiceError('目标会话不存在或已结束，不能改绑为票 owner。', 404, 'session_not_found')
+            }
+            const header = target.session?.header
+            if (header?.origin === 'subagent' || (!!header?.parentSession && header.origin !== 'rewind')) {
+              throw new ServiceError('这是子代理会话，不能改绑为票 owner。', 422, 'subagent_session')
+            }
+            let localDeviceId: string | undefined
+            const rebound = await service.rebindTicket(command.input.ticketId, sessionId, {
+              ...(localDeviceId ? { localDeviceId } : {}),
+            })
+            mainSessions.add(sessionId)
+            result = { ok: true, ticket: rebound }
+            break
+          }
           case 'ticket.setMode':
             result = await setModeAndApply(sessionDeps, { ...command.input, actor: 'user' })
             break
@@ -1308,6 +1263,12 @@ export function apply(ctx: HostContext, config: { root: string }) {
             break
           case 'secrets.delete':
             result = await service.deleteEnvSecrets(command.input.projectId, 'user')
+            break
+          case 'secrets.export':
+            result = await service.exportSecrets(command.input.projectId, command.input.passphrase)
+            break
+          case 'secrets.import':
+            result = await service.importSecrets(command.input.file, command.input.passphrase, 'user')
             break
           case 'inbox.list':
             // 用户收件箱语义：只回 user pending；默认未读筛选兼容旧客户端。
@@ -1367,26 +1328,30 @@ export function apply(ctx: HostContext, config: { root: string }) {
             )
             break
           case 'workbench.restartViaShell': {
-            // #138：DSH Desktop 当前 asar 没有 restartHarness 桥（grep 确认），按钮点了没反应。
-            // 由 Host（Node）用系统命令退出并重新拉起：macOS 经 osascript + open -a，detached 不随 Host 退出。
-            // 先返回 ok 再执行（命令响应要先回到面板），1.2s 后动作。
-            const platform = osPlatform()
-            if (platform !== 'darwin') {
-              result = { ok: false, error: `restartViaShell 仅实现了 macOS；当前 ${platform}。请手动退出并重新打开 DSH。` }
+            // #138：当前 DSH 桌面没有 restartHarness 桥。应用可能叫 DSH Desktop，也可能叫
+            // DeepSeek Harness；从 Host 自身 Electron 路径和父进程 PID 定位真实目标，避免写死旧名称。
+            // 先返回 ok 再执行（命令响应要先回到面板），detached Shell 在 Host 退出后继续退出并拉起应用。
+            const planned = planMacDesktopRestart()
+            if (!planned.ok) {
+              result = { ok: false, error: planned.error }
               break
             }
-            const script = [
-              'sleep 1.2',
-              'osascript -e \'tell application id "io.dsh.desktop" to quit\' || true',
-              'sleep 3',
-              'pgrep -x "DSH Desktop" >/dev/null && { pkill -9 -x "DSH Desktop" || true; sleep 1; } || true',
-              'open -a "DSH Desktop"',
-            ].join('; ')
-            const child = spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' })
-            child.once('spawn', () => { child.unref() })
-            child.once('error', (error) => console.warn('[alflow-workbench] restartViaShell 拉起失败：', error))
-            console.log('[alflow-workbench] 已请求通过系统命令重启 DSH（macOS）')
-            result = { ok: true, method: 'osascript+open', platform }
+            const { plan } = planned
+            const child = spawn(plan.executable, plan.args, { detached: true, stdio: 'ignore' })
+            const spawned = await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+              child.once('error', (error) => resolve({ ok: false, error: error.message }))
+              child.once('spawn', () => {
+                child.unref()
+                resolve({ ok: true })
+              })
+            })
+            if (!spawned.ok) {
+              console.warn('[alflow-workbench] restartViaShell 拉起失败：', spawned.error)
+              result = { ok: false, error: `无法启动 DSH 重启进程：${spawned.error}` }
+              break
+            }
+            console.log(`[alflow-workbench] 已请求重启 ${plan.appName}（PID ${plan.parentPid}，应用路径 ${plan.appPath}）`)
+            result = { ok: true, method: 'sigterm+open', platform: osPlatform(), appName: plan.appName }
             break
           }
           case 'workbench.retryRestart':
@@ -1444,6 +1409,17 @@ export function apply(ctx: HostContext, config: { root: string }) {
             break
           case 'project.setDelivery':
             result = await service.setProjectDelivery(command.input.projectId, command.input.config)
+            break
+          case 'project.setRepo':
+            result = await service.updateProject({
+              id: command.input.projectId,
+              repoPath: command.input.repoPath,
+              ...(command.input.worktreesRoot !== undefined ? { worktreesRoot: command.input.worktreesRoot } : {}),
+              ...(command.input.baseBranch !== undefined ? { baseBranch: command.input.baseBranch, releaseBranch: command.input.baseBranch } : {}),
+            })
+            break
+          case 'project.setEvidencePolicy':
+            result = await service.setProjectEvidencePolicy(command.input.projectId, command.input.alternativeEvidence, { actor: 'user' })
             break
           case 'ticket.verifyDelivery':
             result = await service.verifyTicketDelivery(command.input.ticketId, { actor: 'user', quiet: command.input.quiet === true })
@@ -1892,16 +1868,10 @@ export function apply(ctx: HostContext, config: { root: string }) {
             break
           }
           case 'workflow.edit': {
-            // #24 S-1 收口：面板命令也带调用方（界面当前会话 id），走与 alflow_edit_workflow 同一套归属校验
-            // （assertCallerIdentified → assertActorRoundActive → workflowTemplateEditorInState）。
-            // 宿主 connection.fetch 没有会话身份可读（只有已认证的 owner Peer），所以由界面传 currentSessionId。
-            const actorSessionId = typeof command.input.actorSessionId === 'string' && command.input.actorSessionId.trim()
-              ? command.input.actorSessionId.trim()
-              : undefined
-            service.assertCallerIdentified(actorSessionId, 'workflow')
+            // #142：项目配置 / 流程模板在面板由用户本人确认后执行（宿主层校验），不再依赖某个会话身份；
+            // 面板传的 actorSessionId 忽略，不进入 workflowTemplateEditorInState 归属校验。
             result = await service.editWorkflow(command.input.workflowId, command.input.operations, {
               force: command.input.force,
-              actorSessionId,
             })
             break
           }
@@ -2362,6 +2332,23 @@ export function apply(ctx: HostContext, config: { root: string }) {
             warn(`agent/created 会话可见性同步失败：${error instanceof Error ? error.message : String(error)}`)
           }
         })
+        // #142：会话 rewind 后 id 变化 → 宿主权威改写该旧会话名下所有票的 owner（旧 id 进 sessionAliases，
+        // 写 owner_rebound 活动）。fork 是旁支，不自动改绑（owner 留在原会话）。
+        const disposeOwnerRebindCreated = ctx.on('agent/created', async (info: unknown) => {
+          const agent = (info as { agent?: unknown } | undefined)?.agent
+          if (!agent) return
+          const header = (agent as { session?: { header?: { id?: string; origin?: string; parentSession?: string } } })
+            .session?.header
+          if (header?.origin !== 'rewind' || !header.parentSession) return
+          const newId = typeof header.id === 'string' ? header.id : undefined
+          if (!newId || newId === header.parentSession) return
+          try {
+            const { changed } = await service.alignOwnerIdentity(newId, [header.parentSession])
+            if (changed) mainSessions.add(newId)
+          } catch (error) {
+            warn(`agent/created owner 改绑失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+        })
         const disposeVisibilityPreStep = ctx.on('agent/pre-step', async (info: unknown, next: unknown) => {
           const agent = (info as { agent?: unknown } | undefined)?.agent
           if (agent) {
@@ -2378,6 +2365,7 @@ export function apply(ctx: HostContext, config: { root: string }) {
         })
         ctx.effect?.(() => () => {
           if (typeof disposeVisibilityCreated === 'function') disposeVisibilityCreated()
+          if (typeof disposeOwnerRebindCreated === 'function') disposeOwnerRebindCreated()
           if (typeof disposeVisibilityPreStep === 'function') disposeVisibilityPreStep()
           if (typeof disposeVisibilityDisposed === 'function') disposeVisibilityDisposed()
         })

@@ -67,6 +67,20 @@ export interface ProfileInstallRequest {
   verify(): Promise<void>
 }
 
+/**
+ * Generation-managed Desktop profile（DSH Desktop / NEXT 当前默认形态）：
+ * package.json 里是版本号依赖 + pnpm.overrides link 到 .generations/live，
+ * 由宿主 pluginManager 的 generation backend 负责安装和 projection。
+ */
+export interface ProfileGenerationInstallRequest {
+  packageName: string
+  version: string
+  /** 已暂存并校验过的候选 tgz 绝对路径。 */
+  tgzPath: string
+  profileDir: string
+  expectedHash?: string
+}
+
 export interface ProfileInstallResult {
   ok: boolean
   error?: string
@@ -84,6 +98,12 @@ export interface HotUpdateProfileSync {
   /** profile 本地 tgz 目录；不传时从现有 file: 依赖推导（缺省 <profile>/../../imports）。 */
   importsDir?: string
   install(input: ProfileInstallRequest): Promise<ProfileInstallResult>
+  /**
+   * Generation-managed profile 的安装入口：必须调用宿主 pluginManager 的
+   * installBundle，让 generation backend 更新 desired/projection，而不是手写
+   * package.json / pnpm-lock.yaml。旧式 imports profile 不实现此方法。
+   */
+  installGeneration?(input: ProfileGenerationInstallRequest): Promise<ProfileInstallResult>
 }
 
 export interface HotUpdateResult {
@@ -255,11 +275,7 @@ async function rollbackFiles(packageRoot: string, paths: readonly string[], back
   }
 }
 
-async function readManifest(path: string): Promise<{
-  name?: string
-  version?: string
-  dependencies?: Record<string, string>
-}> {
+async function readManifest(path: string): Promise<ProfileManifest> {
   let value: unknown
   try {
     value = JSON.parse(await readFile(path, 'utf8')) as unknown
@@ -272,10 +288,18 @@ async function readManifest(path: string): Promise<{
     ? Object.fromEntries(Object.entries(raw.dependencies).filter((entry): entry is [string, string] =>
         typeof entry[1] === 'string'))
     : {}
+  const pnpm = raw.pnpm && typeof raw.pnpm === 'object' && !Array.isArray(raw.pnpm)
+    ? raw.pnpm as ProfileManifest['pnpm']
+    : undefined
+  const dsh = raw.dsh && typeof raw.dsh === 'object' && !Array.isArray(raw.dsh)
+    ? raw.dsh as ProfileManifest['dsh']
+    : undefined
   return {
     ...(typeof raw.name === 'string' ? { name: raw.name } : {}),
     ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
     dependencies,
+    ...(pnpm ? { pnpm } : {}),
+    ...(dsh ? { dsh } : {}),
   }
 }
 
@@ -326,6 +350,36 @@ function localTgzSpecPath(spec: string | undefined, profileDir: string): string 
   }
   if (!/\.tgz$/i.test(raw)) return undefined
   return resolve(profileDir, raw)
+}
+
+interface ProfileManifest {
+  name?: string
+  version?: string
+  dependencies?: Record<string, string>
+  pnpm?: { overrides?: Record<string, string> }
+  dsh?: {
+    desktop?: {
+      generationProjection?: {
+        version?: number
+        plugins?: Record<string, { generationId?: string; visibleVersion?: string }>
+      }
+    }
+  }
+}
+
+/**
+ * DSH Desktop / NEXT 的 generation-managed profile：package.json 里是版本号依赖，
+ * 实际包由 pnpm.overrides link 到 .generations/live，并由 generationProjection 登记。
+ * 这类 profile 必须交给宿主 pluginManager 的 generation backend 安装；旧式
+ * imports-tgz profile 才走 file:*.tgz + pnpm add。
+ */
+function isGenerationManagedProfile(manifest: ProfileManifest | undefined): boolean {
+  const spec = manifest?.dependencies?.[PACKAGE_NAME]
+  if (!spec || /^file:.*\.tgz$/i.test(spec.trim())) return false
+  const override = manifest?.pnpm?.overrides?.[PACKAGE_NAME]
+  if (typeof override === 'string' && override.includes('/.generations/live/')) return true
+  const projection = manifest?.dsh?.desktop?.generationProjection?.plugins?.[PACKAGE_NAME]
+  return typeof projection?.generationId === 'string' && projection.generationId.length > 0
 }
 
 interface LockImporterPin {
@@ -820,12 +874,13 @@ export class HotUpdateManager {
   private async profilePinStatus(version: string): Promise<{
     managed: boolean
     ok: boolean
+    generation?: boolean
     error?: string
     expectedTgz?: string
     spec?: string
   }> {
     if (!this.profile) return { managed: false, ok: true }
-    let manifest: { dependencies?: Record<string, string> }
+    let manifest: ProfileManifest
     try {
       manifest = await readManifest(join(this.profile.profileDir, MANIFEST))
     } catch (error) {
@@ -838,6 +893,12 @@ export class HotUpdateManager {
         ok: false,
         error: `profile ${this.profile.profileDir} 没有声明 ${PACKAGE_NAME} 的依赖；该安装方式（全局或非 profile 管理）不受工作台自更新接管，请按原安装方式更新。`,
       }
+    }
+    if (isGenerationManagedProfile(manifest)) {
+      // Generation profile 的包不在 imports 目录，版本由 generationProjection /
+      // desired pointer 管理；这里不能按旧式 file:*.tgz 规则拒绝。安装走
+      // profile.installGeneration -> pluginManager.installBundle。
+      return { managed: true, ok: true, generation: true, spec }
     }
     const specPath = localTgzSpecPath(spec, this.profile.profileDir)
     if (!specPath) {
@@ -915,7 +976,7 @@ export class HotUpdateManager {
         warning: 'DSH profile 上下文未注入（profileContext.dir 缺失）：已写入工作台文件，但 profile 依赖钉、pnpm-lock 与 imports tgz 没有同步。下次 pnpm install 或重启重装可能把工作台装回旧版本；请完整退出并重新打开 DSH 后重试，仍失败请用新 tgz 整包重装。',
       }
     }
-    let manifest: { dependencies?: Record<string, string> }
+    let manifest: ProfileManifest
     try {
       manifest = await readManifest(join(profile.profileDir, MANIFEST))
     } catch (error) {
@@ -927,6 +988,39 @@ export class HotUpdateManager {
         ok: false,
         error: `profile ${profile.profileDir} 没有声明 ${PACKAGE_NAME} 的依赖；该安装方式不受工作台自更新接管，拒绝修改 profile。`,
       }
+    }
+    if (isGenerationManagedProfile(manifest)) {
+      if (!profile.installGeneration) {
+        return {
+          ok: false,
+          error: '当前 DSH profile 是 generation-managed 安装，但 pluginManager 没有提供 installBundle 入口；请升级 DSH 后重试，或整包重装工作台。',
+        }
+      }
+      const source = input.sourceTgz ? resolve(input.sourceTgz) : undefined
+      if (!source) {
+        return { ok: false, error: 'generation profile 安装缺少候选 tgz 路径。' }
+      }
+      const sourceExists = await stat(source).then((info) => info.isFile()).catch(() => false)
+      if (!sourceExists) {
+        return { ok: false, error: `找不到版本 ${input.version} 的更新包：${source}` }
+      }
+      if (input.expectedHash !== undefined) {
+        const hash = await sha256File(source).catch(() => undefined)
+        if (hash !== input.expectedHash) {
+          return { ok: false, error: `更新包 SHA-256 校验失败：${source}` }
+        }
+      }
+      const result = await profile.installGeneration({
+        packageName: PACKAGE_NAME,
+        version: input.version,
+        tgzPath: source,
+        profileDir: profile.profileDir,
+        ...(input.expectedHash === undefined ? {} : { expectedHash: input.expectedHash }),
+      })
+      if (!result.ok) {
+        return { ok: false, error: result.error || 'generation profile 安装失败，未提供错误详情。' }
+      }
+      return { ok: true, tgzPath: source }
     }
     const specPath = localTgzSpecPath(spec, profile.profileDir)
     if (!specPath) {
@@ -1122,6 +1216,39 @@ export class HotUpdateManager {
   }
 
   /**
+   * 旁路安装（手工替换 / 包管理器）把运行版本升到高于旧更新清单时，清单本身也应归一到
+   * 实际运行版本；否则 current.json 永久停在旧 version，诊断与 verifyApplied 都失真。
+   */
+  private async normalizeSupersededManifest(
+    current: HotUpdateManifest,
+    runningVersion: string,
+    now: () => number,
+  ): Promise<HotUpdateManifest | undefined> {
+    if (await this.installedVersion() !== runningVersion) return undefined
+    const pin = await this.profilePinStatus(runningVersion)
+    if (!pin.ok) return undefined
+    const packagePath = pin.expectedTgz ?? current.packagePath
+    const packageHash = pin.expectedTgz
+      ? await sha256File(pin.expectedTgz).catch(() => current.packageHash)
+      : current.packageHash
+    const at = now()
+    return {
+      ...current,
+      version: runningVersion,
+      packageHash,
+      packagePath,
+      state: 'applied',
+      updatedAt: at,
+      appliedAt: current.appliedAt ?? at,
+      ...(pin.expectedTgz ? { profileTgz: pin.expectedTgz, profileSynced: true } : {}),
+      warnings: [
+        ...(current.warnings ?? []).filter((line) => !line.startsWith('启动对账：运行版本')),
+        `启动对账：旧清单 ${current.version} 已被手动/旁路安装的运行版本 ${runningVersion} 取代，已归一到实际版本。`,
+      ],
+    }
+  }
+
+  /**
    * 启动对账（#41 §3.3）：任何情况下都不允许 staged / failed 静默存在。
    * 只读 `current.json` 与暂存目录、只写 allowlist 产物；调用方负责把 report.notice
    * 写成 incident。重复执行结果一致；版本不高于运行版本时绝不降级安装。
@@ -1175,6 +1302,15 @@ export class HotUpdateManager {
         }
       }
       if (!newerThanRunning) {
+        if (current.version !== input.runningVersion) {
+          const normalized = await this.normalizeSupersededManifest(current, input.runningVersion, now)
+          if (normalized) {
+            await writeJsonAtomic(this.currentPath, normalized)
+            const message = `工作台旧清单 ${current.version} 已归一到实际运行版本 ${input.runningVersion}。`
+            log(message)
+            return { action: 'applied', version: input.runningVersion, log: message }
+          }
+        }
         return { action: 'none', version: current.version, log: '' }
       }
       // 运行中的 Host 仍是旧版：绝不能继续报告 applied，降级为待重启。
@@ -1230,8 +1366,9 @@ export class HotUpdateManager {
         }
         if (current.version !== targetVersion) {
           // 清单版本比正在运行的版本旧（手动装过更新版本）：标记结束，绝不降级。
-          const message = `工作台清单版本 ${current.version} 已被运行中的 ${targetVersion} 取代，未重复安装。`
-          await writeJsonAtomic(this.currentPath, {
+          const normalized = await this.normalizeSupersededManifest(current, targetVersion, now)
+          const message = `工作台清单版本 ${current.version} 已被运行中的 ${targetVersion} 取代，未重复安装${normalized ? '并已归一到实际版本' : ''}。`
+          await writeJsonAtomic(this.currentPath, normalized ?? {
             ...current,
             state: 'applied',
             updatedAt: now(),
@@ -1239,7 +1376,7 @@ export class HotUpdateManager {
             warnings: [...(current.warnings ?? []), `启动对账：运行版本 ${targetVersion} 已高于 ${current.version}。`],
           } satisfies HotUpdateManifest).catch(() => undefined)
           log(message)
-          return { action: 'applied', version: current.version, log: message }
+          return { action: 'applied', version: normalized?.version ?? current.version, log: message }
         }
         const applied = await this.markApplied(current.version, {
           now,

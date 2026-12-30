@@ -65,7 +65,7 @@ beforeEach(async () => {
   service = new WorkbenchService(createStore(root))
   await service.importWorkflow(flow)
   const project = await service.createProject({ name: 'P', defaultWorkflowId: 't-context' })
-  const ticket = await service.createTicket({ projectId: project.id, title: '登录页' })
+  const ticket = await service.createTicket({ projectId: project.id, title: '登录页', creatorSessionId: 'main-1' })
   ticketId = ticket.id
   service.setRoles({
     projectTypes: [],

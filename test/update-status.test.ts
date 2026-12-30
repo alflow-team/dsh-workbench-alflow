@@ -310,7 +310,12 @@ describe('AlFlow 顶部更新提示', () => {
       restartRequestId: 'shared-request',
     })
     const restart = vi.fn(async () => ({ ok: true as const }))
-    expect(launchNativeRestart(pending, { restart })).toBe(true)
+    expect(launchNativeRestart(pending, {
+      restart,
+      readRuntime: async () => ({ autoUpdate: status({ phase: 'updated', version: '9.9.9', currentVersion: '9.9.9' }) }),
+      verifyDelayMs: 0,
+      verifyTimeoutMs: 100,
+    })).toBe(true)
     const dispose = startUpdateWatcher({
       readRuntime: async () => ({ autoUpdate: pending }),
       restart,
@@ -379,6 +384,7 @@ describe('AlFlow 顶部更新提示', () => {
       checkUpdate: async () => undefined,
       intervalMs: 5,
       verifyDelayMs: 0,
+      verifyTimeoutMs: 0,
     })
     await vi.waitFor(() => expect(report).toHaveBeenCalledWith(
       'DSH 报告已重启，但运行版本仍为 1.33.1。请完整退出并重开 DSH。',
@@ -398,8 +404,68 @@ describe('AlFlow 顶部更新提示', () => {
       checkUpdate: () => new Promise(() => undefined),
       intervalMs: 50,
       verifyDelayMs: 0,
+      verifyTimeoutMs: 0,
     })
     await vi.waitFor(() => expect(restart).toHaveBeenCalledTimes(1))
+    dispose()
+  })
+
+  it('shell 重启后 Host 短暂不可达、稍后才切到新版本：持续回读，不误报重启失败', async () => {
+    let clock = 1_000
+    let reads = 0
+    const restart = vi.fn(async () => ({ ok: true as const }))
+    const report = vi.fn(async () => undefined)
+    const dispose = startUpdateWatcher({
+      readRuntime: async () => {
+        reads += 1
+        if (reads <= 2) return { autoUpdate: status({ phase: 'restarting', version: '1.33.2', currentVersion: '1.33.1' }) }
+        if (reads <= 4) throw new Error('connect ECONNREFUSED 127.0.0.1')
+        return { autoUpdate: status({ phase: 'updated', version: '1.33.2', currentVersion: '1.33.2' }) }
+      },
+      restart,
+      reportRestartFailed: report,
+      checkUpdate: async () => undefined,
+      intervalMs: 60_000,
+      verifyDelayMs: 1_200,
+      verifyPollMs: 1_000,
+      verifyTimeoutMs: 15_000,
+      wait: async (ms) => { clock += ms },
+      now: () => clock,
+    })
+    await vi.waitFor(() => expect(reads).toBeGreaterThanOrEqual(5))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(restart).toHaveBeenCalledTimes(1)
+    expect(report).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('shell 重启返回成功但预算内始终未换版：只报一次失败并交回手动退出指引', async () => {
+    let clock = 1_000
+    let reads = 0
+    const restart = vi.fn(async () => ({ ok: true as const }))
+    const report = vi.fn(async () => undefined)
+    const dispose = startUpdateWatcher({
+      readRuntime: async () => {
+        reads += 1
+        return { autoUpdate: status({ phase: 'restarting', version: '1.33.2', currentVersion: '1.33.1' }) }
+      },
+      restart,
+      reportRestartFailed: report,
+      checkUpdate: async () => undefined,
+      intervalMs: 60_000,
+      verifyDelayMs: 1_200,
+      verifyPollMs: 1_000,
+      verifyTimeoutMs: 5_000,
+      wait: async (ms) => { clock += ms },
+      now: () => clock,
+    })
+    await vi.waitFor(() => expect(report).toHaveBeenCalledWith(
+      'DSH 报告已重启，但运行版本仍为 1.33.1。请完整退出并重开 DSH。',
+    ))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(reads).toBeGreaterThan(2)
+    expect(restart).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledTimes(1)
     dispose()
   })
 
@@ -442,5 +508,36 @@ describe('AlFlow 顶部更新提示', () => {
     expect(restart).toHaveBeenCalledTimes(1)
     first()
     second()
+  })
+
+  it('面板直连重启返回成功后同样持续回读；超时仍旧版时上报失败并释放租约允许重试', async () => {
+    let clock = 1_000
+    const pending = status({
+      phase: 'restarting',
+      version: '9.9.7',
+      currentVersion: '9.9.6',
+      restartRequestId: 'panel-verify-request',
+    })
+    const restart = vi.fn(async () => ({ ok: true as const }))
+    const report = vi.fn(async () => undefined)
+    const deps = {
+      restart,
+      reportRestartFailed: report,
+      readRuntime: async () => ({ autoUpdate: status({ phase: 'restarting', version: '9.9.7', currentVersion: '9.9.6' }) }),
+      wait: async (ms: number) => { clock += ms },
+      now: () => clock,
+      verifyDelayMs: 0,
+      verifyPollMs: 100,
+      verifyTimeoutMs: 500,
+    }
+    expect(launchNativeRestart(pending, deps)).toBe(true)
+    await vi.waitFor(() => expect(report).toHaveBeenCalledWith(
+      'DSH 报告已重启，但运行版本仍为 9.9.6。请完整退出并重开 DSH。',
+    ))
+    expect(restart).toHaveBeenCalledTimes(1)
+    // 失败后 direct key / 本地租约已释放，同一请求可再次由面板发起。
+    restart.mockImplementationOnce(() => new Promise(() => undefined))
+    expect(launchNativeRestart(pending, deps)).toBe(true)
+    expect(restart).toHaveBeenCalledTimes(2)
   })
 })

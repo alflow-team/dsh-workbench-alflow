@@ -29,12 +29,10 @@ beforeEach(async () => {
   await service.importWorkflow(flow)
   const p = await service.createProject({ name: 'P', defaultWorkflowId: 't-d3' })
   // #23 r6：dispatch 写 ticket.sessionId 前要求调用方属于本票项目——这些用例的 main-1 是项目 main。
-  await service.setMainSession(p.id, 'main-1', { hostAuthorized: true })
-  ticketId = (await service.createTicket({ projectId: p.id, title: '票' })).id
+  ticketId = (await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: '票' })).id
   await service.importWorkflow(gateFlow)
   const gp = await service.createProject({ name: 'G', defaultWorkflowId: 't-gate' })
-  await service.setMainSession(gp.id, 'main-1', { hostAuthorized: true })
-  gateTicketId = (await service.createTicket({ projectId: gp.id, title: '门禁票' })).id
+  gateTicketId = (await service.createTicket({ creatorSessionId: 'main-1', projectId: gp.id, title: '门禁票' })).id
 })
 afterEach(async () => {
   await rm(root, { recursive: true, force: true })
@@ -160,8 +158,7 @@ describe('service：兜底回写幂等 / 未回写列表 / 按短名绑定 / 缺
   it('bindNodeChildByAgentName 带 parentSessionId：跨项目同名短名只绑对应 main 的票', async () => {
     await service.dispatch({ ticketId, nodeId: 'impl', orchestratorSessionId: 'main-1' })
     const p2 = await service.createProject({ name: 'P2', defaultWorkflowId: 't-d3' })
-    await service.setMainSession(p2.id, 'main-2', { hostAuthorized: true })
-    const t2 = await service.createTicket({ projectId: p2.id, title: '第二项目票' })
+    const t2 = await service.createTicket({ creatorSessionId: 'main-2', projectId: p2.id, title: '第二项目票' })
     await service.dispatch({ ticketId: t2.id, nodeId: 'impl', orchestratorSessionId: 'main-2' })
     expect(await service.bindNodeChildByAgentName('t-1-impl-1', 'child-2', 'main-2')).toBe(true)
     const state = (await service.read()).state
@@ -445,7 +442,7 @@ describe('settlement watcher', () => {
       edges: [{ from: 'a', to: 'b' }],
     })
     const p = await service.createProject({ name: 'Auto', defaultWorkflowId: 't-auto-advance' })
-    const t = await service.createTicket({ projectId: p.id, title: 'auto pass' })
+    const t = await service.createTicket({ creatorSessionId: 'main-1', projectId: p.id, title: 'auto pass' })
     await service.moveTicket({ ticketId: t.id, to: 'a', actor: 'u' }).catch(() => undefined)
     await service.dispatch({ ticketId: t.id, nodeId: 'a', orchestratorSessionId: 'main-1' })
     await service.bindNodeChild(t.id, 'a', 'child-auto')
@@ -493,7 +490,7 @@ describe('settlement watcher', () => {
       edges: [{ from: 'a', to: 'fallback', kind: 'reject' }],
     })
     const project = await service.createProject({ name: 'Auto reject', defaultWorkflowId: 't-auto-advance-reject' })
-    const ticket = await service.createTicket({ projectId: project.id, title: 'auto reject pass' })
+    const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId: project.id, title: 'auto reject pass' })
     await service.dispatch({ ticketId: ticket.id, nodeId: 'a', orchestratorSessionId: 'main-1' })
     const result = await service.recordResult({
       ticketId: ticket.id,

@@ -379,12 +379,34 @@ export class RuntimeStore {
     now: number,
     options?: { recoveryStarted?: boolean },
   ): Promise<RuntimeRun[]> {
-    const current = await this.read()
-    if (!Object.values(current.runs).some((run) => run.sessionId === sessionId)) return []
     return this.update((state) => {
+      const matching = Object.values(state.runs).filter((run) => (
+        run.sessionId === sessionId && run.phase !== 'completed' && run.phase !== 'cancelled'
+      ))
+      if (matching.length === 0) return []
+      // 一个历史 main 会话可能关联多张旧票的 Run。turn/start 只能属于其中一个当前任务，
+      // 不能把同 session 的所有历史 Run 一起标成 active；turn/end 则关闭所有仍打开的重复残留。
+      const children = matching.filter((run) => run.kind === 'child')
+      const mains = matching.filter((run) => run.kind === 'main')
+      let selectedMains = mains
+      if (mains.length > 1) {
+        const latest = (runs: RuntimeRun[]) => [...runs].sort((a, b) => (
+          b.updatedAt - a.updatedAt || (b.owner?.epoch ?? 0) - (a.owner?.epoch ?? 0) || b.createdAt - a.createdAt
+        ))[0]
+        if (patch.turnOpen === false) {
+          const open = mains.filter((run) => run.phase === 'active' || run.checkpoint.turnOpen === true)
+          selectedMains = open.length > 0 ? open : []
+        } else {
+          const recovering = mains.filter((run) => run.phase === 'recovering')
+          const open = mains.filter((run) => run.phase === 'active' && run.checkpoint.turnOpen === true)
+          const active = mains.filter((run) => run.phase === 'active')
+          const chosen = latest(recovering.length > 0 ? recovering : open.length > 0 ? open : active.length > 0 ? active : mains)
+          selectedMains = chosen ? [chosen] : []
+        }
+      }
+      const targets = new Set<RuntimeRun>([...selectedMains, ...children])
       const changed: RuntimeRun[] = []
-      for (const run of Object.values(state.runs)) {
-        if (run.sessionId !== sessionId) continue
+      for (const run of targets) {
         run.checkpoint = normalizeCheckpoint({ ...run.checkpoint, ...patch, sessionId, updatedAt: now }, sessionId, now)
         // A new turn/start is durable proof that the reserved continuation
         // actually reached the Agent. Re-arm future crash recovery only after
@@ -414,15 +436,29 @@ export class RuntimeStore {
   }
 
   async heartbeat(instanceId: string, now: number): Promise<number> {
-    return this.update((state) => {
+    const operation = this.tail.then(() => this.withFileLock(async () => {
+      const state = await readState(this.path)
       let count = 0
+      let changed = false
       for (const run of Object.values(state.runs)) {
         if (run.owner?.instanceId !== instanceId) continue
-        run.owner.leaseUntil = now + RUNTIME_OWNER_LEASE_MS
+        // 只给真正执行中 / 恢复中的 Run 续租。completed、interrupted、空闲的 active 残留
+        // 都不应被 heartbeat 永久保活；没有变化时不重写整个 JSON 账本。
+        if (run.phase !== 'active' && run.phase !== 'recovering') continue
         count += 1
+        const leaseUntil = now + RUNTIME_OWNER_LEASE_MS
+        if (run.owner.leaseUntil !== leaseUntil) {
+          run.owner.leaseUntil = leaseUntil
+          changed = true
+        }
       }
+      if (!changed) return count
+      state.revision += 1
+      await atomicWrite(this.path, `${JSON.stringify(state)}\n`)
       return count
-    })
+    }))
+    this.tail = operation.catch(() => undefined)
+    return operation
   }
 
   async beginRecovery(
@@ -713,6 +749,15 @@ export class RuntimeStore {
 
   /** Drop only old terminal data. Open/recoverable state is retained indefinitely. */
   async prune(now: number): Promise<void> {
+    const current = await this.read()
+    const hasExpired = Object.values(current.effects).some((effect) => (
+      (effect.state === 'committed' || effect.state === 'reconciled')
+      && effect.settledAt !== undefined && now - effect.settledAt > RETENTION_MS
+    )) || Object.values(current.runs).some((run) => (
+      (run.phase === 'completed' || run.phase === 'cancelled')
+      && run.completedAt !== undefined && now - run.completedAt > RETENTION_MS
+    ))
+    if (!hasExpired) return
     await this.update((state) => {
       const oldEffects = Object.values(state.effects)
         .filter((effect) => (effect.state === 'committed' || effect.state === 'reconciled')

@@ -41,7 +41,7 @@ beforeEach(async () => {
   await service.seedBuiltinTemplates([JSON.parse(await readFile(new URL('../templates/simple-kanban.json', import.meta.url), 'utf8'))])
   const p = await service.createProject({ name: 'P', repoPath: repo, baseBranch: 'main', defaultWorkflowId: 'simple-kanban' })
   projectId = p.id
-  ticketId = (await service.createTicket({ projectId, title: 't' })).id
+  ticketId = (await service.createTicket({ creatorSessionId: 'main-1', projectId, title: 't' })).id
 })
 
 afterEach(async () => {
@@ -186,7 +186,6 @@ describe('service.prepareWorktree + dispatch', () => {
   it('alflow_prepare_worktree 工具：confirmSetup 透传（main 问过用户后能直接放行，不用改项目配置绕）', async () => {
     await service.updateProject({ id: projectId, setupCommands: ['echo hi > .setup-ran'] })
     // #105：prepare_worktree 工具按票所属项目校验调用方。
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     class FakeTools implements ToolRuntimeLike {
       registered = new Map<string, { name: string; execute(args: unknown, exec: unknown): Promise<{ ok: boolean; error?: { code?: string } }> }>()
       register(definition: unknown) {

@@ -93,17 +93,18 @@ describe('#103 ② migrateInbox 豁免退化事件', () => {
     // store.update 的 sanitize 已把未知类型退化成 task_stuck 并记录来源。
     const before = Object.fromEntries(((await service.read()).state.inbox ?? []).map((item) => [item.id, item]))
     expect(before.degraded).toMatchObject({ type: 'task_stuck', degradedFrom: 'future_type', read: false })
-    expect(before.mc).toMatchObject({ type: 'main_changed', read: false })
+    // #142：main_changed 已从 InboxType 删除；旧记录在 sanitize 时按未知类型退化为 task_stuck + degradedFrom 留痕。
+    expect(before.mc).toMatchObject({ type: 'task_stuck', degradedFrom: 'main_changed', read: false })
 
     const result = await service.migrateInbox({ now: clock })
     // #130：迁移不改 read（历史 read 保持）；所有不可成为用户待办的旧记录转 log 关闭。
     expect(result.read).toBe(0)
-    expect(result.report).toMatchObject({ totalLegacy: 4, keptUser: 0, movedToLog: 4, unknown: 3 })
+    expect(result.report).toMatchObject({ totalLegacy: 4, keptUser: 0, movedToLog: 4, unknown: 4 })
     const after = Object.fromEntries((await service.listInbox({ recipient: 'all', scope: 'all' })).map((item) => [item.id, item]))
     expect(after.degraded).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', degradedFrom: 'future_type', read: false })
     expect(after['real-stuck']).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', read: false })
     expect(after['real-timeout']).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', read: false })
-    expect(after.mc).toMatchObject({ messageType: 'log.main_changed', recipient: 'log', status: 'resolved', read: false })
+    expect(after.mc).toMatchObject({ messageType: 'log.unknown_legacy', recipient: 'log', status: 'resolved', degradedFrom: 'main_changed', read: false })
     expect(await service.listInbox()).toEqual([])
     expect(await service.listMainQueue()).toEqual([])
   })

@@ -9,6 +9,7 @@ import { WorkbenchService } from '../src/domain/service'
 import { applyWorkflowOperations, diffToOperations, WorkflowEditError, type WorkflowOperation } from '../src/domain/workflow-edit'
 import { ALFLOW_TOOLS, registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
 import type { WorkflowDef } from '../src/domain/types'
+import { seedOwnerTicket } from './helpers/owners'
 
 const flow: WorkflowDef = {
   templateId: 't-edit',
@@ -321,27 +322,28 @@ describe('工具层', () => {
     }
   }
 
-  it('get_workflow 列表与详情；edit_workflow 走 service；可见性：get 开放、edit main 专属', async () => {
+  it('get_workflow 列表与详情；edit_workflow 会话调用一律 host_confirmation_required（面板 workflow.edit 宿主命令走 service）', async () => {
     const tools = new FakeTools()
-    // SR-M2：edit_workflow 现在校验调用方归属——t-edit 登记在这个项目的默认流程里，先把 main-1 登记为项目 main。
-    await service.setMainSession((await service.read()).state.projects[0]!.id, 'main-1', { hostAuthorized: true })
+    // #142：流程模板编辑属于项目配置，只走面板确认后的宿主命令；main-1 仍需是项目某张票的 owner 才能经宿主命令编辑。
+    await seedOwnerTicket(service, (await service.read()).state.projects[0]!.id, 'main-1')
     registerAlflowTools(tools, service, new Set(['main-1']))
     expect(tools.guardFn!({ name: 'alflow_get_workflow' })).toBeUndefined()
-    expect(tools.guardFn!({ name: 'alflow_edit_workflow', agent: { sessionId: 'x' } })).toMatch(/main 会话/)
+    expect(tools.guardFn!({ name: 'alflow_edit_workflow', agent: { sessionId: 'x' } })).toBeUndefined()
     const exec = { agent: { sessionId: 'main-1' }, signal: new AbortController().signal }
     const list = await tools.registered.get('alflow_get_workflow')!.execute({}, exec)
     expect(list.ok).toBe(true)
     expect(list.workflows[0]).toMatchObject({ templateId: 't-edit', revision: 1 })
     const one = await tools.registered.get('alflow_get_workflow')!.execute({ workflowId: 't-edit' }, exec)
     expect(one.workflow.steps).toHaveLength(4)
-    const edited = await tools.registered.get('alflow_edit_workflow')!.execute(
+    const toolEdit = await tools.registered.get('alflow_edit_workflow')!.execute(
       { workflowId: 't-edit', operations: [{ op: 'rename_workflow', name: '工具改的' }] },
       exec,
     )
-    expect(edited.ok).toBe(true)
+    expect(toolEdit).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    // 宿主命令（面板 workflow.edit）直接调 service：编辑生效并记来源。
+    const edited = await service.editWorkflow('t-edit', [{ op: 'rename_workflow', name: '工具改的' }], { actorSessionId: 'main-1' })
     expect(edited.workflow.name).toBe('工具改的')
     const empty = await tools.registered.get('alflow_edit_workflow')!.execute({ workflowId: 't-edit', operations: [] }, exec)
-    expect(empty.ok).toBe(false)
-    expect(empty.error.code).toBe('empty_operations')
+    expect(empty).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
   })
 })

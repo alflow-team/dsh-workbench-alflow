@@ -39,7 +39,6 @@ import {
   type EnvExclusiveResource,
   type InboxEvent,
   type InboxMigrationReport,
-  type MainLease,
   type Project,
   type Store,
   type Ticket,
@@ -1118,26 +1117,13 @@ export const ORCHESTRATION_PROTOCOL = [
   '给用户回话 / 关键进展用 alflow_record_activity 写清楚；没有自主写入时 host 才从对话兜底抓取。',
 ] as const
 
-export class ServiceError extends Error {
-  /**
-   * #43 QA-1：结构化附加字段（可选）。工具层 toError 把它的顶层字段透传到 error（如拒绝子任务合并时附 parentTicketId / parentTicketNumber / number），
-   * 与 alflow_record_release 失败条目的形状一致；没有 details 的错误输出不变。
-   */
-  constructor(
-    message: string,
-    readonly status = 400,
-    readonly code = 'bad_request',
-    /** #70：可选结构化详情（例如 main_lease_held 的 lease）。工具层会原样回给调用方。 */
-    readonly details?: Record<string, unknown>,
-  ) {
-    super(message)
-    this.name = 'ServiceError'
-  }
-}
+import { ServiceError } from './service-error'
+import { withMergeLocks } from '../git/merge-lock'
+export { ServiceError }
 
 /**
  * 调用方归属（安全审查 M-S2）。新工具只允许两类会话写它们声明的项目：
- * ① 该项目的 main 会话；② 绑定了该项目某张票的编排会话（ticket.sessionId）。
+ * ① 该票的 owner 会话；② 绑定了该项目某张票的编排会话（ticket.sessionId）。
  * 解析不出会话 id → unidentified；别的项目的 main / 绑在别的项目票上的会话 → mismatch。
  */
 export type CallerScope = 'release' | 'workflow' | 'automation' | 'ticket' | 'secret'
@@ -1146,17 +1132,30 @@ const CALLER_CODES: Record<CallerScope, { unidentified: string; mismatch: string
   release: { unidentified: 'release_caller_unidentified', mismatch: 'release_caller_project_mismatch' },
   workflow: { unidentified: 'workflow_caller_unidentified', mismatch: 'workflow_caller_project_mismatch' },
   automation: { unidentified: 'automation_caller_unidentified', mismatch: 'automation_caller_project_mismatch' },
-  // 建票（阻断-1，代码审查 r4）：调用方必须是目标项目的 main 或绑定了目标项目票的编排会话。
-  ticket: { unidentified: 'ticket_caller_unidentified', mismatch: 'ticket_caller_project_mismatch' },
+  // 票级写工具：调用方必须是该票的 owner（sessionId / sessionAliases）。
+  ticket: { unidentified: 'ticket_caller_unidentified', mismatch: 'ticket_not_owner' },
   // 安全审查 H1（#78）：项目 secrets 五件套必须校验调用方属于目标项目。
   secret: { unidentified: 'secret_caller_unidentified', mismatch: 'secret_caller_project_mismatch' },
 }
 
-/** 模板导入是全局资产、没有目标项目：调用方至少得是某个项目的 main 或某张票的编排会话。 */
+/** 模板导入是全局资产、没有目标项目：调用方至少得是某张票的 owner / 创建者。 */
 const IMPORT_CALLER_CODES = { unidentified: 'workflow_caller_unidentified', mismatch: 'workflow_caller_not_orchestrator' }
 
-const CALLER_UNIDENTIFIED_MESSAGE = '无法确认调用会话，不能执行该操作；请在项目 main 会话或绑定了该项目任务的编排会话里调用。'
-const CALLER_MISMATCH_MESSAGE = '只有该项目的 main 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不属于该项目。'
+const CALLER_UNIDENTIFIED_MESSAGE = '无法确认调用会话，不能执行该操作；请在绑定了该任务的会话里调用。'
+const CALLER_MISMATCH_MESSAGE = '只有该票的 owner 会话，或绑定了该项目某张任务的编排会话可以执行；当前会话不是这张票的 owner。'
+/** 票级写工具的归属拒绝：当前会话不是这张票的 owner（认 sessionAliases 别名）。 */
+export const TICKET_NOT_OWNER_MESSAGE = '只有这张票的 owner 会话可以执行该操作；其它会话只读，想改请用 alflow_reply_ticket 发消息，或由用户在面板改绑。'
+const TICKET_NOT_OWNER_CODE = 'ticket_not_owner'
+
+/**
+ * 票归属判定的唯一事实：owner = ticket.sessionId（含同一对话恢复后的 sessionAliases 别名）。
+ * creatorSessionId 只是创建记录，不等于 owner。
+ */
+export function isTicketOwner(ticket: Pick<Ticket, 'sessionId' | 'sessionAliases'> | undefined, sessionId: string | undefined): boolean {
+  if (!ticket || !sessionId) return false
+  if (ticket.sessionId === sessionId) return true
+  return (ticket.sessionAliases ?? []).includes(sessionId)
+}
 
 /**
  * #114：活动 / 收件箱文案里的可读会话短 id。DSH 的会话 id 形如 `session-9bc778f9-…`，
@@ -1164,9 +1163,6 @@ const CALLER_MISMATCH_MESSAGE = '只有该项目的 main 会话，或绑定了�
  */
 export const shortSessionId = (sessionId: string): string =>
   sessionId.replace(/^session-/, '').slice(0, 8)
-
-/** #77 R2-2：同项目 main_changed 收件箱提醒的合并窗口（30 分钟，不论已读）。 */
-const MAIN_CHANGED_DEDUPE_WINDOW_MS = 30 * 60_000
 
 /**
  * #77 R1-4：项目自动化会话的唯一判定函数（事实来源 = project.automations[].sessionId）。
@@ -1183,7 +1179,7 @@ export function automationSessionFor(
   return undefined
 }
 
-/** 活动文本里的来源后缀：「（由项目 main 会话 3f9a1c2e 发起）」；label 总是以会话短 id 结尾。 */
+/** 活动文本里的来源后缀：「（由票 owner 会话 3f9a1c2e 发起）」；label 总是以会话短 id 结尾。 */
 function originSuffix(label: string | undefined): string {
   return label ? `（由${label} 发起）` : ''
 }
@@ -1474,6 +1470,12 @@ function closeCanonicalMessage(e: InboxEvent, reason: string, now = Date.now()):
   e.updatedAt = now
   e.revision = (e.revision ?? 1) + 1
   return true
+}
+
+/** #136：接手环境未就绪的 main.result_missing 事实（新记录用 reason 精确匹配；旧记录按 factKey 后缀兼容）。 */
+function isHandoffEnvironmentBlocker(e: Pick<InboxEvent, 'reason' | 'factKey'>): boolean {
+  return e.reason === 'handoff_environment_required'
+    || (e.reason === undefined && e.factKey?.endsWith(':handoff_environment_required') === true)
 }
 
 /** 只解决某个节点 / 轮次的提醒；其它节点的提醒不能被一次流转吞掉。 */
@@ -1893,21 +1895,14 @@ export class WorkbenchService {
   private deviceProbeWarned = false
   /** P1-5：轮次被取代时由宿主中断对应子代理（best-effort）；server 注入，测试可观察。 */
   private interruptNodeSession?: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown
+  /** #142：仓库级合并锁的等待上限（毫秒）；undefined 用 merge-lock 默认 10 分钟。 */
+  private mergeLockWaitMs: number | undefined
   /** 同一张票的合并撤销 / 正式发布回滚都是不可并发的宿主副作用。 */
   private recoveryInFlight = new Set<string>()
   /** #70：本机设备身份（同步引擎注入）——main 租约设备信息 / 审批落票 deviceId / transition 的 actorDeviceId。未注入时（单测 / 纯本地）返回 undefined。 */
   private localDeviceIdResolver?: () => string | undefined | Promise<string | undefined>
   /** #70：设备名解析（同步引擎 deviceName），用于租约 / transition / lastTransition 的展示。 */
   private deviceNameResolver?: (deviceId: string) => Promise<string | undefined> | string | undefined
-  /**
-   * #105 B1（安全审查 r1）：工具层 guard 使用的同一份内存编排会话集合。
-   * 归属判定只把它当「fail-closed 的否定证据」：state 不认、但该集合仍认的旧 main（换 main 后
-   * resync 前的窗口），以及曾经是 main、现已让出 / 被替换的会话，都按不属于当前项目拒绝。
-   */
-  private liveOrchestratorSessions?: {
-    has(sessionId: string): boolean
-    wasMain?(sessionId: string): boolean
-  }
   /** #24 FR-3.1：内置保护的依据 = 随包模板 id 集合 ∪ store 的 builtin 标记；同步里内置标记只增不减。 */
   private builtinTemplateIds = new Set<string>(BUNDLED_WORKFLOW_IDS)
   /** #24 FR-3.3：set_builtin(false) 一次性放行（本次运行内有效，重启后 seed 会按随包 id 重新保护）。 */
@@ -1947,6 +1942,20 @@ export class WorkbenchService {
     this.secrets = secrets
   }
 
+  /** #142：配置仓库级合并锁等待上限（默认 10 分钟，轮询 1.5s）。 */
+  setMergeLockWaitMs(ms: number | undefined): void {
+    this.mergeLockWaitMs = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : undefined
+  }
+
+  /** 仓库级合并锁统一出口：带上面配置的等待上限（未配置时用 merge-lock 默认 10 分钟）。 */
+  private withMergeLocks<T>(
+    repoPaths: string[],
+    owner: { ticketId: string; ticketNumber?: number },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return withMergeLocks(repoPaths, owner, fn, this.mergeLockWaitMs === undefined ? {} : { waitMs: this.mergeLockWaitMs })
+  }
+
   /** 注入「中断被取代轮次」的平台能力；不注入时只标记、不中断。 */
   setInterruptNodeSession(fn: (sessionId: string, ticketId: string, nodeId: string) => Promise<unknown> | unknown): void {
     this.interruptNodeSession = fn
@@ -1965,14 +1974,6 @@ export class WorkbenchService {
   /** #70：宿主注入设备名解析（同步引擎 deviceName）。 */
   setDeviceNameResolver(fn: (deviceId: string) => Promise<string | undefined> | string | undefined): void {
     this.deviceNameResolver = fn
-  }
-
-  /**
-   * #105 B1：由工具层在注册时注入当前进程的 live 编排会话集合（guard 用的同一个对象）。
-   * 仅用于 ticketCallerAssociation 的 fail-closed 分类，不用于放行：state 已判定合法 / 跨项目的调用方不受影响。
-   */
-  setLiveOrchestratorSessions(sessions: { has(sessionId: string): boolean; wasMain?(sessionId: string): boolean } | undefined): void {
-    this.liveOrchestratorSessions = sessions
   }
 
   async resolveLocalDeviceId(): Promise<string | undefined> {
@@ -4541,8 +4542,8 @@ export class WorkbenchService {
 
   /**
    * SR-M2（#23）：流程模板是全局资产，没有单一项目归属；编辑权限按「模板登记在调用方所属的未归档项目」判定。
-   * 调用方必须是该项目的 main 会话、绑定了该项目某张未归档票的编排会话，或创建过该项目未归档票的会话（#114 R4，
-   * 与模板导入 orchestratorOriginInState 同口径：归档票不算、只认未归档项目）；
+   * 调用方必须是该项目某张未归档票的 owner（含 sessionAliases），或创建过该项目未归档票的会话
+   * （与模板导入 orchestratorOriginInState 同口径：归档票不算、只认未归档项目）；
    * 不在任何登记了该模板的未归档项目中 → workflow_caller_project_mismatch。
    */
   private workflowTemplateEditorInState(
@@ -4552,21 +4553,13 @@ export class WorkbenchService {
   ): { origin: string; projectId: string } {
     for (const project of state.projects) {
       if (project.archived || !isWorkflowRegistered(project, templateId)) continue
-      if (this.isProjectMain(project, actorSessionId)) {
-        return { origin: `项目 main 会话 ${shortSessionId(actorSessionId)}`, projectId: project.id }
-      }
       const bound = state.tickets.find(
-        (t) => !t.archived && t.projectId === project.id && t.sessionId === actorSessionId,
+        (t) => !t.archived && t.projectId === project.id && this.isTicketOwnerForActor(t, actorSessionId),
       )
       if (bound) return { origin: `绑定在 #${bound.number} 的会话 ${shortSessionId(actorSessionId)}`, projectId: project.id }
-      // #114 R4：创建过该项目未归档票的会话同样认可（main 被换掉 / 票已改绑后仍可编辑其项目登记的模板）。
-      const created = state.tickets.find(
-        (t) => !t.archived && t.projectId === project.id && t.creatorSessionId === actorSessionId,
-      )
-      if (created) return { origin: `创建 #${created.number} 的会话 ${shortSessionId(actorSessionId)}`, projectId: project.id }
     }
     throw new ServiceError(
-      '只有登记了该流程模板的项目的 main 会话、绑定了该项目某张任务的编排会话，或创建过该项目未归档任务的会话可以编辑这个模板。',
+      '只有绑定了该流程模板所属项目任务的 owner 会话，或创建过该项目未归档任务的会话可以编辑这个模板。',
       403,
       CALLER_CODES.workflow.mismatch,
     )
@@ -4648,7 +4641,7 @@ export class WorkbenchService {
    * - 目标流程就是当前流程（same_workflow）——重复迁移到同一流程同一节点因此不会产生第二条活动；
    * - 目标模板不存在（workflow_not_found）/ 目标流程不是该票所在项目登记的流程（workflow_not_registered）；
    * - 目标节点不在目标模板里（unknown_target；不自动映射节点）；
-   * - 调用方不是该项目的 main 会话或绑定在该项目票上的编排会话（workflow_caller_project_mismatch；
+   * - 调用方不是该票的 owner 会话或绑定在该项目票上的编排会话（workflow_caller_project_mismatch；
    *   只在传了 actorSessionId 时校验，工具层必传，服务层 / 宿主面板可选——沿用 #18 口径）。
    *
    * 成功：流程快照（workflowId / workflowVersion / workflowSteps / workflowEdges / workflowCompletionModes）
@@ -4673,7 +4666,7 @@ export class WorkbenchService {
       const current = this.getTicket(state, ticketId)
       const project = state.projects.find((p) => p.id === current.projectId)
       if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      // 调用方归属（M-S2，同 #18）：只认该项目的 main 会话 / 绑定了该项目票的编排会话。
+      // 调用方归属（M-S2，同 #18）：只认该票的 owner 会话 / 绑定了该项目票的编排会话。
       const origin = actorSessionId ? this.callerOriginInState(state, current.projectId, actorSessionId, 'workflow') : undefined
       if (current.archived) throw new ServiceError('任务已归档，不能换流程。', 422, 'ticket_archived')
       if (isFinalStatus(current.status) && !allowFinal) {
@@ -5194,35 +5187,13 @@ export class WorkbenchService {
     await this.store.update((state) => {
       const project = state.projects.find((p) => p.id === input.projectId)
       if (!project) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      // 阻断-1（代码审查 r4）：createTicket 是除 bindSession / bindCreator 之外第三条写 ticket.sessionId 的路径。
-      // 调用方会话已属于别的项目（别的项目 main，或绑定了别的项目的票——含归档）→ 拒绝，不在本项目建票；
-      // 否则建完就凭 ticket.sessionId 取得「绑定了该项目某张票的编排会话」归属。
-      // 不引入同项目「一个会话一张票」规则：已绑本项目票的会话仍可在本项目继续建票。
-      // 阻断-1（代码审查 r6）：一个会话同时是两个项目的 main 是常规状态（面板切换项目会 claimMain），
-      // 只有「占用别的项目 **且** 不属于本项目」才是跨项目越权——正向归属与 callerOriginInState 同口径。
-      if (input.creatorSessionId) {
-        const belongsHere = this.callerBelongsToProjectInState(state, input.projectId, input.creatorSessionId)
-        const occupiedElsewhere =
-          state.projects.some((p) => p.id !== input.projectId && this.isProjectMain(p, input.creatorSessionId)) ||
-          state.tickets.some((t) => t.projectId !== input.projectId && t.sessionId === input.creatorSessionId)
-        if (occupiedElsewhere && !belongsHere) {
-          throw new ServiceError(
-            '当前会话已经属于另一个项目（项目 main 或绑定了该项目的票），不能跨项目建票。',
-            403,
-            'ticket_caller_project_mismatch',
-          )
-        }
-      }
-      // 一个会话对应一个任务：票由项目当前 main 会话（用户正在对话的那个会话）建出来，编排会话就是它。
-      // PTC 子调用拿不到调用方 session，只能用项目 main；面板会在会话切换时把它登记成 main。
+      // #142：建票即绑定。任何会话都可以建票（可跨项目 / 可持有多张票），建完自动成为 owner；
+      // 只有宿主 / 面板不带会话上下文建票时才留空（孤儿票，面板可改绑），不自动归属任何会话。
       if (input.creatorSessionId) {
         ticket.sessionId = input.creatorSessionId
         ticket.creatorSessionId = input.creatorSessionId
-      } else if (project.mainSessionId) {
-        ticket.sessionId = project.mainSessionId
-        ticket.creatorSessionId = project.mainSessionId
       }
-      // M20 子任务：必须和父任务同项目、父任务未归档、父链不能有环；共享父任务的 main 会话。
+      // M20 子任务：必须和父任务同项目、父任务未归档、父链不能有环；没有创建者会话时继承父票 owner。
       let parent: Ticket | undefined
       if (input.parentId) {
         parent = state.tickets.find((t) => t.id === input.parentId)
@@ -5242,8 +5213,9 @@ export class WorkbenchService {
           cursor = state.tickets.find((t) => t.id === cursor!.parentId)
         }
         ticket.parentId = parent.id
-        ticket.sessionId = parent.sessionId ?? ticket.sessionId
-        ticket.creatorSessionId = parent.creatorSessionId ?? parent.sessionId ?? ticket.creatorSessionId
+        // #142：子任务优先绑定创建它的会话（建票即绑定）；宿主 / 面板无会话上下文时继承父票 owner。
+        ticket.sessionId = input.creatorSessionId ?? parent.sessionId ?? ticket.sessionId
+        ticket.creatorSessionId = input.creatorSessionId ?? parent.creatorSessionId ?? parent.sessionId ?? ticket.creatorSessionId
       }
       // 项目多流程：建票可以指定项目登记过的流程；不传用项目默认流程。
       // 模板不存在 → workflow_not_found；模板存在但项目没登记 → workflow_not_registered（不静默回退默认）。
@@ -5420,7 +5392,11 @@ export class WorkbenchService {
       }
       // 安全审查 r1 B-1 / 同 #55 SR-B1：事务内二次判定项目归属（调用方必须属于票所属项目）；
       // 不满足直接抛错 = 下面的 route / 边 / 活动 / 工作项一律不写。
-      const origin = this.callerOriginInState(state, current.projectId, actorSessionId!, 'ticket')
+      this.assertCallerIdentified(actorSessionId, 'ticket')
+      if (!this.isTicketOwnerForActor(current, actorSessionId)) {
+        throw new ServiceError(TICKET_NOT_OWNER_MESSAGE, 403, TICKET_NOT_OWNER_CODE)
+      }
+      const origin = `票 #${current.number} 的 owner 会话 ${shortSessionId(actorSessionId!)}`
       const before = current.route
       const trimmed = String(reason ?? '').trim().slice(0, 500)
       const next: TicketRoute = {
@@ -5836,17 +5812,13 @@ export class WorkbenchService {
                 'release_approval_required',
               )
             }
-            // #70 C2（v3）：对话批准只在 main 租约持有者 + 用户原话引用齐全时有效（与 #71 对齐后不再要求执行设备）。
-            // #86 S13 / S14：非工作台用户点击（main，或伪造 actor:'user' 且无 releaseDecision）一律复查有效租约；
-            // L5 的幂等重放（approvalReplay）只免原话校验（已有 approval 即原话已留档），不免租约 ——
-            // 租约过期 / 被接管后旧会话不能消费已有批准；C3 幂等由 alreadyApproved 保证不写第二条 approval 活动。
-            const lease = project?.mainLease
-            const leaseActive = !!lease && this.now() - lease.heartbeatAt < lease.ttlMs
-            if (!leaseActive || !request.actorSessionId || lease!.sessionId !== request.actorSessionId) {
+            // #142：对话批准只能由发版票的 owner 落票 / 重放（认 sessionAliases 别名）；
+            // 用户本人审批仍走工作台（actor:'user' + releaseDecision），门禁语义不变。
+            if (!request.actorSessionId || !this.isTicketOwnerForActor(current, request.actorSessionId)) {
               throw new ServiceError(
-                '对话批准只能由项目 main 租约持有者落票 / 重放；当前会话不是有效租约持有者（租约已过期或被接管时先 alflow_claim_main 续租，或由宿主在工作台面板显式接管 main 后再落票 / 重放）。',
+                '对话批准只能由发版票的 owner 会话落票 / 重放；当前会话不是这张票的 owner（owner 失联时由用户在面板「改绑给当前会话」后再落票）。',
                 403,
-                'main_lease_required',
+                'ticket_owner_required',
               )
             }
             if (!approvalReplay && !request.userQuote?.trim()) {
@@ -5908,7 +5880,7 @@ export class WorkbenchService {
         } else {
           // 跨审批边界（源节点不是审批节点）：已有匹配当前 plan 的 approved approval → C3 幂等放行，不写第二条；
           // 否则必须走 C2（当前 main 租约持有者 + overrideReason + 逐字 userQuote）并在同一事务内写 release.approval。
-          // 普通 main override 不能绕过：缺批准 / 不是租约持有者 / 缺原话分别返回 release_approval_required / main_lease_required / user_quote_required。
+          // 普通 override 不能绕过：缺批准 / 不是发版票 owner / 缺原话分别返回 release_approval_required / ticket_owner_required / user_quote_required。
           if (!approvalReplay) {
             // 票上已有 approval 但与当前 plan 不匹配（planId / planHash 不同，或为 rejected）→ 不能当作已批准，
             // 也不能靠跨边界 C2 覆盖重批：必须回到发布审批节点重新取得用户批准（同 plan 的 approved 才是重放）。
@@ -5943,16 +5915,14 @@ export class WorkbenchService {
                 'release_approval_required',
               )
             }
-            // #86 S14：判定键是「不是工作台用户点击」，不是 actor==='main' —— 伪造 actor:'user' 且无
-            // releaseDecision 的调用同样必须过租约 + 原话。
+            // #142：判定键是「不是工作台用户点击」，不是 actor —— 伪造 actor:'user' 且无
+            // releaseDecision 的调用同样必须过「发版票 owner + 原话」。
             if (!(request.actor === 'user' && request.releaseDecision)) {
-              const lease = project?.mainLease
-              const leaseActive = !!lease && this.now() - lease.heartbeatAt < lease.ttlMs
-              if (!leaseActive || !request.actorSessionId || lease!.sessionId !== request.actorSessionId) {
+              if (!request.actorSessionId || !this.isTicketOwnerForActor(current, request.actorSessionId)) {
                 throw new ServiceError(
-                  '跨审批边界的对话批准只能由项目 main 租约持有者落票；当前会话不是有效租约持有者（租约已过期或被接管时先 alflow_claim_main 续租，或由宿主在工作台面板显式接管 main 后再落票）。',
+                  '跨审批边界的对话批准只能由发版票的 owner 会话落票；当前会话不是这张票的 owner（owner 失联时由用户在面板「改绑给当前会话」后再落票）。',
                   403,
-                  'main_lease_required',
+                  'ticket_owner_required',
                 )
               }
               if (!request.userQuote?.trim()) {
@@ -6169,19 +6139,14 @@ export class WorkbenchService {
               'release_approval_required',
             )
           }
-          // 需要落新批准的对话批准（main 代批）：落盘前复查租约仍由本会话持有。
+          // 需要落新批准的对话批准（owner 代批）：落盘前复查本会话仍是这张票的 owner（防预检后改绑 / TOCTOU）。
           const writingChatApproval = !!releaseApprovalToWrite && releaseApprovalToWrite.decidedBy === 'main'
-          // #86 S13 / S14：非工作台点击（含幂等重放）在落盘前再复查一次有效租约 ——
-          // 防预检后 force 接管 / 租约自然过期 / 计划被改写（TOCTOU）。
-          // 覆盖：离开 release-approval 门禁（含重放）与新建对话批准（C2）；下游非审批迁移沿用既有口径。
           if (!(request.actor === 'user' && request.releaseDecision) && (txSourceGate || writingChatApproval)) {
-            const txLease = state.projects.find((p) => p.id === current.projectId)?.mainLease
-            const txLeaseActive = !!txLease && this.now() - txLease.heartbeatAt < txLease.ttlMs
-            if (!txLeaseActive || !request.actorSessionId || txLease!.sessionId !== request.actorSessionId) {
+            if (!request.actorSessionId || !this.isTicketOwnerForActor(current, request.actorSessionId)) {
               throw new ServiceError(
-                '对话批准只能由项目 main 租约持有者落票 / 重放；落盘前复查发现租约已失效或被接管，请先 alflow_claim_main 续租或由当前租约持有者重新确认。',
+                '对话批准只能由发版票的 owner 会话落票 / 重放；落盘前复查发现 owner 已改绑，请由当前 owner 重新确认。',
                 403,
-                'main_lease_required',
+                'ticket_owner_required',
               )
             }
           }
@@ -6749,10 +6714,14 @@ export class WorkbenchService {
         'release_ticket_not_release_flow',
       )
     }
-    // M-S2：调用方必须是发版票所在项目的 main 会话，或绑定了该项目某张票的编排会话；不满足就整体拒绝，不写任何东西。
-    const origin = input.actorSessionId
-      ? this.callerOriginInState(state, releaseTicket.projectId, input.actorSessionId, 'release')
-      : undefined
+    // #142：调用方必须是发版票的 owner（含 sessionAliases 别名）；不满足就整体拒绝，不写任何东西。
+    if (input.actorSessionId) {
+      this.assertCallerIdentified(input.actorSessionId, 'release')
+      if (!this.isTicketOwnerForActor(releaseTicket, input.actorSessionId)) {
+        throw new ServiceError(TICKET_NOT_OWNER_MESSAGE, 403, TICKET_NOT_OWNER_CODE)
+      }
+    }
+    const origin = input.actorSessionId ? `票 #${releaseTicket.number} 的 owner 会话 ${shortSessionId(input.actorSessionId)}` : undefined
     // #72：发版票自身还没 done 就回写成员票（当前允许）——必须给出警告，不能悄悄写完。
     const warnings: string[] = []
     if (releaseTicket.status !== 'done') {
@@ -7443,7 +7412,6 @@ export class WorkbenchService {
           detail: envFailed
             ? `子任务全部完成，但父任务集成预览环境开通失败；修复环境后可 alflow_deploy_preview 立即重试，否则宿主每 ${PARENT_PREVIEW_RETRY_MINUTES} 分钟自动重试`
             : `子任务全部完成，但父任务集成预览部署失败；修复后可 alflow_deploy_preview 立即重试，否则 ${PARENT_PREVIEW_RETRY_MINUTES} 分钟后自动重试`,
-          reopenRead: true,
         })
         return nope('preview_failed', integration.ticket, target)
       }
@@ -8504,12 +8472,23 @@ export class WorkbenchService {
       /** 原发送设备；跨设备回复时保留来源。 */
       actorDeviceId?: string
       actorDeviceName?: string
+      /**
+       * #142 安全审查 B-1：回复来源。缺省 'user'（真实用户渠道，保持既有行为）。
+       * 'session' = 其它会话经 alflow_reply_ticket 发来的消息：不是用户本人指令，不清等待态、
+       * 不设 pendingMainReply、不标的已读；活动 actor='session' + actorSessionId。
+       */
+      source?: 'user' | 'session'
+      /** source='session' 时的发送方会话 id。 */
+      senderSessionId?: string
     },
     actor = 'user',
   ): Promise<Activity> {
     const body = String(input.text ?? '').trim().slice(0, 4000)
     if (!body) throw new ServiceError('回复不能为空。', 422, 'empty_reply')
     if (!input.sessionId) throw new ServiceError('回复需要一个目标会话。', 422, 'no_target_session')
+    const fromSession = input.source === 'session'
+    const senderSessionId = input.senderSessionId?.trim()
+    if (fromSession && !senderSessionId) throw new ServiceError('会话消息缺少发送方会话 id。', 422, 'sender_session_required')
     const where =
       input.target === 'node'
         ? `子代理（节点「${input.nodeId ?? '?'}」${input.round ? ` 第 ${input.round} 轮` : ''}）`
@@ -8528,15 +8507,28 @@ export class WorkbenchService {
       }
       const current = this.getTicket(state, ticketId)
       this.touchEnv(current)
-      current.waitReason = undefined
+      // #142 B-1：只有真实用户回复才清等待态 / 设 pendingMainReply；会话消息仅留痕，不冒充用户回答。
+      if (!fromSession) current.waitReason = undefined
+      // #142 R-8：真实用户回复直接收口改绑通知（不再依赖 recordUserReply 的 waiting 判定 / 节点变化 / 巡检）；
+      // 会话消息不是用户回复，不得关闭。
+      if (!fromSession) {
+        for (const e of state.inbox ?? []) {
+          if (e.ticketId === ticketId && e.messageType === 'user.owner_rebound' && isUserPendingMessage(e)) {
+            closeCanonicalMessage(e, 'user_replied', this.now())
+          }
+        }
+      }
       current.updatedAt = this.now()
       activity = this.pushActivity(state, {
         ticketId,
         type: 'reply',
-        actor,
+        actor: fromSession ? 'session' : actor,
+        ...(fromSession ? { actorSessionId: senderSessionId } : {}),
         actorDeviceId: input.actorDeviceId,
         actorDeviceName: input.actorDeviceName,
-        text: `回复 → ${where}（${how}）：${body}`,
+        text: fromSession
+          ? `会话消息（来自会话 ${shortSessionId(senderSessionId!)}）→ ${where}（${how}）：${body}`
+          : `回复 → ${where}（${how}）：${body}`,
         ...(input.nodeId ? { nodeId: input.nodeId } : {}),
         ...(input.round ? { round: input.round } : {}),
         ...(input.commandId ? { replyCommandId: input.commandId } : {}),
@@ -8544,14 +8536,15 @@ export class WorkbenchService {
       })
       // 只有投给 main 的回复才需要「等 main 的下一句话」；直投子代理时
       // 子代理的 turn/end 由它自己的轮次记录，不能挂到 pendingMainReply 上。
-      if (input.target === 'ticket') {
+      // #142 B-1：会话消息不是用户回复，不得设置 pendingMainReply。
+      if (!fromSession && input.target === 'ticket') {
         current.pendingMainReply = {
           sessionId: input.sessionId,
           askedAt: this.now(),
           ...(input.nodeId ? { nodeId: input.nodeId } : {}),
         }
       }
-      if (input.replyTo) {
+      if (!fromSession && input.replyTo) {
         const ev = state.inbox?.find((e) => e.id === input.replyTo)
         if (ev) ev.read = true
       }
@@ -8630,7 +8623,7 @@ export class WorkbenchService {
         if (e.messageType === 'user.question') {
           if (e.nodeId && e.nodeId !== nodeId) continue
           closeCanonicalMessage(e, 'question_answered', this.now())
-        } else if ((e.messageType === 'user.review' || e.messageType === 'user.confirm') && (!e.nodeId || e.nodeId === nodeId)) {
+        } else if ((e.messageType === 'user.review' || e.messageType === 'user.confirm' || e.messageType === 'user.owner_rebound') && (!e.nodeId || e.nodeId === nodeId)) {
           closeCanonicalMessage(e, 'user_replied', this.now())
         }
       }
@@ -8721,31 +8714,25 @@ export class WorkbenchService {
   }
 
   /**
-   * 记录编排会话 id（M4 用：dispatch 时调用）。
+   * 把当前会话绑定为一张票的 owner（建票即绑定 / claim_ticket / 面板改绑）。
    *
-   * R3-2：绑票必须校验「项目归属」与「原绑定」，冲突拒绝（不写任何东西）：
-   * - 会话已经是别的项目的 main / 绑在别的项目的票上 → claim_ticket_project_mismatch；
-   * - 票已经绑给了另一个编排会话 → ticket_already_bound（项目 main 例外：它是本项目的协调者）；
-   * - 同一会话已经绑定了同项目的另一张票（项目 main 可持有多张票）→ session_already_bound。
-   * 只有宿主（面板 session.bind 命令，用户显式改绑）传 hostAuthorized 才能越过原绑定冲突；
-   * 项目归属校验对宿主也生效。这样别的项目的编排会话不能靠 claim 任意一张票混进本项目的
-   * 「绑定了该项目某张票」归属分支。
+   * 规则（#142）：一张票只有一个 owner（ticket.sessionId，含 sessionAliases 别名）；
+   * 一个会话可以是多张票的 owner；任意会话都可以绑定**无主**票，已有 owner 的票只能由用户
+   * 在工作台面板显式改绑（hostAuthorized）。子代理会话（nodeSessions / nodeHistory）仍拒绝。
    * #55 R3-3：绑定前先按旧候选判定「无主」，无主票随绑定一起继承（关闭 no-main 决策、重排退避中的派发项）。
    */
   async bindSession(
     ticketId: string,
     sessionId: string,
-    options: { hostAuthorized?: boolean; now?: number; localDeviceId?: string } = {},
+    options: { hostAuthorized?: boolean; now?: number; localDeviceId?: string; source?: string } = {},
   ): Promise<Ticket & { inheritance: InheritanceResult }> {
     if (!sessionId) throw new ServiceError('sessionId 不能为空。')
-    // #23 R3-2：先做归属 / 原绑定校验（拒绝时不写任何东西）。必须早于 #55 的继承，
-    // 否则被拒的绑定会先把无主票继承走。
+    // 先做归属 / 原绑定校验（拒绝时不写任何东西）。必须早于 #55 的继承，否则被拒的绑定会先把无主票继承走。
     const { state: before } = await this.store.snapshot()
-    // #77 R1-4：项目自动化会话不能绑定为票的编排会话——必须在继承之前拒绝，否则继承会先把 sessionId 写过去。
     if (automationSessionFor(before, sessionId)) {
-      throw new ServiceError('这是项目自动化会话，不能登记为项目 main / 绑定到任务。', 422, 'automation_session')
+      throw new ServiceError('这是项目自动化会话，不能绑定为票的 owner。', 422, 'automation_session')
     }
-    if (this.getTicket(before, ticketId).sessionId !== sessionId) {
+    if (!this.isTicketOwnerForActor(this.getTicket(before, ticketId), sessionId)) {
       this.assertSessionBindable(before, this.getTicket(before, ticketId), sessionId, options)
     }
     // #55 R3-3：先继承再绑定：候选可达 / 尚未标孤儿 的票返回 inherited=[]，只绑定、不改派发项（AC-16）。
@@ -8757,268 +8744,110 @@ export class WorkbenchService {
     })
     let ticket!: Ticket
     await this.store.update((state) => {
-      // #77 R1-4：项目自动化会话不能绑定为票的编排会话（与 #69 同码同文案；合入后只保留一份）。
       if (automationSessionFor(state, sessionId)) {
-        throw new ServiceError('这是项目自动化会话，不能登记为项目 main / 绑定到任务。', 422, 'automation_session')
+        throw new ServiceError('这是项目自动化会话，不能绑定为票的 owner。', 422, 'automation_session')
       }
       const current = this.getTicket(state, ticketId)
-      if (current.sessionId === sessionId) {
+      if (this.isTicketOwnerForActor(current, sessionId)) {
+        // 同一对话的旧别名：幂等确认时只清理指向自身 / 重复的别名。
+        if (current.sessionId === sessionId && current.sessionAliases?.length) {
+          const aliases = current.sessionAliases.filter((id) => id !== sessionId)
+          if (aliases.length) current.sessionAliases = aliases
+          else delete current.sessionAliases
+        }
         ticket = current
         return
       }
       this.assertSessionBindable(state, current, sessionId, options)
       const previous = current.sessionId
       current.sessionId = sessionId
+      // 换 owner = 换对话：旧 owner 的别名不再代表 owner，清空；孤儿标记随绑定清除。
+      delete current.sessionAliases
+      delete current.orchestratorOrphaned
       current.updatedAt = this.now()
-      // #77 R2-3：只有宿主授权（工作台面板）替换已有绑定时留痕；自助 claim_ticket 的正常绑定不写。
-      if (options.hostAuthorized && previous) {
-        this.pushActivity(state, {
+      const source = options.source === 'ticket.rebind' || options.hostAuthorized ? '工作台面板' : 'claim_ticket'
+      this.pushActivity(state, {
+        ticketId: current.id,
+        type: 'owner_rebound',
+        actor: 'user',
+        text: previous
+          ? `票 owner 改绑：票 #${current.number} 的 owner 由 ${shortSessionId(previous)} 变更为 ${shortSessionId(sessionId)}（来源：${source}）`
+          : `票 owner 绑定：票 #${current.number} 的 owner 设为 ${shortSessionId(sessionId)}（来源：${source}）`,
+      })
+      if (previous && options.source === 'ticket.rebind') {
+        // #142 安全审查 R-8：原 owner 会话仍可只读与 reply_ticket 发消息；改绑通知写入票级「用户可见」收件箱
+        // （user.owner_rebound，recipient=user），不再落到 recipient=log 的进展留痕。
+        // 同票同一事实键：再次改绑时更新同一条通知（reopen），不累积多条待办。
+        // 仅面板「改绑给当前会话」命令（ticket.rebind）产生该通知；内部静默绑定 / 首次绑定不打扰用户。
+        appendMessageToState(state, {
+          messageType: 'user.owner_rebound',
+          factKey: `ticket:${current.id}:owner-rebound`,
           ticketId: current.id,
-          type: 'main',
-          actor: 'user',
-          text: `宿主改绑：票 #${current.number} 的编排会话由 ${shortSessionId(previous)} 变更为 ${shortSessionId(sessionId)}（来源：工作台面板）`,
-        })
+          ticketNumber: current.number,
+          projectId: current.projectId,
+          nodeId: current.status,
+          title: '票 owner 已改绑',
+          detail: `票 #${current.number}「${current.title}」的 owner 已由 ${shortSessionId(previous)} 改绑为 ${shortSessionId(sessionId)}（来源：${source}）。原 owner 会话现在只能读取与发消息（alflow_reply_ticket）。`,
+          actor: 'host',
+          producer: 'service:bindSession',
+          reopen: true,
+        }, this.now())
       }
       ticket = current
     })
     return { ...ticket, inheritance }
   }
 
-  /** #70：main 租约默认 TTL（24h）。 */
-  static readonly MAIN_LEASE_TTL_MS = 24 * 60 * 60 * 1000
-  /** 心跳写盘节流：同一个租约 60 秒内最多续期一次，避免每次工具调用都改项目文档。 */
-  static readonly MAIN_LEASE_HEARTBEAT_THROTTLE_MS = 60 * 1000
-
-  /** #70：把租约展开成对外视图（含剩余 TTL / 是否过期）。 */
-  describeMainLease(project: Project, now = this.now()): (MainLease & { expiresAt: number; remainingMs: number; expired: boolean }) | undefined {
-    const lease = project.mainLease
-    if (!lease) return undefined
-    const expiresAt = lease.heartbeatAt + lease.ttlMs
-    return { ...lease, expiresAt, remainingMs: Math.max(0, expiresAt - now), expired: now >= expiresAt }
+  /** 票归属：owner = sessionId / sessionAliases（无任何进程内兜底）。 */
+  private isTicketOwnerForActor(ticket: Pick<Ticket, 'sessionId' | 'sessionAliases' | 'projectId'> | undefined, sessionId: string | undefined): boolean {
+    return isTicketOwner(ticket, sessionId)
   }
 
-  private leaseIsActive(lease: MainLease | undefined, now: number): boolean {
-    return !!lease && now - lease.heartbeatAt < lease.ttlMs
-  }
-
-  /**
-   * #114：会话是不是某项目的 main 身份（含同一对话恢复后的旧会话 id）。
-   * mainSessionId / mainLease.sessionId 是当前规范身份；mainSessionAliases 只登记同一对话的旧 id。
-   * #114 审查 P2-3：有租约时按租约到期判定（与 guard 的 orchestratorSessionIds / createLiveMainSessionSet 同口径），
-   * 过期租约的持有者与别名都不再算 main；没有租约的旧数据回落 mainSessionId。
-   */
-  private isProjectMain(project: Project | undefined, sessionId: string | undefined, now = this.now()): boolean {
-    if (!project || !sessionId) return false
-    const lease = project.mainLease
-    if (lease) {
-      if (!this.leaseIsActive(lease, now)) return false
-      if (lease.sessionId === sessionId) return true
-      return (project.mainSessionAliases ?? []).includes(sessionId)
-    }
-    if (project.mainSessionId === sessionId) return true
-    return (project.mainSessionAliases ?? []).includes(sessionId)
-  }
-
-  private assertNotSubagentSession(state: Store, sessionId: string): void {
-    // 子代理会话（「打开会话」后主视图切到它）不能登记成项目 main：它是某个节点的一轮，不是编排会话。
-    const isChild = state.tickets.some((t) =>
-      [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
-    )
-    if (isChild) throw new ServiceError('这是节点子代理的会话，不能登记为项目 main。', 422, 'subagent_session')
-  }
-
-  /**
-   * #70 A：带 TTL 的 main 租约（与 #23 的宿主授权并存：本方法先校验 #23 的资格，再仲裁租约）。
-   * - 资格：已是该项目 main（mainSessionId 指向本会话，或本会话持有租约），或宿主显式授权（hostAuthorized）→ 可以 claim；
-   *   否则 403 main_session_unauthorized（#23 M-S1）。
-   * - 租约：无租约 / 已过期 / 持有者就是本会话 → 发放或续期；有效期内其他会话 → 409 main_lease_held（附 lease）；
-   *   force=true → 接管并写项目活动 main_lease_takeover + 通知旧持有会话（force 只对已过资格校验的调用方生效）。
-   * #55 R3-3：claim 成功后（含重复登记幂等）自动继承项目内无主票；失败路径不触发继承（跨设备守门用 localDeviceId）。
-   */
-  async claimMain(
-    projectId: string,
+  /** #142：面板改绑（用户显式确认的宿主命令）。不受 ticket_already_bound 限制，始终写 owner_rebound 活动。 */
+  async rebindTicket(
+    ticketId: string,
     sessionId: string,
-    options: {
-      force?: boolean
-      hostAuthorized?: boolean
-      deviceId?: string
-      deviceName?: string
-      ttlMs?: number
-      localDeviceId?: string
-      /** #114：本次调用方解析到的同一对话候选 id（header / 包装层残留的旧 id / rewind 父 id）。 */
-      aliases?: string[]
-      /** #86 S8：force 接管理由（≤500 字）。 */
-      reason?: string
-    } = {},
-  ): Promise<{ project: Project; lease: MainLease; tookOver: boolean; renewed: boolean; inheritance: InheritanceResult }> {
-    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
-    const now = this.now()
-    const deviceId = options.deviceId ?? (await this.resolveLocalDeviceId()) ?? 'local'
-    // #86 S11：设备名进活动 / 收件箱前折叠控制字符（换行 / bidi）并截断 ≤40 字。
-    const deviceName = crossDeviceDeviceName(options.deviceName ?? (await this.resolveDeviceName(deviceId))) || undefined
-    // #86 S8：force 接管理由（≤500 字，折叠控制字符）；只有真正接管（有效租约属于他人）时才写进租约。
-    let forceReason = crossDeviceText(typeof options.reason === 'string' ? options.reason.trim() : '', 500)
-    let out!: { project: Project; lease: MainLease; tookOver: boolean; renewed: boolean }
-    await this.store.update((state) => {
-      const current = state.projects.find((p) => p.id === projectId)
-      if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      // #114：调用方若报的是已登记的旧会话 id，收敛回当前规范 mainSessionId，不把 main 迁回旧 id。
-      if (sessionId !== current.mainSessionId && (current.mainSessionAliases ?? []).includes(sessionId) && current.mainSessionId) {
-        sessionId = current.mainSessionId
-      }
-      const aliasIds = Array.from(new Set(
-        (options.aliases ?? []).filter((id): id is string => !!id && id !== sessionId),
-      ))
-      this.assertNotSubagentSession(state, sessionId)
-      // #77 R1-4（合入 main 后保留）：项目自动化会话不能登记为 main（与 #69 同码同文案）。
-      if (automationSessionFor(state, sessionId)) {
-        throw new ServiceError('这是项目自动化会话，不能登记为项目 main / 绑定到任务。', 422, 'automation_session')
-      }
-      const lease = current.mainLease
-      const active = this.leaseIsActive(lease, now)
-      // #114：同一对话经宿主恢复 / rewind 后可能换 header.id。候选 id 与当前 main 身份有交集
-      // 就不是换 main，而是同一对话的身份对齐；不能按「另一个会话抢 main」处理。
-      const mainIdentityIds = [
-        current.mainSessionId,
-        lease?.sessionId,
-        ...(current.mainSessionAliases ?? []),
-      ].filter((id): id is string => !!id)
-      const sameConversation = aliasIds.some((id) => mainIdentityIds.includes(id))
-      // #23 M-S1（已合入 main，本票不改）：谁能当 main 仍由宿主显式登记 —— 只有已是该项目 main 的会话
-      // （mainSessionId 指向它，或它正持有租约）能确认/续租；宿主通道（hostAuthorized）可登记新 main。
-      // 非 main 会话一律 main_session_unauthorized，避免 alflow_claim_main 自封 main 的提权路径回归。
-      const registeredMain = current.mainSessionId === sessionId || lease?.sessionId === sessionId || sameConversation
-      if (!options.hostAuthorized && !registeredMain) {
-        throw new ServiceError(
-          '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记（换 main 同理），本工具只有已是 main 的会话可以确认/续租租约。',
-          403,
-          'main_session_unauthorized',
-        )
-      }
-      // #86 Q-1：有效租约的持有者判定含设备维度（同会话换设备也算另一持有者）。
-      const holderDiffers = active && (lease!.sessionId !== sessionId || lease!.deviceId !== deviceId)
-      // #114：同一对话恢复 / rewind 换 id 不是换 main；同设备按续期 / 身份对齐处理（换设备仍需 force + reason）。
-      const sameConversationSameDevice = sameConversation && lease!.deviceId === deviceId
-      if (holderDiffers && !options.force && !sameConversationSameDevice) {
-        const view = this.describeMainLease(current, now)!
-        throw new ServiceError(
-          `项目 main 租约由 ${crossDeviceDeviceName(lease!.deviceName) || lease!.deviceId}（会话 ${shortSessionId(lease!.sessionId)}）持有，` +
-            `剩余 ${Math.ceil(view.remainingMs / 1000)} 秒；租约过期或 force=true 才能接管。`,
-          409,
-          'main_lease_held',
-          { lease: view },
-        )
-      }
-      const tookOver = holderDiffers && options.force === true && !sameConversationSameDevice
-      const expiredTakeover = !active && !!lease && (lease.sessionId !== sessionId || lease.deviceId !== deviceId) && !sameConversation
-      const renewed = active && (!holderDiffers || sameConversationSameDevice)
-      // #86 S8：force 接管必须带非空理由（≤500）；缺失 → 422 claim_reason_required，不写活动 / 不换租约。
-      if (tookOver && !forceReason) {
-        // 宿主通道（面板 session.claimMain / setMainSession(hostAuthorized)）未带理由时写入固定可审计理由（D5 / S8）。
-        if (options.hostAuthorized) forceReason = 'host 面板显式换 main'
-        else throw new ServiceError('强制接管 main 租约必须提供接管理由（reason，≤500 字）。', 422, 'claim_reason_required')
-      }
-      const requestedTtl = options.ttlMs ?? lease?.ttlMs ?? WorkbenchService.MAIN_LEASE_TTL_MS
-      const next: MainLease = {
-        sessionId,
-        deviceId,
-        ...(deviceName ? { deviceName } : {}),
-        // #70 N6：force 接管 = 新的持有者，acquiredAt 刷新为接管时刻；只有同一会话续期才保留原值。
-        acquiredAt: renewed ? lease!.acquiredAt : now,
-        heartbeatAt: now,
-        // #86 S10：与同步服务端同口径夹取 ttlMs ∈ [60s, 7d]。
-        ttlMs: Math.min(Math.max(requestedTtl, 60_000), 7 * 24 * 60 * 60_000),
-        // #86 S8：只有真正 force 接管才写入理由；同主续期保留既有 forceReason（审计留痕）。
-        ...(tookOver ? { forceReason } : (renewed && lease?.forceReason ? { forceReason: lease.forceReason } : {})),
-      }
-      if (tookOver || expiredTakeover) {
-        const prev = lease!
-        const prevName = crossDeviceDeviceName(prev.deviceName) || prev.deviceId
-        this.pushActivity(state, {
-          projectId,
-          type: 'main_lease_takeover',
-          actor: 'main',
-          actorDeviceId: deviceId,
-          ...(deviceName ? { actorDeviceName: deviceName } : {}),
-          actorSessionId: sessionId,
-          text: tookOver
-            ? `main 租约强制接管：${prevName}（会话 ${shortSessionId(prev.sessionId)}）→ ${deviceName ?? deviceId}（会话 ${shortSessionId(sessionId)}）；` +
-              `reason=force:${withUntrustedNote(forceReason)}`
-            : `main 租约过期接管：${prevName}（会话 ${shortSessionId(prev.sessionId)}）→ ${deviceName ?? deviceId}（会话 ${shortSessionId(sessionId)}）；reason=expired`,
-        })
-        if (tookOver) {
-          this.pushInbox(state, {
-            type: 'agent_message',
-            projectId,
-            actor: 'host',
-            kind: 'info',
-            title: `main 租约已被 ${deviceName ?? deviceId.slice(0, 8)} 接管`.slice(0, 40),
-            detail:
-              `项目 main 租约已被 ${deviceName ?? deviceId}（会话 ${shortSessionId(sessionId)}）force 接管；` +
-              `原持有设备 ${prevName}（会话 ${shortSessionId(prev.sessionId)}）；` +
-              `理由：${withUntrustedNote(forceReason)}。如需继续指挥请重新 claim。`,
-          })
-        }
-      }
-      current.mainLease = next
-      // #77 R2-1 / R2-2（合入 main 后保留）：main 实际变更写项目级 main 活动；替换已有 main 发 main_changed 收件箱。
-      const previousMain = current.mainSessionId
-      const previousLeaseSession = lease?.sessionId
-      if (sameConversation) {
-        // #114：同一对话的新旧 id 对齐。迁移旧 id 上的票归属，保留旧 id 为别名（claim_main 幂等），
-        // 不写 main_changed 收件箱、不冒充换了 main。
-        const oldIds = new Set<string>([
-          ...(current.mainSessionAliases ?? []),
-          ...mainIdentityIds,
-          ...aliasIds,
-        ])
-        oldIds.delete(sessionId)
-        for (const ticket of state.tickets) {
-          if (ticket.projectId !== projectId) continue
-          if (ticket.sessionId && oldIds.has(ticket.sessionId)) ticket.sessionId = sessionId
-          if (ticket.creatorSessionId && oldIds.has(ticket.creatorSessionId)) ticket.creatorSessionId = sessionId
-        }
-        const merged = Array.from(oldIds).filter((id) => id !== sessionId).slice(-16)
-        if (merged.length) current.mainSessionAliases = merged
-        else delete current.mainSessionAliases
-        const alignedFrom = previousMain && previousMain !== sessionId
-          ? previousMain
-          : previousLeaseSession && previousLeaseSession !== sessionId
-            ? previousLeaseSession
-            : undefined
-        if (alignedFrom) {
-          this.pushActivity(state, {
-            projectId,
-            type: 'main',
-            actor: 'user',
-            text: `main 会话 id 已对齐（同一对话恢复）：${shortSessionId(alignedFrom)} → ${shortSessionId(sessionId)}`,
-          })
-        }
-      } else if (previousMain !== sessionId) {
-        this.recordMainSessionChange(state, current, previousMain, sessionId)
-        // 换 main = 换对话：旧对话的别名清掉，只保留本次解析到的同对话候选 id。
-        const nextAliases = aliasIds.slice(-16)
-        if (nextAliases.length) current.mainSessionAliases = nextAliases
-        else delete current.mainSessionAliases
-      } else if (aliasIds.length) {
-        // 同一 main 的幂等确认：保留已有别名并合并本次候选 id。
-        current.mainSessionAliases = Array.from(new Set([...(current.mainSessionAliases ?? []), ...aliasIds]))
-          .filter((id) => id !== sessionId)
-          .slice(-16)
-      }
-      // mainSessionId 保留为派生只读镜像（旧代码 / 旧数据仍读它）。
-      current.mainSessionId = sessionId
-      out = { project: current, lease: next, tookOver, renewed }
-    })
-    // #55 R3-3：claim 成功后自动继承项目内无主票（失败路径不触发）；跨设备守门用 localDeviceId。
-    const inheritance = await this.inheritOrchestration({
-      projectId,
-      sessionId,
+    options: { localDeviceId?: string } = {},
+  ): Promise<Ticket & { inheritance: InheritanceResult }> {
+    return this.bindSession(ticketId, sessionId, {
+      hostAuthorized: true,
+      source: 'ticket.rebind',
       ...(options.localDeviceId ? { localDeviceId: options.localDeviceId } : {}),
     })
-    return { ...out, inheritance }
   }
 
+  /**
+   * #142：会话恢复 / rewind 后的票 owner 身份对齐（工具层兜底与宿主 rewind 改写共用）。
+   * 只改「当前 owner 就是候选旧 id（aliases 之一）」的未归档票：把 sessionId 改写成新 id，
+   * 旧 id 与其它候选 id 记入 sessionAliases；写 owner_rebound 活动。幂等。
+   */
+  async alignOwnerIdentity(sessionId: string, aliases: string[] = []): Promise<{ changed: number; ticketIds: string[] }> {
+    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
+    const candidateOld = Array.from(new Set(aliases.filter((id): id is string => !!id && id !== sessionId)))
+    const changedIds: string[] = []
+    await this.store.update((state) => {
+      for (const ticket of state.tickets) {
+        if (ticket.archived) continue
+        if (!ticket.sessionId || !candidateOld.includes(ticket.sessionId)) continue
+        const old = ticket.sessionId
+        ticket.sessionId = sessionId
+        const merged = Array.from(new Set([...(ticket.sessionAliases ?? []), ...candidateOld, old]))
+          .filter((id) => id !== sessionId)
+          .slice(-16)
+        if (merged.length) ticket.sessionAliases = merged
+        else delete ticket.sessionAliases
+        ticket.updatedAt = this.now()
+        changedIds.push(ticket.id)
+        this.pushActivity(state, {
+          ticketId: ticket.id,
+          type: 'owner_rebound',
+          actor: 'user',
+          text: `票 owner 会话 id 已改写（会话恢复 / rewind）：票 #${ticket.number} 由 ${shortSessionId(old)} → ${shortSessionId(sessionId)}`,
+        })
+      }
+    })
+    return { changed: changedIds.length, ticketIds: changedIds }
+  }
 
   /**
    * #55 R3-3：claim 成功后的继承。projectId = 项目内全部非终态票；ticketId = 单票。
@@ -9210,7 +9039,7 @@ export class WorkbenchService {
             type: 'comment',
             from: ticket.status,
             actor: 'host',
-            text: `编排会话不可达：#${ticket.number}「${ticket.title}」标记为无主（原因：${reason === 'no_session' ? '没有编排会话' : `会话 ${mark.sessionId?.slice(0, 8) ?? '未知'} 已失联`}）；任意会话 alflow_claim_main 即可接管。`,
+            text: `编排会话不可达：#${ticket.number}「${ticket.title}」标记为无主（原因：${reason === 'no_session' ? '没有编排会话' : `会话 ${mark.sessionId?.slice(0, 8) ?? '未知'} 已失联`}）；由用户在面板「改绑给当前会话」显式确认后改绑（会话不能自助认领）。`,
           })
         } else if (ticket.orchestratorOrphaned) {
           // 终态 / 归档 / 不再需要编排会话的票也可以清标记：否则聚合计数会一直偏大。
@@ -9337,105 +9166,10 @@ export class WorkbenchService {
   }
 
   /**
-   * #114：宿主会话恢复 / rewind 后，仅对「同一段对话」把 main 身份从旧 id 对齐到新 id。
-   * 候选 id 必须与当前 main 身份（mainSessionId / mainLease.sessionId / mainSessionAliases）有交集，
-   * 否则 no-op —— 绝不把另一个会话换成 main。对齐时迁移本项目的票绑定与租约持有者 id，旧 id 留作别名。
-   */
-  async reconcileMainIdentity(
-    projectId: string,
-    sessionId: string,
-    aliases: string[] = [],
-  ): Promise<{ project: Project; changed: boolean }> {
-    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
-    const ids = Array.from(new Set([sessionId, ...aliases].filter((id): id is string => !!id)))
-    const snapshot = await this.store.snapshot()
-    const before = snapshot.state.projects.find((p) => p.id === projectId)
-    if (!before) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-    const known = new Set([
-      ...(before.mainSessionId ? [before.mainSessionId] : []),
-      ...(before.mainLease?.sessionId ? [before.mainLease.sessionId] : []),
-      ...(before.mainSessionAliases ?? []),
-    ])
-    if (!ids.some((id) => known.has(id))) return { project: before, changed: false }
-    const beforeAliases = Array.from(new Set([...(before.mainSessionAliases ?? []), ...ids]))
-      .filter((id) => id !== sessionId)
-    const beforeTicketMigration = snapshot.state.tickets.some((ticket) =>
-      ticket.projectId === projectId
-      && ((!!ticket.sessionId && ticket.sessionId !== sessionId && known.has(ticket.sessionId))
-        || (!!ticket.creatorSessionId && ticket.creatorSessionId !== sessionId && known.has(ticket.creatorSessionId))),
-    )
-    const sameAliases = (a: string[] | undefined, b: string[]) =>
-      JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...b].sort())
-    if (
-      before.mainSessionId === sessionId
-      && (!before.mainLease || before.mainLease.sessionId === sessionId)
-      && !beforeTicketMigration
-      && sameAliases(before.mainSessionAliases, beforeAliases.slice(-16))
-    ) {
-      return { project: before, changed: false }
-    }
-    let out!: { project: Project; changed: boolean }
-    await this.store.update((state) => {
-      const current = state.projects.find((p) => p.id === projectId)
-      if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      const knownNow = new Set([
-        ...(current.mainSessionId ? [current.mainSessionId] : []),
-        ...(current.mainLease?.sessionId ? [current.mainLease.sessionId] : []),
-        ...(current.mainSessionAliases ?? []),
-      ])
-      if (!ids.some((id) => knownNow.has(id))) {
-        out = { project: current, changed: false }
-        return
-      }
-      const oldMainRaw = current.mainSessionId ?? current.mainLease?.sessionId
-      const oldMain = oldMainRaw && oldMainRaw !== sessionId ? oldMainRaw : undefined
-      const oldIds = new Set<string>([
-        ...(current.mainSessionAliases ?? []),
-        ...knownNow,
-      ])
-      oldIds.delete(sessionId)
-      let migrated = false
-      for (const ticket of state.tickets) {
-        if (ticket.projectId !== projectId) continue
-        if (ticket.sessionId && oldIds.has(ticket.sessionId)) {
-          ticket.sessionId = sessionId
-          migrated = true
-        }
-        if (ticket.creatorSessionId && oldIds.has(ticket.creatorSessionId)) {
-          ticket.creatorSessionId = sessionId
-          migrated = true
-        }
-      }
-      const merged = Array.from(new Set([...oldIds, ...ids])).filter((id) => id !== sessionId).slice(-16)
-      const mainChanged = current.mainSessionId !== sessionId
-        || (!!current.mainLease && current.mainLease.sessionId !== sessionId)
-        || !sameAliases(current.mainSessionAliases, merged)
-      if (!mainChanged && !migrated) {
-        out = { project: current, changed: false }
-        return
-      }
-      current.mainSessionId = sessionId
-      if (current.mainLease) current.mainLease = { ...current.mainLease, sessionId }
-      if (merged.length) current.mainSessionAliases = merged
-      else delete current.mainSessionAliases
-      if (oldMain) {
-        this.pushActivity(state, {
-          projectId,
-          type: 'main',
-          actor: 'user',
-          text: `main 会话 id 已对齐（同一对话恢复）：${shortSessionId(oldMain)} → ${shortSessionId(sessionId)}`,
-        })
-      }
-      out = { project: current, changed: true }
-    })
-    return out
-  }
-
-  /**
-   * R3-2 / B2：绑票校验（bindSession 与面板 ticket.bindCreator 共用同一套）。
+   * 绑票校验（bindSession / rebindTicket / 面板 ticket.bindCreator 共用同一套）。
    * - 已记录在 nodeSessions / nodeHistory 的节点子代理会话 → subagent_session
-   * - 会话已属于别的项目（项目 main 或绑了别的项目的票，**含归档**）→ claim_ticket_project_mismatch
-   * - 非宿主显式授权、非本项目 main：票已绑别的会话 → ticket_already_bound；同项目已绑另一张票 → session_already_bound
+   * - 非宿主显式授权：票已有 owner（且不是本会话）→ ticket_already_bound（已有 owner 的票只能由用户面板改绑）
+   * - 任意会话可拥有多张票（同项目 / 跨项目均可）；「一张票只有一个 owner」由上面的原绑定校验保证。
    */
   private assertSessionBindable(
     state: Store,
@@ -9443,144 +9177,18 @@ export class WorkbenchService {
     sessionId: string,
     options: { hostAuthorized?: boolean } = {},
   ): void {
-    // 已记录在 nodeSessions / nodeHistory 的节点子代理会话不是编排会话。
     const isChild = state.tickets.some((t) =>
       [...Object.values(t.nodeSessions ?? {}), ...(t.nodeHistory ?? [])].some((r) => r.sessionId === sessionId),
     )
-    if (isChild) throw new ServiceError('这是节点子代理的会话，不能绑定为编排会话。', 422, 'subagent_session')
-
-    const project = state.projects.find((p) => p.id === current.projectId)
-    // B2（安全审查 r1）：占用判定不排除归档项目 / 归档票——只在归档项目里当过 main 或绑过票的会话
-    // 仍算有「原归属」，不能再到别的项目 claim 未绑定票（否则可借归档项目绕过跨项目归属校验）。
-    const mainOfOther = state.projects.find((p) => p.id !== current.projectId && this.isProjectMain(p, sessionId))
-    const boundElsewhere = state.tickets.find(
-      (t) => t.id !== current.id && t.projectId !== current.projectId && t.sessionId === sessionId,
-    )
-    if (mainOfOther || boundElsewhere) {
+    if (isChild) throw new ServiceError('这是节点子代理的会话，不能绑定为票的 owner。', 422, 'subagent_session')
+    if (options.hostAuthorized) return
+    if (current.sessionId && !current.orchestratorOrphaned) {
       throw new ServiceError(
-        '当前会话已经属于另一个项目（项目 main 或绑定了该项目的票），不能跨项目绑定本项目的票。',
-        403,
-        'claim_ticket_project_mismatch',
+        '这张票已经绑定了 owner，不能自助改绑；其它会话只读，想改请用 alflow_reply_ticket 发消息，或由用户在工作台面板「改绑给当前会话」。',
+        409,
+        'ticket_already_bound',
       )
     }
-    const isProjectMain = this.isProjectMain(project, sessionId)
-    if (!options.hostAuthorized && !isProjectMain) {
-      // 原绑定冲突：票已经绑给了另一个编排会话 → 不能自助抢占。
-      if (current.sessionId) {
-        throw new ServiceError(
-          '这张票已经绑定了另一个编排会话，不能自助改绑；由用户在工作台面板显式改绑。',
-          409,
-          'ticket_already_bound',
-        )
-      }
-      // 一个会话一个任务：非项目 main 的会话已经绑了同项目的另一张票。
-      // 低-1（代码审查 r4）：同项目占用同样不排除归档票——与跨项目判定（上面 boundElsewhere）口径一致。
-      const boundSameProject = state.tickets.find(
-        (t) => t.id !== current.id && t.projectId === current.projectId && t.sessionId === sessionId,
-      )
-      if (boundSameProject) {
-        throw new ServiceError(
-          `当前会话已经绑定了 #${boundSameProject.number}，一个会话只对应一张任务。`,
-          409,
-          'session_already_bound',
-        )
-      }
-    }
-  }
-
-  /**
-   * 把某个会话登记为项目的 main 会话（项目协调者）。
-   *
-   * M-S1（#23，已合入 main）：默认只接受「当前已经是这个项目的 main 会话」（幂等）；把新会话登记为 main
-   * 必须由宿主显式授权（options.hostAuthorized = true，仅面板 session.claimMain / 宿主命令）。
-   * 这样 store 里没有记录的派发中子代理 / 嵌套子代理无法用 alflow_claim_main 自封 main。
-   *
-   * #70 A：登记成功同时写 main 租约（mainSessionId 仍是旧代码 / 旧数据的读取入口）。宿主显式换 main
-   * （hostAuthorized 且不是当前 main）语义 = 显式接管：走 force，写 main_lease_takeover 活动并通知旧持有者。
-   */
-  async setMainSession(
-    projectId: string,
-    sessionId: string,
-    options: { hostAuthorized?: boolean; deviceId?: string; deviceName?: string; localDeviceId?: string; reason?: string } = {},
-  ): Promise<Project & { inheritance: InheritanceResult }> {
-    if (!sessionId) throw new ServiceError('sessionId 不能为空。')
-    const { state } = await this.store.snapshot()
-    const current = state.projects.find((p) => p.id === projectId)
-    if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-    this.assertNotSubagentSession(state, sessionId)
-    const alreadyMain = this.isProjectMain(current, sessionId)
-    if (!alreadyMain && !options.hostAuthorized) {
-      throw new ServiceError(
-        '当前会话不是该项目的 main 会话；项目 main 只能由宿主（工作台面板）显式登记。',
-        403,
-        'main_session_unauthorized',
-      )
-    }
-    const claimed = await this.claimMain(projectId, sessionId, {
-      hostAuthorized: true,
-      // 宿主显式换 main = 显式接管；已经是 main 的幂等确认默认不 force（租约若被他人持有 → main_lease_held）。
-      // #86 S8：宿主面板换 main 必须写入可审计理由；面板未带时用固定理由。
-      ...(!alreadyMain && options.hostAuthorized
-        ? { force: true, reason: (typeof options.reason === 'string' && options.reason.trim()) || 'host 面板显式换 main' }
-        : {}),
-      ...(options.deviceId ? { deviceId: options.deviceId } : {}),
-      ...(options.deviceName ? { deviceName: options.deviceName } : {}),
-      ...(options.localDeviceId ? { localDeviceId: options.localDeviceId } : {}),
-    })
-    return { ...claimed.project, inheritance: claimed.inheritance }
-  }
-
-  /** #70 A：租约持有者主动让出。非持有者 → main_lease_not_holder。 */
-  async releaseMain(projectId: string, sessionId: string): Promise<{ project: Project; released: boolean }> {
-    let out!: { project: Project; released: boolean }
-    await this.store.update((state) => {
-      const current = state.projects.find((p) => p.id === projectId)
-      if (!current) throw new ServiceError('项目不存在。', 404, 'project_not_found')
-      const lease = current.mainLease
-      if (!lease || lease.sessionId !== sessionId) {
-        throw new ServiceError('当前会话不是该项目 main 租约持有者，不能释放。', 409, 'main_lease_not_holder')
-      }
-      this.pushActivity(state, {
-        projectId,
-        type: 'main_lease_release',
-        actor: 'main',
-        actorDeviceId: lease.deviceId,
-        ...(lease.deviceName ? { actorDeviceName: lease.deviceName } : {}),
-        actorSessionId: sessionId,
-        text: `main 租约主动让出：${lease.deviceName ?? lease.deviceId}（会话 ${shortSessionId(sessionId)}）`,
-      })
-      delete current.mainLease
-      if (current.mainSessionId === sessionId) delete current.mainSessionId
-      delete current.mainSessionAliases
-      out = { project: current, released: true }
-    })
-    return out
-  }
-
-  /**
-   * #70 A：心跳续租。仅当本会话仍是有效租约持有者、且距上次心跳超过节流窗口时写盘。
-   * 宿主在 alflow 工具调用 / list_projects 时调用（无需定时器）。
-   */
-  async touchMainLease(sessionId: string): Promise<boolean> {
-    if (!sessionId) return false
-    const now = this.now()
-    const { state } = await this.store.snapshot()
-    const due = state.projects.some((project) => {
-      const lease = project.mainLease
-      if (!lease || lease.sessionId !== sessionId) return false
-      if (now - lease.heartbeatAt >= lease.ttlMs) return false
-      return now - lease.heartbeatAt >= WorkbenchService.MAIN_LEASE_HEARTBEAT_THROTTLE_MS
-    })
-    if (!due) return false
-    await this.store.update((next) => {
-      for (const project of next.projects) {
-        const lease = project.mainLease
-        if (!lease || lease.sessionId !== sessionId) continue
-        if (now - lease.heartbeatAt >= lease.ttlMs) continue
-        lease.heartbeatAt = now
-      }
-    })
-    return true
   }
 
   /** 编辑任务基本信息（不走状态机）。 */
@@ -13178,7 +12786,7 @@ export class WorkbenchService {
       this.getTicket(state, ticketId)
       for (const e of state.inbox ?? []) {
         if (e.ticketId !== ticketId) continue
-        if (e.messageType !== 'user.review' && e.messageType !== 'user.confirm') continue
+        if (e.messageType !== 'user.review' && e.messageType !== 'user.confirm' && e.messageType !== 'user.owner_rebound') continue
         if (closeCanonicalMessage(e, 'user_replied')) marked++
       }
     }, { shouldCommit: () => marked > 0 })
@@ -13745,13 +13353,12 @@ export class WorkbenchService {
 
   /**
    * M30：按调用会话解析收件箱事件的 actor / nodeId（PRD §5.5），解析不到记 'agent'。
-   * 顺序：该票编排会话 → 项目 main 会话 → 节点子代理会话 → 历史轮次 → 匿名。
+   * 顺序：该票 owner（含别名）→ 节点子代理会话 → 历史轮次 → 匿名。
    */
   private resolveInboxActor(state: Store, ticket: Ticket, sessionId?: string): { actor: string; nodeId?: string } {
     if (!sessionId) return { actor: 'agent' }
-    if (ticket.sessionId === sessionId) return { actor: 'main' }
-    // #114 审查 P2-2：项目 main 判定走统一口径（认同一对话的别名 / 租约持有者，且租约到期不算）。
-    if (this.isProjectMain(state.projects.find((p) => p.id === ticket.projectId), sessionId)) return { actor: 'main' }
+    // #142：票 owner（含同一对话恢复后的别名）写收件箱记 main 角色；其它节点子代理按节点记账。
+    if (this.isTicketOwnerForActor(ticket, sessionId)) return { actor: 'main' }
     for (const [nodeId, ref] of Object.entries(ticket.nodeSessions ?? {})) {
       if (ref.sessionId === sessionId) return { actor: ref.agentName, nodeId }
     }
@@ -13972,43 +13579,6 @@ export class WorkbenchService {
       }
     }
     return created
-  }
-
-  /**
-   * #77 R2-1 / R2-2：main 实际变更 → 1 条项目级活动（type main）；仅替换已有 main 时发项目级收件箱
-   * main_changed。同项目 30 分钟窗口内已有 main_changed（不论已读）→ 不新增，只把 detail 改为最新一次
-   * 变更并置回未读，createdAt 保持首次时间。按 type + projectId + 时间窗口找，不用 dedupeKey
-   * （非 user_action_required 的 dedupeKey 不在 sanitizeStore 白名单，重启即丢）。
-   */
-  private recordMainSessionChange(
-    state: Store,
-    project: Project,
-    previous: string | undefined,
-    next: string,
-  ): void {
-    const from = previous ? shortSessionId(previous) : '无'
-    const to = shortSessionId(next)
-    this.pushActivity(state, {
-      projectId: project.id,
-      type: 'main',
-      actor: 'user',
-      text: `项目「${project.name}」的 main 会话由 ${from} 变更为 ${to}（来源：工作台面板）`,
-    })
-    if (!previous) return
-    const now = this.now()
-    const detail = `项目「${project.name}」的 main 会话由 ${from} 变更为 ${to}。如果不是你的操作，请在面板里改回。`
-    state.inbox ??= []
-    const existing = [...state.inbox].reverse().find((event) =>
-      event.type === 'main_changed'
-      && event.projectId === project.id
-      && now - event.createdAt <= MAIN_CHANGED_DEDUPE_WINDOW_MS,
-    )
-    if (existing) {
-      existing.detail = detail
-      existing.read = false
-      return
-    }
-    this.pushInbox(state, { type: 'main_changed', projectId: project.id, actor: 'host', detail, createdAt: now })
   }
 
   /**
@@ -15441,6 +15011,17 @@ export class WorkbenchService {
     return out
   }
 
+  /** #142：合并 / 回滚 / 撤销要锁住的仓库路径（主仓库 + 关联仓库）。 */
+  private async mergeLockRepoPaths(ticketId: string): Promise<string[]> {
+    const { state } = await this.store.snapshot()
+    const ticket = state.tickets.find((t) => t.id === ticketId)
+    const project = state.projects.find((p) => p.id === ticket?.projectId)
+    return Array.from(new Set([
+      ...(project?.repoPath ? [project.repoPath] : []),
+      ...(project?.repositories ?? []).map((repo) => repo.repoPath).filter((path): path is string => !!path),
+    ]))
+  }
+
   /**
    * 合并前置检查（只读，不动工作区）；P1-7 逐仓库返回。
    * #30：子任务一律拒绝（subtask_merge_via_parent）；父任务另返回子任务清单 children[]（状态 / 分支 / 是否已并入 / 是否已在主干 /
@@ -15642,7 +15223,9 @@ export class WorkbenchService {
     ticketId: string,
     mode: 'no-ff' | 'squash' = 'no-ff',
     options: { force?: boolean; mainOverrideReason?: string } = {},
-  ): Promise<MergeResult & { ticket: Ticket; repositories: RepositoryMergeOutcome[]; allMerged: boolean; partial?: true; integration?: { merged: TicketIntegration['merged']; skipped: TicketIntegration['skipped'] } }> {
+  ): Promise<MergeResult & { ticket: Ticket; repositories: RepositoryMergeOutcome[]; allMerged: boolean; partial?: true; integration?: { merged: TicketIntegration['merged']; skipped: TicketIntegration['skipped'] } }> {    const lockTicketNumber = (await this.store.snapshot()).state.tickets.find((t) => t.id === ticketId)?.number
+    return this.withMergeLocks(await this.mergeLockRepoPaths(ticketId), { ticketId, ...(lockTicketNumber !== undefined ? { ticketNumber: lockTicketNumber } : {}) }, async () => {
+
     const mainOverrideReason = normalizeMainOverrideReason('main', options.mainOverrideReason)
     // #30 第一阶段：集成尚未包含的子任务分支（必须在 mergeCheck 之前，否则预演树会因父分支 HEAD 变化而不一致）。
     {
@@ -15772,10 +15355,14 @@ export class WorkbenchService {
         ? { integration: { merged: integration.merged, skipped: integration.skipped } }
         : {}),
     }
+    })
   }
 
   /** 回滚到该票最近一次合并的备份 ref。 */
   async mergeAbort(ticketId: string): Promise<{ ticket: Ticket; summary: string; preAbortBackupRef?: string }> {
+    const abortTicketNumber = (await this.store.snapshot()).state.tickets.find((t) => t.id === ticketId)?.number
+    return this.withMergeLocks(await this.mergeLockRepoPaths(ticketId), { ticketId, ...(abortTicketNumber !== undefined ? { ticketNumber: abortTicketNumber } : {}) }, async () => {
+
     let ticket!: Ticket
     let summary = ''
     let preAbortBackupRef: string | undefined
@@ -15799,6 +15386,7 @@ export class WorkbenchService {
       ticket = ctx.ticket
     })
     return { ticket, summary, ...(preAbortBackupRef ? { preAbortBackupRef } : {}) }
+    })
   }
 
   /**
@@ -16046,16 +15634,17 @@ export class WorkbenchService {
           text: `执行模式：${MODE_LABEL[input.execMode]}${objective ? `；目标：${objective}` : ''}`,
         })
       }
-      // PTC 下工具拿不到 exec.agent，编排会话默认就是项目的 main 会话。
-      const project0 = state.projects.find((p) => p.id === current.projectId)
-      // 中-1（代码审查 r6）：orchestratorSessionId 是调用方传入的候选，不是事实。只有它属于本票项目
-      // （项目 main，或绑本项目未归档票的编排会话）才接受；否则丢弃，回落既有绑定 / 项目 main。
-      // 别的项目 main / 绑票会话（含归档项目）不能用 dispatch 改写 ticket.sessionId。
-      const orchestratorSessionId = input.orchestratorSessionId
-        && this.callerBelongsToProjectInState(state, current.projectId, input.orchestratorSessionId)
+      // #142：票 owner 是唯一事实，dispatch 不改绑 owner。只有当前票还没有 owner（孤儿票）时，
+      // 才接受调用方传入的、属于本项目的候选会话作为 owner。
+      const orchestratorSessionId = !current.sessionId
+        && input.orchestratorSessionId
+        && (() => {
+          const binding = this.sessionRoundBindingInState(state, input.orchestratorSessionId)
+          return !binding
+        })()
         ? input.orchestratorSessionId
         : undefined
-      current.sessionId = orchestratorSessionId || current.sessionId || project0?.mainSessionId
+      if (orchestratorSessionId) current.sessionId = orchestratorSessionId
       current.nodeSessions ??= {}
       current.waitReason = undefined
       // main 已派发目标节点：清掉“等待派发”标记，任务回到运行中。
@@ -16094,7 +15683,7 @@ export class WorkbenchService {
       current.executionState = 'running'
       current.updatedAt = this.now()
 
-      const project = project0
+      const project = state.projects.find((p) => p.id === current.projectId)
       const upstream = Object.entries(current.nodeSessions)
         .filter(([id, ref]) => id !== input.nodeId && ref.finishedAt && ref.sessionId && !ref.supersededAt)
         .map(([id, ref]) => ({ nodeId: id, summary: ref.summary ?? '' }))
@@ -16493,22 +16082,18 @@ export class WorkbenchService {
   }
 
   /**
-   * 正向归属判定（同步、不抛错）：调用方是该项目的 main 会话（含同一对话旧 id），
-   * 或绑定了该项目某张未归档票的编排会话，或 #114 创建过该项目未归档票的会话（creatorSessionId）。
-   * 与 callerOriginInState 同口径；供 store.update 内「写 ticket.sessionId 前」的归属校验复用
-   * （createTicket / dispatch / autoAdvanceAfterReleaseDeploy）。
+   * 正向归属判定（同步、不抛错）：调用方是该项目某张未归档票的 owner（sessionId / sessionAliases），
+   * 或创建过该项目未归档票的会话（creatorSessionId，仅项目级入口兜底）。
    */
   private callerBelongsToProjectInState(state: Store, projectId: string, actorSessionId: string | undefined): boolean {
     if (!actorSessionId) return false
-    if (this.isProjectMain(state.projects.find((p) => p.id === projectId), actorSessionId)) return true
     return state.tickets.some((t) =>
       !t.archived
       && t.projectId === projectId
-      && (t.sessionId === actorSessionId || t.creatorSessionId === actorSessionId),
+      && this.isTicketOwnerForActor(t, actorSessionId),
     )
   }
 
-  /**
   /**
    * #78（安全审查 H1）：secrets 五件套的调用方前置校验——传了 actorSessionId 才校验（空字符串按未识别拒）；
    * undefined 是宿主可信路径（面板 RPC / handoff 内部调用），保持原行为。异步部分：身份 + 轮次是否仍有效。
@@ -16520,9 +16105,8 @@ export class WorkbenchService {
   }
 
   /**
-   * #78（安全审查 H1）：secrets 的项目归属判定（在 store.update 事务内或已取快照内使用）。
-   * 复用 #18 / #23 的 callerOriginInState 口径（目标项目 main 或绑定目标项目未归档票的编排会话）；
-   * 归档项目 / 归档票只在 secrets 路径排除，不改共享 helper 的既有行为。
+   * #78 / #142：secrets 的项目归属判定——调用方必须是目标项目某张未归档票的 owner（项目级配置
+   * 不再依赖某个会话的 main 身份；面板 / 宿主用户确认路径由宿主层校验）。归档项目 / 归档票排除。
    */
   private assertSecretCallerInState(state: Store, projectId: string, actorSessionId: string): string {
     const project = state.projects.find((p) => p.id === projectId)
@@ -16532,12 +16116,9 @@ export class WorkbenchService {
   }
 
   /**
-   * 调用方归属（M-S2，同步版，在 store.update 内使用）：认三类会话——
-   * ① 目标项目的 main 会话（含同一对话旧 id）；② 绑定了目标项目某张票的编排会话（ticket.sessionId）；
-   * ③ #114：创建过目标项目未归档票的会话（ticket.creatorSessionId）——main 被面板换掉后仍能继续
-   * 建票 / 写回，避免「越建不了票越没有绑票兜底」的死锁；跨项目占用仍由 create_ticket 拒绝。
-   * secrets（#78）与 #105 目标票级工具仅认 ① ②，不因 creator 放宽；creator 只用于建票 / 模板编辑等
-   * 项目级入口（#114 的「main 被换掉后仍能继续建票」死锁修复，不扩大为操作任意既有票的权限）。
+   * 调用方归属（同步版，在 store.update 内使用）：认两类会话——
+   * ① 目标项目某张未归档票的 owner（ticket.sessionId / sessionAliases）；
+   * ② 创建过目标项目未归档票的会话（ticket.creatorSessionId，仅项目级入口，不含 ticket / secret scope）。
    * 返回活动里用的来源说明；不满足抛 403，调用方在事务里抛错 = 不写任何东西。
    */
   private callerOriginInState(
@@ -16545,41 +16126,21 @@ export class WorkbenchService {
     projectId: string,
     actorSessionId: string,
     scope: CallerScope,
-    options: { allowCreator?: boolean } = {},
   ): string {
-    const project = state.projects.find((p) => p.id === projectId)
-    if (this.isProjectMain(project, actorSessionId)) return `项目 main 会话 ${shortSessionId(actorSessionId)}`
-    const bound = state.tickets.find((t) => !t.archived && t.projectId === projectId && t.sessionId === actorSessionId)
-    if (bound) return `绑定在 #${bound.number} 的会话 ${shortSessionId(actorSessionId)}`
-    // #78 × #114：secrets 只认项目 main / 绑定本项目未归档票的编排会话，不因 creatorSessionId 放宽。
-    // #105 × #114：目标票级主工具同样只认 ① ②（换 main 后旧 main 不再能操作既有票），
-    // creator 兜底保留给建票 / 模板编辑等项目级入口。
-    const created = scope === 'secret' || options.allowCreator === false ? undefined : state.tickets.find(
-      (t) => !t.archived && t.projectId === projectId && t.creatorSessionId === actorSessionId,
-    )
-    if (created) return `创建 #${created.number} 的会话 ${shortSessionId(actorSessionId)}`
+    const bound = state.tickets.find((t) => !t.archived && t.projectId === projectId && this.isTicketOwnerForActor(t, actorSessionId))
+    if (bound) return `票 #${bound.number} 的 owner 会话 ${shortSessionId(actorSessionId)}`
     throw new ServiceError(CALLER_MISMATCH_MESSAGE, 403, CALLER_CODES[scope].mismatch)
   }
 
-  /** 模板导入是全局资产、没有目标项目：调用方至少得是某个项目的 main、某张票的编排会话或该票创建者。 */
+  /** 模板导入是全局资产、没有目标项目：调用方至少得是某张未归档票的 owner 或创建者。 */
   private orchestratorOriginInState(state: Store, actorSessionId: string): string {
-    // N3-9：归档项目不再算「某个项目的 main」——归档项目的 main 不能导入 / 覆盖全局模板。
-    // 绑票分支也必须排除归档项目（否则归档项目的 main 还能借该项目的票通过）。
-    const project = state.projects.find((p) => !p.archived && this.isProjectMain(p, actorSessionId))
-    if (project) return `项目「${foldAuditText(project.name)}」main 会话 ${shortSessionId(actorSessionId)}`
     const bound = state.tickets.find((t) => {
-      if (t.archived || t.sessionId !== actorSessionId) return false
+      if (t.archived || !this.isTicketOwnerForActor(t, actorSessionId)) return false
       const owner = state.projects.find((p) => p.id === t.projectId)
       return !owner?.archived
     })
-    if (bound) return `绑定在 #${bound.number} 的会话 ${shortSessionId(actorSessionId)}`
-    const created = state.tickets.find((t) => {
-      if (t.archived || t.creatorSessionId !== actorSessionId) return false
-      const owner = state.projects.find((p) => p.id === t.projectId)
-      return !owner?.archived
-    })
-    if (created) return `创建 #${created.number} 的会话 ${shortSessionId(actorSessionId)}`
-    throw new ServiceError('只有项目的 main 会话或绑定了任务的编排会话可以导入流程模板。', 403, IMPORT_CALLER_CODES.mismatch)
+    if (bound) return `票 #${bound.number} 的 owner 会话 ${shortSessionId(actorSessionId)}`
+    throw new ServiceError('只有绑定了任务的 owner 会话可以导入流程模板。', 403, IMPORT_CALLER_CODES.mismatch)
   }
 
   /**
@@ -16592,7 +16153,7 @@ export class WorkbenchService {
     throw new ServiceError(CALLER_UNIDENTIFIED_MESSAGE, 403, code)
   }
 
-  /** 工具层只读入口用（alflow_list_automations）：按项目校验调用方，返回来源说明。 */
+  /** 工具层项目级入口（alflow_list_automations / 项目配置等）：按项目校验调用方是该项目某张票的 owner。 */
   async assertProjectCaller(projectId: string, actorSessionId: string | undefined, scope: CallerScope): Promise<string> {
     this.assertCallerIdentified(actorSessionId, scope)
     await this.assertActorRoundActive(actorSessionId)
@@ -16602,14 +16163,13 @@ export class WorkbenchService {
   }
 
   /**
-   * #105 H2（安全审查）：票级主工具的统一归属校验（只读，不写任何东西）。
+   * #142：票级写工具的统一归属校验（只读，不写任何东西）。
    *
-   * 调用方必须属于票所属项目：该项目 main，或绑定了该项目某张未归档票的编排会话。
+   * 调用方必须是该票的 owner（ticket.sessionId 或 sessionAliases 别名）。
    * 解析不出调用会话 → ticket_caller_unidentified；票不存在 → ticket_not_found；
-   * 不属于该项目 → ticket_caller_project_mismatch。
+   * 不是 owner → ticket_not_owner（其它会话对票只读，可调用 alflow_reply_ticket 发消息）。
    *
-   * 唯一豁免是合并三件套的「本票合并节点未取代子会话」（与既有 merge node 工具集同口径）：
-   * 只认绑定在本票、节点是合并节点、轮次未被取代的子会话，跨项目子会话不能借用。
+   * 豁免：合并三件套的「本票合并节点未取代子会话」与节点子会话（allowProjectNode，交各入口按节点 / 轮次再校验）。
    */
   async assertTicketProjectCaller(
     ticketId: string,
@@ -16628,8 +16188,6 @@ export class WorkbenchService {
         if (isMergeStep(step)) return { ticket, origin: `合并节点子会话 ${shortSessionId(actorSessionId!)}` }
       }
     }
-    // #106 × #105：同项目、未归档票上的节点子会话（发版节点 / 任意节点工具）放行到各入口自己的节点 / 轮次校验；
-    // 跨项目节点仍走 callerOriginInState 拒绝（ticket_caller_project_mismatch）。被取代轮次由入口的 round_superseded 判定。
     if (options.allowProjectNode) {
       const binding = this.sessionRoundBindingInState(state, actorSessionId)
       if (binding) {
@@ -16639,41 +16197,34 @@ export class WorkbenchService {
         }
       }
     }
-    return {
-      ticket,
-      origin: this.callerOriginInState(state, ticket.projectId, actorSessionId!, 'ticket', { allowCreator: false }),
+    if (this.isTicketOwnerForActor(ticket, actorSessionId)) {
+      return { ticket, origin: `票 #${ticket.number} 的 owner 会话 ${shortSessionId(actorSessionId!)}` }
     }
+    throw new ServiceError(TICKET_NOT_OWNER_MESSAGE, 403, TICKET_NOT_OWNER_CODE)
+  }
+
+  /** 票级只读 / 建票类入口（任意已识别会话可调用）：只校验票存在，不要求 owner。 */
+  async readTicketCaller(ticketId: string, actorSessionId: string | undefined, scope: CallerScope = 'ticket'): Promise<Ticket> {
+    this.assertCallerIdentified(actorSessionId, scope)
+    const { state } = await this.store.snapshot()
+    return this.getTicket(state, ticketId)
   }
 
   /**
-   * #105 H2：结果回写 / worktree 提交入口的分类判定（保留既有 record_* / commit_* 身份码）。
-   *
-   * - 'target'：调用方属于票所属项目（项目 main、绑定该项目未归档票，或绑定该项目的节点子会话）；
-   * - 'other-project'：调用方属于别的项目，或绑在目标项目已归档票上 —— 应按
-   *   ticket_caller_project_mismatch 拒绝，不能落到旧的 record_actor_unbound 留证写入；
-   * - 'unrelated'：未绑定、非 main 的会话 —— 保持既有 record_actor_unbound /
-   *   record_ticket_mismatch / commit_* 语义，由调用方既有逻辑处理。
+   * 结果回写 / worktree 提交入口的分类判定（保留既有 record_* / commit_* 身份码）。
+   * - 'target'：调用方是这张票的 owner（含别名），或绑定在票所属项目的节点子会话；
+   * - 'other-project'：调用方绑在别的项目的节点轮次上，或只拥有别的项目的票；
+   * - 'unrelated'：未绑定、也不拥有票的会话。
    */
   async ticketCallerAssociation(ticketId: string, actorSessionId: string): Promise<'target' | 'other-project' | 'unrelated'> {
     const { state } = await this.store.snapshot()
     const ticket = state.tickets.find((t) => t.id === ticketId)
     if (!ticket) return 'unrelated'
-    const projectId = ticket.projectId
-    if (state.projects.find((p) => p.id === projectId)?.mainSessionId === actorSessionId) return 'target'
-    if (state.tickets.some((t) => !t.archived && t.projectId === projectId && t.sessionId === actorSessionId)) return 'target'
+    // #142：写权限只认这张票的 owner（含 sessionAliases）或绑定在本票节点的子会话，不再按项目 main /
+    // 「属于该项目某张票」放行。非 owner 一律 unrelated（由各写入口返回 ticket_not_owner）。
+    if (this.isTicketOwnerForActor(ticket, actorSessionId)) return 'target'
     const binding = this.sessionRoundBindingInState(state, actorSessionId)
-    if (binding) {
-      const boundTicket = state.tickets.find((t) => t.id === binding.ticketId)
-      if (boundTicket) return boundTicket.projectId === projectId ? 'target' : 'other-project'
-    }
-    if (state.projects.some((p) => p.mainSessionId === actorSessionId)) return 'other-project'
-    if (state.tickets.some((t) => t.projectId !== projectId && t.sessionId === actorSessionId)) return 'other-project'
-    // 绑在目标项目已归档票上的会话：不再属于该项目（AC-8），按跨项目口径拒绝。
-    if (state.tickets.some((t) => t.archived && t.projectId === projectId && t.sessionId === actorSessionId)) return 'other-project'
-    // #105 B1（安全审查 r1）：state 不认、但内存编排集合仍认（换 main 后 resync 前的窗口），
-    // 或曾经是项目 main、现已让出 / 被替换的会话 → 按跨项目拒绝，不能落到后续 isOrchestratorCaller 的 main 分支。
-    if (this.liveOrchestratorSessions?.has(actorSessionId)) return 'other-project'
-    if (this.liveOrchestratorSessions?.wasMain?.(actorSessionId)) return 'other-project'
+    if (binding && binding.ticketId === ticket.id) return 'target'
     return 'unrelated'
   }
 
@@ -17684,7 +17235,9 @@ export class WorkbenchService {
     }
     this.recoveryInFlight.add(ticketId)
     try {
-      return await this.revertMergedCommitUnlocked(ticketId, reason, actor)
+      const ticketNumber = (await this.store.snapshot()).state.tickets.find((t) => t.id === ticketId)?.number
+      return await this.withMergeLocks(await this.mergeLockRepoPaths(ticketId), { ticketId, ...(ticketNumber !== undefined ? { ticketNumber } : {}) }, () =>
+        this.revertMergedCommitUnlocked(ticketId, reason, actor))
     } finally {
       this.recoveryInFlight.delete(ticketId)
     }
@@ -18076,8 +17629,7 @@ export class WorkbenchService {
             state.tickets
               .filter(
                 (t) =>
-                  t.sessionId === parentSessionId ||
-                  this.isProjectMain(state.projects.find((p) => p.id === t.projectId), parentSessionId),
+                  this.isTicketOwnerForActor(t, parentSessionId),
               )
               .map((t) => t.id),
           )
@@ -18225,8 +17777,7 @@ export class WorkbenchService {
             state.tickets
               .filter(
                 (t) =>
-                  t.sessionId === input.parentSessionId ||
-                  this.isProjectMain(state.projects.find((p) => p.id === t.projectId), input.parentSessionId),
+                  this.isTicketOwnerForActor(t, input.parentSessionId),
               )
               .map((t) => t.id),
           )
@@ -18297,7 +17848,7 @@ export class WorkbenchService {
     ticketId: string,
     nodeId: string,
     agentName?: string,
-    options: { round?: number; reason?: string; detail?: string; reopenRead?: boolean } = {},
+    options: { round?: number; reason?: string; detail?: string; title?: string } = {},
   ): Promise<InboxEvent | undefined> {
     let created: InboxEvent | undefined
     await this.store.update((state) => {
@@ -18316,8 +17867,9 @@ export class WorkbenchService {
         projectId: t.projectId,
         nodeId,
         ...(round !== undefined ? { round } : {}),
-        title: '子代理结果缺失，需要处理',
+        title: [...(options.title?.trim() || '子代理结果缺失，需要处理')].slice(0, 80).join(''),
         actor: 'host',
+        reason,
         detail:
           options.detail?.trim() ||
           `子代理「${agentName ?? nodeId}」已结束但没有可解析的 ALFLOW_RESULT，编排会话也未回写；请在编排会话调用 alflow_record_result，或在任务详情里手动处理。`,
@@ -18328,6 +17880,29 @@ export class WorkbenchService {
       void existing
     })
     return created
+  }
+
+  /**
+   * #136：接手环境就绪后关闭 handoff 环境未就绪这条 main.result_missing 事实。
+   * 只收口 recipient=main 的 pending 记录：新记录用 reason 精确匹配，旧记录（#130 只把原因编进
+   * factKey）按后缀兼容。关闭即离开 main 队列（listMainQueue 只返回 pending），并标已读。
+   * 返回真正关闭的条数。未就绪的重检由 notifyResultMissing(reopen) 负责重开。
+   */
+  async resolveHandoffEnvironmentBlocker(ticketId: string): Promise<number> {
+    let resolved = 0
+    await this.store.update((state) => {
+      const now = this.now()
+      for (const e of state.inbox ?? []) {
+        if (e.ticketId !== ticketId) continue
+        if (e.messageType !== 'main.result_missing' || (e.status ?? 'pending') !== 'pending') continue
+        if (!isHandoffEnvironmentBlocker(e)) continue
+        if (closeCanonicalMessage(e, 'handoff_environment_ready', now)) {
+          e.read = true
+          resolved += 1
+        }
+      }
+    })
+    return resolved
   }
 
   activitiesOf(state: Store, ticketId: string): Activity[] {

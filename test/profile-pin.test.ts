@@ -325,6 +325,96 @@ describe('createProfileSync', () => {
     expect(result.ok).toBe(false)
     expect(result.error).toContain('非预期状态')
   })
+
+  it('generation profile：installGeneration 调 pluginManager.installBundle（replace=true），不走 change/runPnpm', async () => {
+    const profileDir = await temp()
+    const calls: Array<{ spec: string; options: unknown }> = []
+    const raw = {
+      async installBundle(spec: string, options?: unknown) {
+        calls.push({ spec, options })
+        return { application: 'restart-required', bundle: 'dsh-workbench-alflow', version: '1.1.0' }
+      },
+      async change() {
+        throw new Error('generation 安装不应调用 change')
+      },
+      async runPnpm() {
+        throw new Error('generation 安装不应调用 runPnpm')
+      },
+    }
+    const profilePin = createProfileSync({
+      profileDir,
+      getPluginManager: () => raw as unknown as ProfilePluginManagerLike,
+    })
+    const result = await profilePin.installGeneration!({
+      packageName: 'dsh-workbench-alflow',
+      version: '1.1.0',
+      tgzPath: '/tmp/dsh-workbench-alflow-1.1.0.tgz',
+      profileDir,
+    })
+    expect(result).toEqual({ ok: true })
+    expect(calls).toEqual([{
+      spec: 'file:/tmp/dsh-workbench-alflow-1.1.0.tgz',
+      options: { expectedName: 'dsh-workbench-alflow', expectedVersion: '1.1.0', replace: true },
+    }])
+  })
+
+  it('generation profile：缺少 installBundle 时明确失败，不回退 pnpm add', async () => {
+    const profileDir = await temp()
+    let runPnpmCalls = 0
+    const profilePin = createProfileSync({
+      profileDir,
+      getPluginManager: () => ({
+        async change() {
+          return { application: 'applied' }
+        },
+        async runPnpm() {
+          runPnpmCalls += 1
+          return { exitCode: 0 }
+        },
+      }) as unknown as ProfilePluginManagerLike,
+    })
+    const result = await profilePin.installGeneration!({
+      packageName: 'dsh-workbench-alflow',
+      version: '1.1.0',
+      tgzPath: '/tmp/dsh-workbench-alflow-1.1.0.tgz',
+      profileDir,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('installBundle')
+    expect(runPnpmCalls).toBe(0)
+  })
+
+  it('generation profile：installBundle 返回 failed/cancelled 或版本不匹配时拒绝成功', async () => {
+    const profileDir = await temp()
+    let outcome: { application: string; bundle?: string; version?: string } = {
+      application: 'failed',
+    }
+    const profilePin = createProfileSync({
+      profileDir,
+      getPluginManager: () => ({
+        async installBundle() {
+          return outcome
+        },
+      }) as unknown as ProfilePluginManagerLike,
+    })
+    const input = {
+      packageName: 'dsh-workbench-alflow',
+      version: '1.1.0',
+      tgzPath: '/tmp/dsh-workbench-alflow-1.1.0.tgz',
+      profileDir,
+    }
+    const failed = await profilePin.installGeneration!(input)
+    expect(failed.ok).toBe(false)
+    expect(failed.error).toContain('failed')
+    outcome = { application: 'restart-required', bundle: 'other-package', version: '1.1.0' }
+    const wrongBundle = await profilePin.installGeneration!(input)
+    expect(wrongBundle.ok).toBe(false)
+    expect(wrongBundle.error).toContain('包不匹配')
+    outcome = { application: 'restart-required', bundle: 'dsh-workbench-alflow', version: '9.9.9' }
+    const wrongVersion = await profilePin.installGeneration!(input)
+    expect(wrongVersion.ok).toBe(false)
+    expect(wrongVersion.error).toContain('版本不匹配')
+  })
 })
 
 describe('sanitizePnpmOutput', () => {

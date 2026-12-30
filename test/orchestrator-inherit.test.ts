@@ -113,7 +113,7 @@ function makeWorker(options: {
 const orphanDedupeKey = () => `orchestrator-orphan:${projectId}`
 
 describe('#55 R3 无主票继承', () => {
-  it('AC-11 claim_main 继承 3 张无主票：2 张的 dispatch 下个周期被派发（父会话 = 新会话），autoDispatch=false 只改 sessionId；各有继承活动；聚合收件箱置已读', async () => {
+  it('AC-11 claim_ticket 逐票继承 3 张无主票：2 张的 dispatch 下个周期被派发（父会话 = 新会话），autoDispatch=false 只改 sessionId；各有继承活动；聚合收件箱置已读', async () => {
     const a = await service.createTicket({ projectId, title: '孤儿 A', creatorSessionId: 'old-main' })
     const b = await service.createTicket({ projectId, title: '孤儿 B', creatorSessionId: 'old-main' })
     const c = await service.createTicket({ projectId, title: '孤儿 C（不自动派发）', creatorSessionId: 'old-main', autoDispatch: false })
@@ -127,10 +127,16 @@ describe('#55 R3 无主票继承', () => {
     expect(aggregatedBefore[0]!.read).toBe(false)
     expect(aggregatedBefore[0]!.detail).toContain('3 张票等待接管')
 
-    const claimed = await service.setMainSession(projectId, 'new-main', { hostAuthorized: true })
-    expect(claimed.inheritance.inherited.map((entry) => entry.number).sort()).toEqual([a.number, b.number, c.number].sort())
-    expect(claimed.inheritance.inherited.filter((entry) => entry.requeued.length === 1)).toHaveLength(2)
-    expect(claimed.inheritance.inherited.find((entry) => entry.number === c.number)!.requeued).toEqual([])
+    // #142：没有项目级 main；一张票一个 owner，claim_ticket 只继承被绑定的那张孤儿票（逐票显式绑定）。
+    const claimedA = await service.bindSession(a.id, 'new-main', { hostAuthorized: true })
+    const claimedB = await service.bindSession(b.id, 'new-main', { hostAuthorized: true })
+    const claimedC = await service.bindSession(c.id, 'new-main', { hostAuthorized: true })
+    expect(claimedA.inheritance.inherited.map((entry) => entry.number)).toEqual([a.number])
+    expect(claimedB.inheritance.inherited.map((entry) => entry.number)).toEqual([b.number])
+    expect(claimedC.inheritance.inherited.map((entry) => entry.number)).toEqual([c.number])
+    expect(claimedA.inheritance.inherited[0]!.requeued).toHaveLength(1)
+    expect(claimedB.inheritance.inherited[0]!.requeued).toHaveLength(1)
+    expect(claimedC.inheritance.inherited[0]!.requeued).toEqual([])
 
     const after = await service.read()
     for (const ticket of [a, b, c]) {
@@ -184,27 +190,10 @@ describe('#55 R3 无主票继承', () => {
     expect(aggregated[0]!.detail).toContain('2 张票等待接管')
     expect(aggregated[0]!.relatedTicketIds).toEqual([a.id, b.id])
     expect(inbox.some((e) => e.ticketId && /没有编排会话/u.test(e.detail))).toBe(false)
-    // 票面等待原因保留，文案指向「任意会话 claim_main 即可继承」。
+    // 票面等待原因保留，文案指向「任意会话 claim_ticket 即可继承」。
     const current = (await service.read()).state.tickets.find((entry) => entry.id === a.id)!
     expect(current.waitReason).toBe('waiting_human')
     expect(current.orchestratorOrphaned).toMatchObject({ reason: 'no_session' })
-  })
-
-  it('AC-14 项目 main 可达、票无 sessionId：下一周期直接生成 dispatch（不生成 no-main decision），派发时 sessionId 回退为项目 main', async () => {
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
-    const ticket = await service.createTicket({ projectId, title: '界面建票' })
-    await store.update((state) => {
-      state.tickets.find((entry) => entry.id === ticket.id)!.sessionId = undefined
-    })
-    const activations: Array<{ name?: string; parent: { id: string } }> = []
-    const worker = makeWorker({ live: ['main-1'], activations })
-    await worker.runOnce(1)
-    worker.dispose()
-    const after = await service.read()
-    expect(after.state.obligations!.some((item) => item.ticketId === ticket.id && item.dedupeKey.endsWith(':no-main'))).toBe(false)
-    expect(activations).toHaveLength(1)
-    expect(after.state.tickets.find((entry) => entry.id === ticket.id)!.sessionId).toBe('main-1')
-    expect(after.state.tickets.find((entry) => entry.id === ticket.id)!.orchestratorOrphaned).toBeUndefined()
   })
 
   it('AC-15 executionDeviceId ≠ 本机：本机不探测、不标孤儿、不改写该票', async () => {
@@ -227,7 +216,6 @@ describe('#55 R3 无主票继承', () => {
 
   it('R3-5 隐式继承可关：settings.implicitOrchestratorInherit=false 时，票无 sessionId 仍生成 no-main 决策并立即标 no_session', async () => {
     await service.updateSettings({ implicitOrchestratorInherit: false })
-    await service.setMainSession(projectId, 'main-1', { hostAuthorized: true })
     const ticket = await service.createTicket({ projectId, title: '不隐式继承' })
     await store.update((state) => {
       state.tickets.find((entry) => entry.id === ticket.id)!.sessionId = undefined
@@ -264,79 +252,6 @@ describe('#55 R3 无主票继承', () => {
     const orphanAfter = (await service.read()).state.tickets.find((entry) => entry.id === orphan.id)!
     expect(orphanAfter.sessionId).toBe('new-main')
     expect(orphanAfter.orchestratorOrphaned).toBeUndefined()
-  })
-
-  it('审查 r1 P1：B 设备 claim_main / claim_ticket 不碰 A 设备的票（executionDeviceId 守门）；A 设备 claim 才继承', async () => {
-    const ticket = await service.createTicket({ projectId, title: 'A 设备在编', creatorSessionId: 'old-main' })
-    await store.update((state) => {
-      state.tickets.find((entry) => entry.id === ticket.id)!.executionDeviceId = 'device-A'
-    })
-    await service.applyOrchestratorOrphanMarks({
-      now: clock.t,
-      marks: [{ ticketId: ticket.id, orphan: true, reason: 'session_gone', sessionId: 'old-main', probedAt: clock.t }],
-    })
-
-    const fromB = await service.setMainSession(projectId, 'b-main', { hostAuthorized: true, localDeviceId: 'device-B' })
-    expect(fromB.inheritance.inherited).toEqual([])
-    let current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.sessionId).toBe('old-main')
-    expect(current.orchestratorOrphaned).toMatchObject({ reason: 'session_gone' })
-    const boundByB = await service.bindSession(ticket.id, 'b-main', { hostAuthorized: true, localDeviceId: 'device-B' })
-    expect(boundByB.inheritance.inherited).toEqual([])
-    current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.orchestratorOrphaned).toBeTruthy()
-
-    const fromA = await service.setMainSession(projectId, 'a-main', { hostAuthorized: true, localDeviceId: 'device-A' })
-    expect(fromA.inheritance.inherited.map((entry) => entry.ticketId)).toEqual([ticket.id])
-    current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.sessionId).toBe('a-main')
-    expect(current.orchestratorOrphaned).toBeUndefined()
-  })
-
-  it('审查 SR-M1：localDeviceId 缺省时不碰 executionDeviceId 已设置的票（面板入口漏传也不会跨设备误抢）', async () => {
-    const ticket = await service.createTicket({ projectId, title: 'A 设备在编（缺省 id）', creatorSessionId: 'old-main' })
-    await store.update((state) => {
-      state.tickets.find((entry) => entry.id === ticket.id)!.executionDeviceId = 'device-A'
-    })
-    await service.applyOrchestratorOrphanMarks({
-      now: clock.t,
-      marks: [{ ticketId: ticket.id, orphan: true, reason: 'session_gone', sessionId: 'old-main', probedAt: clock.t }],
-    })
-
-    // 面板入口 = 宿主授权（#23 M-S1）；但漏传 localDeviceId（#55 SR-M1 要堵的形态）。
-    const claimed = await service.setMainSession(projectId, 'panel-main', { hostAuthorized: true })
-    expect(claimed.inheritance.inherited).toEqual([])
-    const current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.sessionId).toBe('old-main')
-    expect(current.orchestratorOrphaned).toMatchObject({ reason: 'session_gone' })
-  })
-
-  it('审查 r1 P1：候选一次探测失败 ≠ 无主 —— 阈值未到 claim 不误抢，到达阈值并被 worker 标孤儿后才继承', async () => {
-    const ticket = await service.createTicket({ projectId, title: '探测抖动', creatorSessionId: 'flaky-main' })
-    const worker = makeWorker({ live: [] })
-    await worker.runOnce(1)
-    let current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.orchestratorOrphaned).toBeUndefined()
-
-    // 单次探测失败（远未到 orchestratorOrphanAfterMs）后立刻 claim：不能把 still-活着的会话的票抢走。
-    const claimedEarly = await service.setMainSession(projectId, 'new-main', { hostAuthorized: true })
-    expect(claimedEarly.inheritance.inherited).toEqual([])
-    current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.sessionId).toBe('flaky-main')
-    expect(current.orchestratorOrphaned).toBeUndefined()
-
-    // 执行设备 worker 持续探测到阈值 → 标孤儿；这时 claim 才继承。
-    for (let cycle = 0; cycle < 130; cycle++) {
-      clock.t += 5_000
-      await worker.runOnce(1)
-    }
-    worker.dispose()
-    current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.orchestratorOrphaned).toMatchObject({ reason: 'session_gone', sessionId: 'flaky-main' })
-    const claimed = await service.setMainSession(projectId, 'new-main-2', { hostAuthorized: true })
-    expect(claimed.inheritance.inherited.map((entry) => entry.ticketId)).toEqual([ticket.id])
-    current = (await service.read()).state.tickets.find((entry) => entry.id === ticket.id)!
-    expect(current.sessionId).toBe('new-main-2')
   })
 
   it('审查 r1 问题 4：孤儿票进终态后聚合收件箱置已读、无主标记清除（不永久残留）', async () => {
@@ -397,7 +312,7 @@ describe('#55 R3 无主票继承', () => {
       ]
       current.orchestratorOrphaned = { since: clock.t, reason: 'session_gone', sessionId: 'gone-main', probedAt: clock.t }
     })
-    const claimed = await service.setMainSession(projectId, 'new-main', { hostAuthorized: true })
+    const claimed = await service.bindSession(ticket.id, 'new-main', { hostAuthorized: true })
     expect(claimed.inheritance.inherited).toHaveLength(1)
     expect(claimed.inheritance.pendingDecisions).toEqual([])
     const items = (await service.read()).state.obligations!

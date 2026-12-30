@@ -62,7 +62,7 @@ describe('#130 存量迁移 fixtures', () => {
         legacy({ id: 'legacy-env', type: 'env_ready', ticketId, projectId, detail: '环境就绪' }),
         legacy({ id: 'legacy-env-failed', type: 'env_failed', ticketId, projectId, detail: '环境开通失败' }),
         legacy({ id: 'legacy-disk', type: 'disk_usage', projectId, detail: 'worktree 超阈值' }),
-        legacy({ id: 'legacy-main-changed', type: 'main_changed', projectId, detail: 'main 已变更' }),
+        legacy({ id: 'legacy-main-changed', type: 'main_changed' as never, projectId, detail: 'main 已变更' }),
         legacy({ id: 'legacy-stuck', type: 'task_stuck', ticketId, projectId, detail: '很久没动' }),
         legacy({ id: 'legacy-stuck-degraded', type: 'task_stuck', degradedFrom: 'main_changed', ticketId, projectId, detail: '退化事件' }),
         legacy({ id: 'legacy-unknown', type: 'weird_legacy_type' as InboxEvent['type'], ticketId, projectId, detail: '未知类型' }),
@@ -104,7 +104,7 @@ describe('#130 存量迁移 fixtures', () => {
     expect(byId.get('legacy-disk')!.messageType).toBe('main.disk_usage')
     expect(byId.get('legacy-disk')!.recipient).toBe('main')
     expect(byId.get('legacy-disk')!.status).toBe('pending')
-    expect(byId.get('legacy-main-changed')!.messageType).toBe('log.main_changed')
+    expect(byId.get('legacy-main-changed')!.messageType).toBe('log.unknown_legacy')
     expect(byId.get('legacy-main-changed')!.status).toBe('resolved')
     expect(byId.get('legacy-stuck')!.messageType).toBe('log.unknown_legacy')
     expect(byId.get('legacy-stuck')!.recipient).toBe('log')

@@ -13,7 +13,10 @@ function harness(options: { mainSessionId?: string; items?: Array<{ ticketNumber
     protocol: ['先 alflow_record_result 再 alflow_move_ticket'],
   }))
   const service = {
-    read: async () => ({ state: { projects: [{ id: 'p-1', mainSessionId: options.mainSessionId ?? 'main-1' }] } }),
+    read: async () => ({ state: {
+      projects: [{ id: 'p-1' }],
+      tickets: [{ archived: false, projectId: 'p-1', sessionId: options.mainSessionId ?? 'main-1' }],
+    } }),
     orchestrationSnapshot,
   } as unknown as WorkbenchService
   const w = createSessionEventWatcher({

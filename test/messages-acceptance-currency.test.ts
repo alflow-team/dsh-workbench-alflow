@@ -86,8 +86,7 @@ beforeEach(async () => {
   const project = await service.createProject({ name: 'P', repoPath: repo, baseBranch: 'main', defaultWorkflowId: flow.templateId })
   projectId = project.id
   sessionId = 'main-f6'
-  await service.setMainSession(projectId, sessionId, { hostAuthorized: true })
-  const ticket = await service.createTicket({ projectId, title: '验收时效票' })
+    const ticket = await service.createTicket({ projectId, title: '验收时效票' })
   ticketId = ticket.id
   await service.prepareWorktree(ticketId, wtRoot)
   await service.bindSession(ticketId, sessionId, { hostAuthorized: true })

@@ -76,7 +76,8 @@ describe('#131 展示标签与筛选域（父票 UI §10.3）', () => {
     expect(messageTypeLabel('user.release_result').label).toBe('发布结果')
     expect(messageTypeLabel('user.question').label).toBe('待你回复')
     expect(messageTypeLabel('user.confirm').label).toBe('待你确认')
-    expect(messageTypeLabel('user.main_permission_lost').label).toBe('权限提醒')
+    // #142：user.main_permission_lost 已删除（项目级 main 废除）；未知类型走通用标签，不猜动作。
+    expect(messageTypeLabel('user.main_permission_lost').label).toBe('需要你处理')
     expect(messageTypeLabel('user.brand_new').label).toBe('需要你处理')
   })
 
@@ -92,9 +93,9 @@ describe('#131 展示标签与筛选域（父票 UI §10.3）', () => {
     expect(filterOf('user.main_permission_lost')).toBeNull()
     expect(filterOf('user.brand_new')).toBeNull()
     const todos = userTodosFrom(USER_TODOS)
-    expect(countByFilter(todos)).toEqual({ all: 10, reply: 2, acceptance: 3, confirm: 3, release: 1 })
-    expect(inInboxFilter(todos.find((t) => t.messageType === 'user.main_permission_lost')!, 'all')).toBe(true)
-    expect(inInboxFilter(todos.find((t) => t.messageType === 'user.main_permission_lost')!, 'reply')).toBe(false)
+    expect(countByFilter(todos)).toEqual({ all: 10, reply: 2, acceptance: 3, confirm: 4, release: 1 })
+    expect(inInboxFilter({ messageType: 'user.main_permission_lost' } as never, 'all')).toBe(true)
+    expect(inInboxFilter({ messageType: 'user.main_permission_lost' } as never, 'reply')).toBe(false)
   })
 
   it('未读只统计 read=false 的 pending；已读仍计入待办数', () => {
@@ -113,12 +114,12 @@ describe('#131 展示标签与筛选域（父票 UI §10.3）', () => {
 })
 
 describe('#131 主操作路由（action.label 原样、target 不猜测）', () => {
-  it('ticket / project / external 三类目标映射到 focus 深链', () => {
+  it('ticket / external 两类目标映射到 focus 深链；project 目标不再受支持（#142 废除 main-settings）', () => {
     const todos = userTodosFrom(USER_TODOS)
     const byId = new Map(todos.map((t) => [t.id, t]))
     expect(actionRoute(byId.get('u-acceptance')!.action)).toEqual({ kind: 'ticket', ticketId: 't-1', focus: 'acceptance' })
     expect(h5UrlForAction(byId.get('u-acceptance')!.action)).toBe('/m/t/t-1?focus=acceptance')
-    expect(h5UrlForAction(byId.get('u-main-permission-lost')!.action)).toBe('/m/settings?focus=main-settings')
+    expect(h5UrlForAction(byId.get('u-main-permission-lost')!.action)).toBe('/m/t/t-1?focus=reply')
     expect(actionRoute(byId.get('u-external')!.action)).toEqual({ kind: 'external', url: 'https://example.com/acceptance' })
     expect(h5UrlForAction(byId.get('u-external')!.action)).toBe('https://example.com/acceptance')
     expect(h5UrlForRoute({ kind: 'ticket', ticketId: 'a b', focus: 'confirm' }, 'https://h5.example')).toBe('https://h5.example/m/t/a%20b?focus=confirm')
@@ -220,10 +221,4 @@ describe('#131 收件箱行渲染（SSR）', () => {
     expect(unknown).toContain('去处理')
   })
 
-  it('项目级消息无 ticketId 时不渲染标题按钮，但保留主操作', () => {
-    const html = panelHtml([USER_TODOS.find((t) => t.id === 'u-main-permission-lost')!], { 'p-1': '用户消息治理项目' })
-    expect(html).toContain('查看 main 设置')
-    expect(html).toContain('用户消息治理项目')
-    expect(html).not.toContain('data-testid="inbox-title"')
-  })
 })

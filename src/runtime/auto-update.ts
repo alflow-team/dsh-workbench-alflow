@@ -152,8 +152,24 @@ export interface AutoUpdateOptions {
 }
 
 /** A durable Run that is executing or waiting for automatic recovery must block an update restart. */
-export function hasActiveRuntimeWork(state: { runs: Record<string, { phase: string }> }): boolean {
-  return Object.values(state.runs).some((run) => run.phase === 'active' || run.phase === 'recovering')
+export function hasActiveRuntimeWork(state: {
+  runs: Record<string, {
+    phase: string
+    kind?: string
+    checkpoint?: { turnOpen?: boolean }
+    owner?: { leaseUntil?: number }
+  }>
+}, now = Date.now()): boolean {
+  return Object.values(state.runs).some((run) => {
+    if (run.phase === 'recovering') return true
+    if (run.phase !== 'active') return false
+    // 子代理运行中、或主会话确有打开的 turn，才代表正在消耗模型/执行工具。
+    if (run.kind === 'child' || run.checkpoint?.turnOpen === true) return true
+    // 明确 turn/end 的 active 是旧版本残留，不能阻塞更新。
+    if (run.checkpoint?.turnOpen === false) return false
+    // 兼容没有 checkpoint 字段的旧记录：仅在 owner 租约仍有效时保守认定为运行中。
+    return (run.owner?.leaseUntil ?? 0) > now
+  })
 }
 
 /**

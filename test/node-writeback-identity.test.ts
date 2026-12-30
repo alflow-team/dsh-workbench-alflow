@@ -62,8 +62,7 @@ beforeEach(async () => {
   service = new WorkbenchService(store)
   await service.importWorkflow(flow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-wb' })).id
-  await service.setMainSession(projectId, 'main-session-0001', { hostAuthorized: true })
-  ticketId = (await service.createTicket({ projectId, title: '票' })).id
+  ticketId = (await service.createTicket({ creatorSessionId: 'main-session-0001', projectId, title: '票' })).id
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-session-0001']))
 })
@@ -72,7 +71,7 @@ afterEach(async () => {
 })
 
 describe('#40 F0 拒绝留证', () => {
-  it('record_actor_unbound 写一条 host comment：调用方前缀 + 解析来源 + 绑定前缀；权限判定不变', async () => {
+  it('#142：非 owner 普通会话写票被拒 ticket_not_owner（不再记 unbound 留证）；匿名 / 子代理仍走原留证', async () => {
     await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(ticketId, 'dev', 'child-aaaaaaaa-1')
     const r = await tool('alflow_record_node_result').execute(
@@ -80,13 +79,9 @@ describe('#40 F0 拒绝留证', () => {
       exec('stranger-session-9999'),
     )
     expect(r.ok).toBe(false)
-    expect(r.error.code).toBe('record_actor_unbound')
-    const comments = await hostComments()
-    expect(comments).toHaveLength(1)
-    expect(comments[0]).toMatchObject({ actor: 'host', nodeId: 'dev', round: 1 })
-    expect(comments[0]!.text).toContain('调用方会话 stranger（解析来源 agent.sessionId）')
-    expect(comments[0]!.text).toContain('child-aa（已绑定）')
-    // 留证不放宽权限：轮次仍未结算。
+    expect(r.error.code).toBe('ticket_not_owner')
+    expect(await hostComments()).toHaveLength(0)
+    // 权限不放宽：轮次仍未结算。
     expect((await ticketNow()).nodeSessions?.['dev']?.finishedAt).toBeUndefined()
   })
 
@@ -103,21 +98,10 @@ describe('#40 F0 拒绝留证', () => {
     expect(comments[0]!.text).toContain('本轮尚未绑定会话')
   })
 
-  it('同一轮重复拒绝不重复记录；换一个调用方才再记一条', async () => {
-    await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
-    await service.bindNodeChild(ticketId, 'dev', 'child-aaaaaaaa-1')
-    for (let i = 0; i < 3; i++) {
-      await tool('alflow_record_node_result').execute({ ticketId, nodeId: 'dev', status: 'completed', summary: 'x' }, exec('stranger-aaaa'))
-    }
-    expect(await hostComments()).toHaveLength(1)
-    await tool('alflow_record_node_result').execute({ ticketId, nodeId: 'dev', status: 'completed', summary: 'x' }, exec('otherxx-bbbb'))
-    expect(await hostComments()).toHaveLength(2)
-  })
-
   it('record_ticket_mismatch（绑定在别的票 / 节点）不留 unbound 证据', async () => {
     await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(ticketId, 'dev', 'child-aaaaaaaa-1')
-    const other = await service.createTicket({ projectId, title: '另一张' })
+    const other = await service.createTicket({ creatorSessionId: 'main-session-0001', projectId, title: '另一张' })
     const r = await tool('alflow_record_node_result').execute(
       { ticketId: other.id, nodeId: 'dev', status: 'completed', summary: 'x' },
       exec('child-aaaaaaaa-1'),
@@ -127,20 +111,6 @@ describe('#40 F0 拒绝留证', () => {
     expect((await service.snapshot()).state.activities.filter((a) => a.ticketId === other.id && a.actor === 'host' && a.type === 'comment')).toHaveLength(0)
   })
 
-  it('留证活动落盘 / 同步白名单不丢 nodeId 与 round，且不含完整会话 id', async () => {
-    await service.dispatch({ ticketId, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
-    await service.bindNodeChild(ticketId, 'dev', 'child-aaaaaaaa-1')
-    await tool('alflow_record_node_result').execute(
-      { ticketId, nodeId: 'dev', status: 'completed', summary: 'x' },
-      exec('stranger-session-9999'),
-    )
-    const reloaded = sanitizeStore(JSON.parse(JSON.stringify((await service.read()).state)))
-    const comment = reloaded.activities.find((a) => a.ticketId === ticketId && a.actor === 'host' && a.type === 'comment')!
-    expect(comment.nodeId).toBe('dev')
-    expect(comment.round).toBe(1)
-    expect(comment.text).not.toContain('stranger-session-9999')
-    expect(comment.text).not.toContain('child-aaaaaaaa-1')
-  })
 })
 
 // ---------- F1 / F2 ----------
@@ -216,7 +186,7 @@ describe('#40 F1 回写时按血缘认领当前轮', () => {
   })
 
   it('本轮还没绑定（bindPending）→ 认领补位，不产生别名', async () => {
-    const t2 = (await service.createTicket({ projectId, title: '未绑定票' })).id
+    const t2 = (await service.createTicket({ creatorSessionId: 'main-session-0001', projectId, title: '未绑定票' })).id
     await service.dispatch({ ticketId: t2, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(t2, 'dev', 't-2-dev-1') // 短名 → bindPending
     registerWith(platform(['real-child-2222bbbb'], []))
@@ -228,7 +198,7 @@ describe('#40 F1 回写时按血缘认领当前轮', () => {
     expect(ref.sessionAliases).toBeUndefined()
   })
 
-  it('调用方不在目录 / 目录服务缺失 / kind=diagnostic → 不认领，仍 record_actor_unbound 并留证', async () => {
+  it('调用方不在目录 / 目录服务缺失 / kind=diagnostic → 不认领；普通会话非 owner 得 ticket_not_owner', async () => {
     for (const [label, descendants] of [
       ['不在目录', ['someone-else-9999']],
       ['diagnostic', [{ id: 'real-child-2222bbbb', kind: 'diagnostic' }]],
@@ -236,15 +206,13 @@ describe('#40 F1 回写时按血缘认领当前轮', () => {
       registerWith(platform([...(descendants as unknown as Array<{ id: string; kind?: string }>)], []))
       const r = await tool('alflow_record_node_result').execute({ ticketId, nodeId: 'dev', status: 'completed', summary: 'x' }, exec('real-child-2222bbbb'))
       expect(r.ok, label).toBe(false)
-      expect(r.error.code, label).toBe('record_actor_unbound')
+      expect(r.error.code, label).toBe('ticket_not_owner')
     }
     expect((await currentRef()).sessionId).toBe('wrong-child-0000aaaa')
-    // 两次调用方前缀相同（real-ch），按（轮次, 调用方前缀, 来源, 绑定前缀）去重只记一条。
-    expect(await hostComments()).toHaveLength(1)
     // 没有平台目录服务：保持拒绝。
     registerWith({ get: () => undefined })
     const r = await tool('alflow_record_node_result').execute({ ticketId, nodeId: 'dev', status: 'completed', summary: 'x' }, exec('real-child-2222bbbb'))
-    expect(r.error.code).toBe('record_actor_unbound')
+    expect(r.error.code).toBe('ticket_not_owner')
     expect((await currentRef()).sessionId).toBe('wrong-child-0000aaaa')
   })
 
@@ -252,7 +220,7 @@ describe('#40 F1 回写时按血缘认领当前轮', () => {
     registerWith(platform(['real-child-2222bbbb'], ['wrong-child-0000aaaa']))
     const r = await tool('alflow_record_node_result').execute({ ticketId, nodeId: 'dev', status: 'completed', summary: 'x' }, exec('real-child-2222bbbb'))
     expect(r.ok).toBe(false)
-    expect(r.error.code).toBe('record_actor_unbound')
+    expect(r.error.code).toBe('ticket_not_owner')
     const ref = await currentRef()
     expect(ref.sessionId).toBe('wrong-child-0000aaaa')
     expect(ref.sessionAliases).toBeUndefined()
@@ -360,8 +328,7 @@ describe('#40 F2 结束事件按短名纠正确绑后兜底结算', () => {
 
   it('R1：两项目同号票、同 agentName、无父会话、两边绑定都不存活 → 两张票都不改绑、不结算，各留一条 warn 活动', async () => {
     const projectB = (await service.createProject({ name: 'Q', defaultWorkflowId: 't-wb' })).id
-    await service.setMainSession(projectB, 'main-session-0002', { hostAuthorized: true })
-    const ticketB = (await service.createTicket({ projectId: projectB, title: 'B 的票' })).id
+    const ticketB = (await service.createTicket({ creatorSessionId: 'main-session-0002', projectId: projectB, title: 'B 的票' })).id
     expect((await service.snapshot()).state.tickets.find((t) => t.id === ticketB)?.number).toBe(1)
     await service.dispatch({ ticketId: ticketB, nodeId: 'dev', orchestratorSessionId: 'main-session-0002' })
     await service.bindNodeChild(ticketB, 'dev', 'wrong-child-b-0000bbbb')
@@ -392,8 +359,7 @@ describe('#40 F2 结束事件按短名纠正确绑后兜底结算', () => {
 
   it('R1：bindNodeChildByAgentName 填空位同口径——无父会话且跨项目重名时不填；唯一命中才填', async () => {
     const projectB = (await service.createProject({ name: 'Q', defaultWorkflowId: 't-wb' })).id
-    await service.setMainSession(projectB, 'main-session-0002', { hostAuthorized: true })
-    const ticketB = (await service.createTicket({ projectId: projectB, title: 'B 的票' })).id
+    const ticketB = (await service.createTicket({ creatorSessionId: 'main-session-0002', projectId: projectB, title: 'B 的票' })).id
     // beforeEach 已派发并错绑 A；这里把 A 的当前轮清回「未绑定」空位。
     await store.update((state) => {
       const ref = state.tickets.find((t) => t.id === ticketId)!.nodeSessions!['dev']!
@@ -516,7 +482,7 @@ describe('#40 F3 结果块从 send_message 入参解析', () => {
       edges: [],
     })
     const gp = (await service.createProject({ name: 'G', defaultWorkflowId: 't-gate40' })).id
-    const g = (await service.createTicket({ projectId: gp, title: '门禁' })).id
+    const g = (await service.createTicket({ creatorSessionId: 'main-session-0001', projectId: gp, title: '门禁' })).id
     await service.dispatch({ ticketId: g, nodeId: 'review', orchestratorSessionId: 'g-main' })
     await service.bindNodeChild(g, 'review', 'gate-child')
     let gateHandler: ((info: SubagentEndInfo) => void) | undefined
@@ -665,7 +631,7 @@ describe('#40 F4 中断 / 无结果后先看更早轮次', () => {
     expect(r3.agentName).toBeTruthy()
 
     // 反例：另一张票，第 1 轮直接中断、没有任何结算 → worker 照常重派。
-    const t2 = (await service.createTicket({ projectId, title: '无结果票' })).id
+    const t2 = (await service.createTicket({ creatorSessionId: 'main-session-0001', projectId, title: '无结果票' })).id
     await service.dispatch({ ticketId: t2, nodeId: 'dev', orchestratorSessionId: 'main-session-0001' })
     await service.bindNodeChild(t2, 'dev', 't2-child')
     await service.markNodeInterrupted(t2, 'dev', { reason: 'mid_turn', now: Date.now(), autoResume: false })

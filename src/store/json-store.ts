@@ -89,7 +89,7 @@ export function emptyStore(): Store {
  * 允许出现在任务活动流里的类型。同步引擎按它判断远端事件的 kind 是否该转成活动：
  * inbox / inbox.read / execution.* 等非活动 kind 各自有处理器，未知 kind 忽略。
  */
-export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'main_lease_takeover', 'main_lease_release', 'execution_device_transfer', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error', 'main'] as const
+export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'main_lease_takeover', 'main_lease_release', 'execution_device_transfer', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error', 'main', 'owner_rebound'] as const
 type ActivityType = (typeof ACTIVITY_TYPES)[number]
 
 export function isActivityType(value: unknown): value is ActivityType {
@@ -444,35 +444,6 @@ export function normalizeTicketIntegration(raw: unknown): Ticket['integration'] 
   }
 }
 
-function normalizeMainLease(raw: unknown): Project['mainLease'] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const o = raw as Record<string, unknown>
-  const sessionId = text(o.sessionId, 120)
-  const deviceId = text(o.deviceId, 120)
-  // #86 S10：与同步服务端同口径夹取 —— ttlMs ∈ [60s, 7d]，acquiredAt / heartbeatAt ≤ now + 5min；
-  // 本地读入不再接受远端写入的永不过期 / 未来心跳租约。
-  const now = Date.now()
-  const acquiredRaw = num(o.acquiredAt)
-  const heartbeatRaw = num(o.heartbeatAt) || acquiredRaw
-  const ttlRaw = num(o.ttlMs) || 24 * 60 * 60 * 1000
-  const acquiredAt = Math.min(acquiredRaw, now + 5 * 60_000)
-  const heartbeatAt = Math.min(heartbeatRaw, now + 5 * 60_000)
-  const ttlMs = Math.min(Math.max(ttlRaw, 60_000), 7 * 24 * 60 * 60_000)
-  if (!sessionId || !deviceId || !acquiredAt) return undefined
-  // #86 S11：设备名去控制字符 / 换行并截断 ≤40 字；forceReason 折叠控制字符（≤500）。
-  const deviceName = foldAuditText(text(o.deviceName, 200)).slice(0, 40)
-  const forceReason = foldAuditText(text(o.forceReason, 500))
-  return {
-    sessionId,
-    deviceId,
-    ...(deviceName ? { deviceName } : {}),
-    acquiredAt,
-    heartbeatAt,
-    ttlMs,
-    ...(forceReason ? { forceReason } : {}),
-  }
-}
-
 function normalizeAcceptance(raw: unknown): Ticket['acceptance'] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
@@ -819,26 +790,11 @@ export function sanitizeStore(raw: unknown): Store {
         ...(normalizeProjectAutomations(o?.automations).length
           ? { automations: normalizeProjectAutomations(o?.automations) }
           : {}),
-        ...(normalizeMainLease(o?.mainLease) ? { mainLease: normalizeMainLease(o?.mainLease)! } : {}),
-        mainSessionId: text(o?.mainSessionId, 120) || undefined,
         // #55 R2-1：项目级替代证据策略；非法值视为未声明（回退 ask）。
         ...(o?.evidencePolicy && typeof o.evidencePolicy === 'object' && !Array.isArray(o.evidencePolicy)
           && ((o.evidencePolicy as Record<string, unknown>).alternativeEvidence === 'ask'
             || (o.evidencePolicy as Record<string, unknown>).alternativeEvidence === 'accept')
           ? { evidencePolicy: { alternativeEvidence: (o.evidencePolicy as Record<string, unknown>).alternativeEvidence as 'ask' | 'accept' } }
-          : {}),
-        // #114：同一对话的新旧会话 id（仅本机，用于 main 幂等确认 / 会话恢复对齐）。
-        ...(list(o?.mainSessionAliases)
-          .map((value) => text(value, 120))
-          .filter((value): value is string => !!value)
-          .length
-          ? {
-              mainSessionAliases: Array.from(new Set(
-                list(o?.mainSessionAliases)
-                  .map((value) => text(value, 120))
-                  .filter((value): value is string => !!value),
-              )).slice(-16),
-            }
           : {}),
         setupCommands: list(o?.setupCommands).map((c) => text(c, 500)).filter(Boolean),
         ...(o?.envTemplate !== undefined ? { envTemplate: normalizeProjectEnvTemplate(o.envTemplate) } : {}),
@@ -891,7 +847,24 @@ export function sanitizeStore(raw: unknown): Store {
         labels: list(o?.labels).map((l) => text(l, 60)).filter(Boolean).slice(0, 20),
         // #112 R0：路线必须落盘（白名单漏掉会在下次落盘 / 同步时静默丢失）。
         ...(normalizeTicketRoute(o?.route) ? { route: normalizeTicketRoute(o?.route)! } : {}),
-        sessionId: text(o?.sessionId, 120) || undefined,
+        // #142 安全审查 R-5：与服务端同口径，sessionId / sessionAliases 拒绝控制字符（\u0000-\u001F / \u007F）。
+        sessionId: (() => {
+          const value = text(o?.sessionId, 120)
+          return value && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined
+        })(),
+        // #142：同一对话恢复 / rewind 后的旧 owner 会话 id 别名。真实 DSH 会话 id 是 UUID，不限定前缀；
+        // 与服务端同口径：非空字符串、trim 后 ≤120、最多 16 条、去重（服务端拒绝的别名在本机也不落盘）。
+        ...(Array.isArray(o?.sessionAliases)
+          ? (() => {
+              const aliases = Array.from(new Set(
+                (o!.sessionAliases as unknown[])
+                  .filter((value): value is string => typeof value === 'string')
+                  .map((value) => value.trim())
+                  .filter((value) => !!value && value.length <= 120 && !/[\u0000-\u001f\u007f]/.test(value)),
+              )).slice(-16)
+              return aliases.length ? { sessionAliases: aliases } : {}
+            })()
+          : {}),
         // #55 R3-2：孤儿标记是共享字段（同步可见，信息性）；形状不对就当没有。
         ...(normalizeOrchestratorOrphaned(o?.orchestratorOrphaned) ? { orchestratorOrphaned: normalizeOrchestratorOrphaned(o?.orchestratorOrphaned)! } : {}),
         ...(normalizeTicketRateLimit(o?.rateLimit) ? { rateLimit: normalizeTicketRateLimit(o?.rateLimit)! } : {}),
@@ -1066,7 +1039,7 @@ export function sanitizeStore(raw: unknown): Store {
       if (!ticketId && !projectId) return null
       const type = text(o?.type, 40)
       const knownInboxTypes = [
-        'task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message', 'main_changed',
+        'task_stuck', 'task_timeout', 'user_action_required', 'disk_usage', 'env_ready', 'env_failed', 'agent_message',
       ] as const
       const isKnownType = knownInboxTypes.includes(type as InboxType)
       const inboxType: InboxType = isKnownType ? (type as InboxType) : 'task_stuck'

@@ -104,7 +104,8 @@ describe('任务详情会话桥接边界', () => {
     if (isOss) {
       expect(html).not.toContain('任务已移交')
       expect(html).not.toContain('仅查看和回复')
-      expect(html).toContain('绑定当前会话')
+      // #142：跨设备会话绑定入口只存在于完整版；开源版导出会移除该操作与文案。
+      expect(html).not.toContain('绑定当前会话')
     } else {
       expect(html).toContain('任务已移交')
       expect(html).toContain('仅查看和回复')
