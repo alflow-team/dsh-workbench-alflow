@@ -119,6 +119,15 @@ export function createWorkObligationWorker(deps: {
   getSessionController: () => SessionControllerLike | undefined
   getSubagents: () => SubagentsLike | undefined
   /**
+   * #157：会话存在性（不物化 agent）。返回 undefined 表示宿主不支持列举，探测回退冷恢复。
+   * 有它时不再用 resolveAgent 探测 —— 冷恢复会把整段会话日志拉进宿主堆且没人释放。
+   */
+  sessionExists?: (sessionId: string) => Promise<boolean | undefined>
+  /** #157：宿主内存调节器；critical 时不再冷恢复探测，沿用上次结论（没有就按可达）。 */
+  memory?: { isCritical(): boolean; isElevated(): boolean }
+  /** #157：冷恢复物化登记，供内存压力下释放。 */
+  leases?: { acquire(sessionId: string, purpose: 'probe' | 'recovery' | 'work', options?: { materialized?: boolean }): () => void }
+  /**
    * #80 审查 r5 B2：读子会话原始事件。有它时，陈旧 running → ended_no_result 之前先看是否结构化 429
    * （命中则 recordResult(failed, fallback, rateLimit) → 计数 / 退避 / 熔断，而不是立刻重派）。
    */
@@ -170,6 +179,8 @@ export function createWorkObligationWorker(deps: {
    * #55 R3-1：候选会话可达性。agents.get 命中即 live（每周期都查，便宜）；
    * 否则在缓存窗口内复用上次 resolveAgent 的结果，窗口外才真正冷恢复一次。
    */
+  let memoryCriticalLogged = false
+  let memoryGateLogged = false
   const reachabilityOf = async (sessionId: string, nowMs: number, cacheMs: number): Promise<OrchestratorReachability> => {
     if (deps.getAgents()?.get(sessionId)) {
       probeCache.set(sessionId, { at: nowMs, result: 'live' })
@@ -177,14 +188,41 @@ export function createWorkObligationWorker(deps: {
     }
     const cached = probeCache.get(sessionId)
     if (cached && nowMs - cached.at < cacheMs) return cached.result
+    // #157：内存临界时不再探测。冷恢复会把整段会话日志拉进堆，正是 OOM 的放大器；
+    // 沿用上次结论、没有就按可达处理，绝不能因为「没探测」就把票判成无主。
+    if (deps.memory?.isCritical()) {
+      if (!memoryCriticalLogged) {
+        memoryCriticalLogged = true
+        log('宿主内存临界：编排会话可达性暂不探测，沿用上次结论（不判无主）。')
+      }
+      const result = cached?.result ?? 'cold'
+      probeCache.set(sessionId, { at: nowMs, result })
+      return result
+    }
+    memoryCriticalLogged = false
+    // #157：优先走会话目录（只读头信息，不物化 agent）。
+    const exists = await deps.sessionExists?.(sessionId).catch((error: unknown) => {
+      warn(`会话存在性检查失败，回退冷恢复探测：${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    })
+    if (exists !== undefined) {
+      const result: OrchestratorReachability = exists ? 'cold' : 'unreachable'
+      probeCache.set(sessionId, { at: nowMs, result })
+      return result
+    }
     const controller = deps.getSessionController()
     if (typeof controller?.resolveAgent !== 'function') {
       probeCache.set(sessionId, { at: nowMs, result: 'unreachable' })
       return 'unreachable'
     }
-    const resolved: { agent?: unknown; error?: unknown } | undefined = await controller
-      .resolveAgent(sessionId)
-      .catch((error: unknown) => ({ error }))
+    // 回退路径仍然会物化 agent：登记租约，内存压力下由调节器释放。
+    const release = deps.leases?.acquire(sessionId, 'probe', { materialized: true })
+    let resolved: { agent?: unknown; error?: unknown } | undefined
+    try {
+      resolved = await controller.resolveAgent(sessionId).catch((error: unknown) => ({ error }))
+    } finally {
+      release?.()
+    }
     const result: OrchestratorReachability = resolved && !resolved.error && resolved.agent ? 'cold' : 'unreachable'
     probeCache.set(sessionId, { at: nowMs, result })
     return result
@@ -642,6 +680,15 @@ export function createWorkObligationWorker(deps: {
       const runningAtStart = countRunningNodeSubagents(gateState, deps.getAgents())
       startedThisTick = 0
       const gateReached = (): boolean => runningAtStart + startedThisTick >= dispatchLimit
+      // #157：内存临界时不领取 dispatch / recover —— 每启动一个节点子代理都会把一整段会话日志
+      // 拉进宿主堆，正是 OOM 的放大器。advance / decision 仍放行，流程不会卡死。
+      const memoryCritical = deps.memory?.isCritical() === true
+      if (memoryCritical && !memoryGateLogged) {
+        memoryGateLogged = true
+        log('宿主内存临界：本周期不领取 dispatch / recover（不启动新的节点子代理）。')
+      } else if (!memoryCritical) {
+        memoryGateLogged = false
+      }
       const markGate = async (): Promise<void> => {
         const snapshot = await readServiceSnapshot(deps.service)
         const at = now()
@@ -664,8 +711,8 @@ export function createWorkObligationWorker(deps: {
         const item = await deps.service.claimWorkObligation(workerId, {
           now: now(),
           leaseMs,
-          // 达上限时只允许领取不启动子代理的 advance / decision（kind 过滤在 attempts +1 之前）。
-          ...(gated ? { kinds: ['advance', 'decision'] as WorkObligationKind[] } : {}),
+          // 达上限 / 内存临界时只允许领取不启动子代理的 advance / decision（kind 过滤在 attempts +1 之前）。
+          ...(gated || memoryCritical ? { kinds: ['advance', 'decision'] as WorkObligationKind[] } : {}),
         })
         if (!item) break
         try {

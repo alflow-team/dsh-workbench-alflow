@@ -238,6 +238,33 @@ async function denyRecordCaller(deps: {
   }
   return recordCallerDenied(undefined)
 }
+/** #112 第 3 项：同票绑定节点不能写上线记录（record_deploy_node_forbidden）的留证。失败不影响拒绝结果。 */
+async function recordDeployNodeForbiddenDenial(deps: {
+  service: Pick<WorkbenchService, 'recordCallerDenial'>
+  ticket: Ticket
+  binding: { ticketId: string; nodeId: string; round: number }
+  actorSessionId: string | undefined
+  actorSource: SessionIdSource
+  detail: string
+}): Promise<void> {
+  const ref = deps.ticket.nodeSessions?.[deps.binding.nodeId]
+  try {
+    await deps.service.recordCallerDenial(deps.ticket.id, deps.binding.nodeId, {
+      code: 'record_deploy_node_forbidden',
+      round: deps.binding.round,
+      callerPrefix: sessionPrefix(deps.actorSessionId),
+      callerSource: deps.actorSource,
+      boundPrefix: sessionPrefix(ref?.sessionId),
+      hasBound: !!ref?.sessionId,
+      boundPending: !!ref && (!!ref.bindPending || !ref.sessionId),
+      ticketStatus: deps.ticket.status,
+      detail: deps.detail,
+    })
+  } catch {
+    // 留证失败不影响拒绝结果。
+  }
+}
+
 const objectOutput = {
   // 作者侧无约束 JSON：返回值经 JSON 往返去掉 undefined，符合工具输出的 JSON 语义。
   schema: { type: 'json' as const },
@@ -680,8 +707,35 @@ export function allowMergeNodeSession(sessionId: string | undefined): void {
   if (sessionId) allowNodeSession(sessionId, [...MERGE_NODE_ONLY_TOOLS])
 }
 
-/** #106：本进程内节点子会话 begin_side_effect 的 operationId → 绑定票（finish 时防跨票核验）。 */
-const nodeSideEffectTickets = new Map<string, string>()
+/**
+ * #112 第 4c 项：回收会话级工具放行表与副作用发起登记——只删确定已退役（被取代 / 被新一轮替换 / 票归档）的会话。
+ * 用 service.sessionRoundBindingInState(state, sid) 判定：undefined（无绑定 / 票归档 / 已被新一轮替换出
+ * nodeSessions）或 superseded=true（已归档进 nodeHistory）→ 删除；当前轮次（含已结算）→ 保留。
+ * 只删内存 Map 条目，不写 store、不发活动、不改票；失败吞掉（best-effort）。
+ */
+export async function pruneNodeSessionGrants(
+  service: Pick<WorkbenchService, 'snapshot' | 'sessionRoundBindingInState'>,
+): Promise<void> {
+  try {
+    const { state } = await service.snapshot()
+    for (const sessionId of [...nodeToolSessions.keys()]) {
+      const binding = service.sessionRoundBindingInState(state, sessionId)
+      if (!binding || binding.superseded) nodeToolSessions.delete(sessionId)
+    }
+    for (const [operationId, registration] of [...nodeSideEffectTickets]) {
+      const binding = service.sessionRoundBindingInState(state, registration.sessionId)
+      if (!binding || binding.superseded) nodeSideEffectTickets.delete(operationId)
+    }
+  } catch {
+    // 回收是 best-effort：读快照失败不影响主流程。
+  }
+}
+
+/**
+ * #106：本进程内节点子会话 begin_side_effect 的 operationId → 绑定票 + 发起会话（finish 时防跨票核验）。
+ * #112：发起方登记用于「只能结清自己在本进程发起的 operation」的 fail-closed 校验。
+ */
+const nodeSideEffectTickets = new Map<string, { ticketId: string; sessionId: string }>()
 
 interface SideEffectCallerBinding {
   ticketId: string
@@ -1407,6 +1461,9 @@ export function registerAlflowTools(
         '【#72 自动推进】成功后若票在 release-flow 的 production-deploy 节点，会沿用已通过的发布授权自动 move 到 production-smoke，' +
         '并生成 production-smoke 的 tester 派发工作项（autoDispatch=false 也会）——不需要 main 再手动 alflow_move_ticket。' +
         '节点子代理调用时先把当前 production-deploy 轮次结算为 completed（resultSource=node）再自动推进，不会把它留成 superseded。' +
+        '#112：main 在 production-deploy 轮次未结算时也会先以 main-attested 代签结算该轮次再自动推进（结算失败只告警，deploy 已落账不回滚）；' +
+        '轮次已结算 / 已取代 / 已中断时不结算、无 roundSettled，但照常 #72 自动推进（与基线一致）；' +
+        '返回 roundSettled={round, by: node | main-attested} 标明本次结算的轮次与结算方式。' +
         '返回 autoAdvance.dispatch 是派发项回执；若跨设备不拾取（#41 B2），autoAdvance.hint 给出 main 代签路径' +
         '（alflow_record_node_result + onBehalfOf.round + attestation）。非 production-deploy 节点行为不变。',
       parameters: {
@@ -1429,28 +1486,47 @@ export function registerAlflowTools(
             await service.assertTicketProjectCaller(args.ticketId, actorSessionId, { allowProjectNode: true })
           }
           const callerIsRegular = await isRegularSession(actorSessionId)
-          const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : undefined
           let asNode = false
           // #142：普通会话写上线记录必须是这张票的 owner。
           if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId)
           if (!callerIsRegular) {
+            // #112 第 6 项：sessionRoundBinding 只在非普通会话分支查询（普通会话路径不额外查询）。
+            const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : undefined
             if (binding?.superseded) await service.assertSessionNotSuperseded(actorSessionId)
             const { state } = await service.snapshot()
             const target = state.tickets.find((item) => item.id === args.ticketId)
             // #106：绑定在发版节点的子会话按 node 记账；未绑定会话仍 record_actor_unbound，跨票仍是 record_ticket_mismatch。
             // QA r1 P2-1：只有 release-flow 的 production-deploy / release-rollback 节点子会话能写上线记录，
             // 备货 / 发布准备节点不能写 deployedAt / deployedRev（防止审批前进入 #102 发版事实对账候选）。
-            const onReleaseNode = !!binding && binding.ticketId === args.ticketId && !!target && isReleaseNode(target, binding.nodeId)
-            asNode = onReleaseNode && isReleaseDeployNode(target, binding?.nodeId) && target?.status === binding?.nodeId
+            // #112 第 3 项：同票但节点不能写（非发版节点 / 票已离开该节点）统一 record_deploy_node_forbidden + host comment 留证；
+            // 原「同票非发版节点 → record_ticket_mismatch」的误码一并归位（跨票仍 record_ticket_mismatch，不留证）。
+            const sameTicketBound = !!binding && binding.ticketId === args.ticketId
+            const onReleaseNode = sameTicketBound && !!target && isReleaseNode(target, binding!.nodeId)
+            asNode = onReleaseNode && isReleaseDeployNode(target, binding!.nodeId) && target?.status === binding!.nodeId
             if (!asNode) {
-              if (onReleaseNode) {
-                return json({
-                  ok: false,
-                  error: {
-                    code: 'record_deploy_node_forbidden',
-                    message: `节点子代理只能在 release-flow 的 production-deploy / release-rollback 节点写上线记录；当前绑定节点「${binding?.nodeId}」不能写 deployedAt / deployedRev。备货 / 发布准备请用 alflow_record_merge / alflow_record_node_result。`,
-                  },
+              if (sameTicketBound && target && binding) {
+                const deployNode = isReleaseDeployNode(target, binding.nodeId)
+                let message: string
+                let detail: string
+                if (onReleaseNode && deployNode) {
+                  message = `节点子代理只能在 release-flow 的 production-deploy / release-rollback 节点写上线记录；当前绑定节点「${binding.nodeId}」已不是票的当前节点（票当前在「${target.status}」），不能写 deployedAt / deployedRev。`
+                  detail = `绑定节点「${binding.nodeId}」第 ${binding.round} 轮已不是当前节点，不能写上线记录；票当前在「${target.status}」。`
+                } else if (onReleaseNode) {
+                  message = `节点子代理只能在 release-flow 的 production-deploy / release-rollback 节点写上线记录；绑定节点「${binding.nodeId}」不是部署节点（票当前在「${target.status}」），不能写 deployedAt / deployedRev。备货 / 发布准备请用 alflow_record_merge / alflow_record_node_result。`
+                  detail = `绑定节点「${binding.nodeId}」第 ${binding.round} 轮不是部署节点，不能写上线记录；票当前在「${target.status}」。`
+                } else {
+                  message = `当前会话绑定在本任务节点「${binding.nodeId}」，该节点不能写上线记录；只有 release-flow 的 production-deploy / release-rollback 节点子代理可以写 deployedAt / deployedRev`
+                  detail = `当前会话绑定在本任务节点「${binding.nodeId}」第 ${binding.round} 轮，该节点不能写上线记录；只有 release-flow 的 production-deploy / release-rollback 节点子代理可以写 deployedAt / deployedRev。`
+                }
+                await recordDeployNodeForbiddenDenial({
+                  service,
+                  ticket: target,
+                  binding,
+                  actorSessionId,
+                  actorSource: actor.source,
+                  detail,
                 })
+                return json({ ok: false, error: { code: 'record_deploy_node_forbidden', message } })
               }
               return json(await denyRecordCaller({
                 service,
@@ -2222,6 +2298,8 @@ export function registerAlflowTools(
           const ticket = await service.bindNodeChild(args.ticketId, args.nodeId, real)
           // 会话绑定到哪个节点，就只放行该节点类型的工具集（普通节点重绑会覆盖旧集合，避免残留合并 / 发版放行）。
           allowNodeSession(real, nodeAgentTools(ticket, args.nodeId))
+          // #112 第 4c 项：绑定成功后回收已退役（被取代 / 被替换 / 票归档）会话的放行表 / 副作用发起登记（best-effort）。
+          await pruneNodeSessionGrants(service)
           // agent/created 钩子通常已经裁过；这里兜底覆盖「先启动、后绑定」的子代理。
           await restrictToolsForSession(real, {
             agents: PlatformServices.agents(host),
@@ -2418,6 +2496,8 @@ export function registerAlflowTools(
               ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}),
             },
           )
+          // #112 第 4c 项：成功结算后回收已退役会话的放行表 / 副作用发起登记（best-effort）。
+          await pruneNodeSessionGrants(service)
           return json(options.hostRunsWorkQueue
             ? {
                 ok: true,
@@ -2569,6 +2649,8 @@ export function registerAlflowTools(
             },
             { source: asNode ? 'node' : 'main', actorSessionId, ...(args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}) },
           )
+          // #112 第 4c 项：成功结算后回收已退役会话的放行表 / 副作用发起登记（best-effort）。
+          await pruneNodeSessionGrants(service)
           return json(options.hostRunsWorkQueue
             ? {
                 ok: true,
@@ -3081,7 +3163,12 @@ export function registerAlflowTools(
               },
             })
           }
-          const ticket = await service.recordMerge(args.ticketId, args.commit, args.summary, args.repositoryId)
+          const ticket = await service.recordMerge(args.ticketId, args.commit, args.summary, args.repositoryId, {
+            ...(gate.binding
+              ? { actor: gate.binding.agentName, nodeId: gate.binding.nodeId, round: gate.binding.round }
+              : {}),
+            ...(actorSessionId ? { actorSessionId } : {}),
+          })
           return json({ ok: true, ticket })
         } catch (error) {
           return json({ ok: false, error: toError(error) })

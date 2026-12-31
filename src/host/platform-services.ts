@@ -14,6 +14,16 @@ export interface CatalogEvent {
 export interface SessionQueryLike {
   readSurface(sessionId: string): Promise<unknown>
   readSession?(sessionId: string): Promise<{ events: CatalogEvent[] }>
+  /**
+   * #157：会话目录（DSH 0.3+）。只读持久化头信息，不物化 agent —— 编排会话可达性探测
+   * 用它替代 `resolveAgent` 冷恢复，避免把整段会话日志拉进宿主堆。
+   */
+  filterSessions?(filters: Array<{ kind: 'id'; values: string[] }>): Promise<Array<{
+    header?: { id?: string }
+    id?: string
+    formatStatus?: string
+  }>>
+  listSessions?(): Promise<Array<{ header?: { id?: string }; id?: string; formatStatus?: string }>>
 }
 
 export interface SubagentsLike {
@@ -279,8 +289,17 @@ export interface SessionControllerLike {
     model: string
     reasoningEffort?: string
   }): Promise<{ selected?: { provider: string; model: string; reasoningEffort?: string } } | unknown>
-  /** 解析并拿到任意会话的 Agent 句柄。 */
+  /** 解析并拿到任意会话的 Agent 句柄（冷会话会被物化成 live agent，整段日志进堆）。 */
   resolveAgent?(sessionId: string): Promise<{ agent?: AgentLike; error?: unknown }>
+  /**
+   * #157：放掉本控制器自己冷恢复出来的 agent（宿主 `disposeOwned`），把会话日志换出堆。
+   * 只处理控制器持有的 handle；不是它持有的返回 false，不会碰别人的 agent。
+   * 实测 DSH Desktop 0.16.0 把它放在内部 agent 控制器上（`sessionController.agents`），
+   * 由 `pickDisposeOwned` 统一探测两种形状。
+   */
+  disposeOwned?(sessionId: string): Promise<boolean>
+  /** #157：sessionController 内部的 agent 控制器（部分宿主版本把 disposeOwned 放在这里）。 */
+  agents?: { disposeOwned?(sessionId: string): Promise<boolean> }
   /** 会话创建 / 创建后设置侧栏显示标题。 */
   rename?(request: { sessionId: string; title: string }): Promise<unknown>
 }

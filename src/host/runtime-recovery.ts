@@ -125,6 +125,13 @@ export function createHostRuntimeRecovery(input: {
   onRecoverySummary?: (summary: RecoverySummary) => void | Promise<void>
   /** #35：本机 journal 里未结清的跨设备 sync hold，随确认指令一并交给 main。 */
   listSyncHolds?: (ticketId: string) => Promise<Array<{ targetKey: string; type: string }>>
+  /**
+   * #157：宿主内存调节器。critical 时整波推迟 —— 恢复波次要冷恢复 main / 子代理树 root，
+   * 会把整段会话日志拉进宿主堆，正是 OOM 的放大器。
+   */
+  memory?: { isCritical(): boolean }
+  /** #157：冷恢复物化登记，供内存压力下释放。 */
+  leases?: { acquire(sessionId: string, purpose: 'probe' | 'recovery' | 'work', options?: { materialized?: boolean }): () => void }
 }): RuntimeRecoveryHost {
   const now = input.now ?? (() => Date.now())
   const log = input.log ?? (() => undefined)
@@ -262,12 +269,18 @@ export function createHostRuntimeRecovery(input: {
     if (!controller) throw new Error('宿主没有 sessionController，无法恢复主会话。')
     let agent: AgentLike | undefined
     if (typeof controller.resolveAgent === 'function') {
-      const resolved = await controller.resolveAgent(run.sessionId)
-      if (resolved.error) {
-        const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error)
-        throw new Error(`无法冷恢复主会话 ${run.sessionId.slice(0, 8)}：${message}`)
+      // #157：冷恢复会物化 agent（整段日志进堆）；登记租约，内存压力下可释放。
+      const release = input.leases?.acquire(run.sessionId, 'recovery', { materialized: true })
+      try {
+        const resolved = await controller.resolveAgent(run.sessionId)
+        if (resolved.error) {
+          const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error)
+          throw new Error(`无法冷恢复主会话 ${run.sessionId.slice(0, 8)}：${message}`)
+        }
+        agent = resolved.agent
+      } finally {
+        release?.()
       }
-      agent = resolved.agent
     }
     agent ??= PlatformServices.agents(input.ctx)?.get(run.sessionId)
 
@@ -310,10 +323,16 @@ export function createHostRuntimeRecovery(input: {
     if (parentRun?.sessionId && parentRun.sessionId !== run.sessionId) {
       const controller = PlatformServices.sessionController(input.ctx)
       if (typeof controller?.resolveAgent === 'function') {
-        const resolved = await controller.resolveAgent(parentRun.sessionId)
-        if (resolved.error || !resolved.agent) {
-          const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error ?? 'agent missing')
-          throw new Error(`无法先加载子代理树 root ${parentRun.sessionId.slice(0, 8)}：${message}`)
+        // #157：root 冷恢复同样物化 agent，登记租约。
+        const release = input.leases?.acquire(parentRun.sessionId, 'recovery', { materialized: true })
+        try {
+          const resolved = await controller.resolveAgent(parentRun.sessionId)
+          if (resolved.error || !resolved.agent) {
+            const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error ?? 'agent missing')
+            throw new Error(`无法先加载子代理树 root ${parentRun.sessionId.slice(0, 8)}：${message}`)
+          }
+        } finally {
+          release?.()
         }
       }
     }
@@ -404,12 +423,19 @@ export function createHostRuntimeRecovery(input: {
     checkpointTimer.unref?.()
   }
 
+  const emptySummary = (skipped: string[]): RecoverySummary => ({
+    attached: [], resumed: [], preflightFailed: [], waitingConfirmation: [], delegated: [], awaitingConfirmation: [],
+    failed: [], skipped, deferred: [],
+  })
+
   const runOnce = async (): Promise<RecoverySummary> => {
-    if (running) {
-      return {
-        attached: [], resumed: [], preflightFailed: [], waitingConfirmation: [], delegated: [], awaitingConfirmation: [],
-        failed: [], skipped: ['busy'], deferred: [],
-      }
+    if (running) return emptySummary(['busy'])
+    if (input.memory?.isCritical()) {
+      // #157：内存临界不恢复。冷恢复 main / root 会把整段会话日志拉进堆；
+      // 推迟到下一轮，run 状态在 durable store 里不会丢。
+      log('宿主内存临界：本轮运行恢复推迟，避免把更多会话日志拉进堆。')
+      later(input.retryAfterMs ?? 60_000, async () => { await runOnce() })
+      return emptySummary(['host_memory_critical'])
     }
     running = true
     mainDeliveredThisWave.clear()

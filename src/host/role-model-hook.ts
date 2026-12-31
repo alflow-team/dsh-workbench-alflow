@@ -6,6 +6,7 @@ import { isFinalStatus } from '../domain/system-states'
 import { applyRoleModelToAgent, type ApplyRoleModelResult, type ModelCatalogServices } from './agent-session'
 import type { AgentLike, SessionControllerLike } from './platform-services'
 import { isMergeNode, nodeAgentTools, restrictToolsForAgent } from './tool-scope'
+import { pruneNodeSessionGrants } from '../tools'
 
 export interface AgentCreatedPayload {
   agent?: AgentLike
@@ -79,6 +80,8 @@ export async function handleAgentCreatedForRoleModel(
   if (!exactBinding) {
     try {
       await deps.service.bindNodeChild(target.ticket.id, target.nodeId, sessionId)
+      // #112 第 4c 项：bindNodeChild 成功后回收已退役会话的放行表 / 副作用发起登记（best-effort）。
+      await pruneNodeSessionGrants(deps.service)
     } catch (error) {
       deps.warn?.(`agent/created 自动绑定失败：#${target.ticket.number} ${target.nodeId}：${error instanceof Error ? error.message : String(error)}`)
     }

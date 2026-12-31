@@ -1765,6 +1765,8 @@ export interface RecordDeployOptions {
 export interface RecordDeployOutcome {
   ticket: Ticket
   autoAdvance?: DeployAutoAdvanceInfo
+  /** #112：本次 `alflow_record_deploy` 结算的 production-deploy 轮次（node 结算 / main-attested 代签结算）。 */
+  roundSettled?: { round: number; by: 'node' | 'main-attested' }
 }
 
 /** #72：自动派发没被拾取（跨设备，#41 B2）时 main 的代签路径。正文里必须写清 onBehalfOf.round + attestation。 */
@@ -9826,12 +9828,35 @@ export class WorkbenchService {
     if (ticket.workflowId === 'release-flow' && ticket.status === 'production-deploy') {
       // #106：发版节点子代理调用 record_deploy：先把它绑定的 production-deploy 轮次结算为 completed（source=node），
       // 再做 #72 自动推进；否则 moveTicket 会把仍开着的轮次标成 superseded。
-      if (actor === 'node') {
-        await this.settleProductionDeployRoundForNode(ticketId, options.actorSessionId, text, resolved)
+      // #112：main 路径向 node 对齐——当前 production-deploy 轮次打开（有 ref、无 finishedAt / supersededAt / interruptedAt）时，
+      // 先以 main-attested 代签结算该轮次，再走 #72 自动推进。轮次已结算 / 已取代 / 已中断时
+      // settleOpenProductionDeployRound 返回 undefined（不结算、无 roundSettled），但 #72 自动推进照常执行
+      // （与 76ff5aa 基线一致：关闭的轮次不是 openRound，moveTicket 不会抛 node_round_open）。
+      let roundSettled: RecordDeployOutcome['roundSettled']
+      let settleWarning: string | undefined
+      try {
+        roundSettled = await this.settleOpenProductionDeployRound(
+          ticketId,
+          actor === 'node' ? 'node' : 'main',
+          options.actorSessionId,
+          text,
+          resolved,
+          artifactSha256 || undefined,
+        )
+      } catch (error) {
+        settleWarning = `production-deploy 轮次结算失败：${error instanceof Error ? error.message : String(error)}`
+        console.warn(`[alflow-workbench] ${settleWarning}`)
       }
       const autoAdvance = await this.autoAdvanceAfterReleaseDeploy(ticketId, resolved, options.actorSessionId)
+      const autoAdvanceInfo = settleWarning
+        ? { ...autoAdvance.info, warning: [settleWarning, autoAdvance.info.warning].filter(Boolean).join('；') }
+        : autoAdvance.info
       this.triggerReleaseDeployReconcile(ticketId)
-      return { ticket: autoAdvance.ticket, autoAdvance: autoAdvance.info }
+      return {
+        ticket: autoAdvance.ticket,
+        autoAdvance: autoAdvanceInfo,
+        ...(roundSettled ? { roundSettled } : {}),
+      }
     }
     this.triggerReleaseDeployReconcile(ticketId)
     return { ticket }
@@ -9848,23 +9873,47 @@ export class WorkbenchService {
   }
 
   /**
-   * #106：发版节点子代理调用 alflow_record_deploy 后，先把当前 production-deploy 轮次结算为 completed
-   * （source=node，actorSessionId 指向本轮绑定会话），再走 #72 的 move + tester 派发，
-   * 避免 moveTicket 把还没结算的轮次标成 superseded。调用方不是本轮绑定会话则不动。
+   * #106 / #112：发版节点调用 alflow_record_deploy 后，先把当前打开的 production-deploy 轮次结算为 completed，
+   * 再走 #72 的 move + tester 派发，避免 moveTicket 把还没结算的轮次标成 superseded。
+   * - actor='node'：只结算 ref.sessionId === actorSessionId 的当前轮次（source=node → resultSource=node）；
+   * - actor='main'：结算任意打开的当前轮次（source=main + onBehalfOf + attestation → main-attested）。
+   * 两者都透传 artifactSha256（#112 第 1 项：deploymentScope 变体下 recordResult 需要指纹），
+   * 都故意不传 verdict（recordResult 对非 gate 的 pass 会自动流转；必须留到 #72 统一 move + 派 tester，
+   * 避免双推进）。返回结算到的轮次与结算方式；无打开轮次时返回 undefined。
    */
-  private async settleProductionDeployRoundForNode(
+  private async settleOpenProductionDeployRound(
     ticketId: string,
+    actor: 'node' | 'main',
     actorSessionId: string | undefined,
     summary: string,
     rev: string,
-  ): Promise<void> {
+    artifactSha256: string | undefined,
+  ): Promise<{ round: number; by: 'node' | 'main-attested' } | undefined> {
     const { state } = await this.store.snapshot()
     const ticket = this.getTicket(state, ticketId)
     const ref = ticket.nodeSessions?.['production-deploy']
-    if (!actorSessionId || !ref || ref.sessionId !== actorSessionId) return
-    if (ref.finishedAt || ref.supersededAt) return
-    // 故意不传 verdict：recordResult 对非 gate 的 pass 会自动流转；这里必须留到 #72 的
-    // autoAdvanceAfterReleaseDeploy 统一 move + 派 tester，避免双推进（autoAdvance 找不到边）。
+    if (!ref || ref.finishedAt || ref.supersededAt || ref.interruptedAt) return undefined
+    const shaField = artifactSha256 ? { artifactSha256 } : {}
+    if (actor === 'node') {
+      if (!actorSessionId || ref.sessionId !== actorSessionId) return undefined
+      await this.recordResult(
+        {
+          ticketId,
+          nodeId: 'production-deploy',
+          round: ref.round,
+          status: 'completed',
+          summary,
+          rev,
+          ...shaField,
+        },
+        { source: 'node', actorSessionId },
+      )
+      return { round: ref.round, by: 'node' }
+    }
+    // #112：main 向 node 对齐。main 在 production-deploy 轮次未结算时以 main-attested 代签结算当前轮次
+    // （不论该轮是否绑定子会话）；不传 actorSessionId：此时 main 不是「绑定会话」，也避免多查一次
+    // sessionRoundBinding（#112 第 6 项：main 路径该调用为 0 次）。attestation 写明 rev / sha 与轮次。
+    const attestation = `main 通过 alflow_record_deploy 直接记录实际部署 rev=${rev} sha256=${artifactSha256 ?? '（未提供）'}，据此结算 production-deploy 第 ${ref.round} 轮。`
     await this.recordResult(
       {
         ticketId,
@@ -9873,9 +9922,13 @@ export class WorkbenchService {
         status: 'completed',
         summary,
         rev,
+        ...shaField,
+        onBehalfOf: { round: ref.round },
+        attestation,
       },
-      { source: 'node', actorSessionId },
+      { source: 'main' },
     )
+    return { round: ref.round, by: 'main-attested' }
   }
 
   /**
@@ -15528,7 +15581,13 @@ export class WorkbenchService {
    * P1-7：repositoryId 指定关联仓库（缺省 primary，主仓库继续写 mergedRev / mergedAt）。
    * #30：子任务拒绝（subtask_merge_via_parent）；父任务还必须包含全部子任务分支（缺一条就拒绝 merge_missing_child_commit）。
    */
-  async recordMerge(ticketId: string, commit: string, summary?: string, repositoryId = 'primary'): Promise<Ticket> {
+  async recordMerge(
+    ticketId: string,
+    commit: string,
+    summary?: string,
+    repositoryId = 'primary',
+    options: { actor?: string; actorSessionId?: string; nodeId?: string; round?: number } = {},
+  ): Promise<Ticket> {
     const rev = String(commit ?? '').trim()
     if (!rev) throw new ServiceError('补录合并必须提供实际合入主干的 commit。', 422, 'merge_rev_required')
     const repoId = repositoryId.trim() || 'primary'
@@ -15598,8 +15657,12 @@ export class WorkbenchService {
       this.pushActivity(state2, {
         ticketId,
         type: 'merge',
-        actor: 'main',
+        // #112 第 5 项：按调用方记账（节点子会话 → agentName + actorSessionId / nodeId / round；main → main）。
+        actor: options.actor ?? 'main',
         text: `补录合并记录${repoId === 'primary' ? '' : `（仓库 ${binding!.name}）`}：commit ${resolved.slice(0, 12)}${summary ? `；${summary}` : ''}`,
+        ...(options.actorSessionId ? { actorSessionId: options.actorSessionId } : {}),
+        ...(options.nodeId ? { nodeId: options.nodeId } : {}),
+        ...(options.round !== undefined ? { round: options.round } : {}),
       })
       ticketOut = current
     })
@@ -16150,21 +16213,33 @@ export class WorkbenchService {
   }
 
   /**
-   * #40 F0：record_* 返回 record_actor_unbound 时留证。不改权限模型与错误码，只把「谁被拒、
-   * 调用方 id 从哪解析出来、目标轮次绑的是谁」写进活动流，便于定位错绑还是解析失败。
-   * 只记 id 前 8 位；同一轮同一（调用方前缀, 解析来源, 绑定前缀）只记一次。
+   * #40 F0 / #112：record_* 被拒留证（host comment）。#112 把 #40 的 record_actor_unbound 留证泛化到任意
+   * 拒绝码（当前 record_deploy_node_forbidden）：不改权限模型与错误码，只把「谁被拒、为何被拒」写进活动流。
+   * 只记 id 前 8 位；同票 / 同节点 / 同轮次 / 同文案只记一次。
    */
-  async recordUnboundDenial(
+  async recordCallerDenial(
     ticketId: string,
     nodeId: string,
-    input: { round?: number; callerPrefix: string; callerSource: string; boundPrefix: string; hasBound: boolean; boundPending: boolean },
+    input: {
+      code: string
+      round?: number
+      callerPrefix: string
+      callerSource: string
+      boundPrefix: string
+      hasBound: boolean
+      boundPending: boolean
+      ticketStatus?: string
+      /** record_deploy_node_forbidden 的拒绝原因（一句话，以「。」结尾）；缺省用通用文案。 */
+      detail?: string
+    },
   ): Promise<{ activity?: Activity; deduped: boolean }> {
-    const text =
-      `回写被拒（record_actor_unbound）：调用方会话 ${input.callerPrefix}（解析来源 ${input.callerSource}）` +
-      `不是节点「${nodeId}」第 ${input.round ?? '?'} 轮绑定的会话 ` +
-      (input.hasBound
-        ? `${input.boundPrefix}（${input.boundPending ? 'bindPending' : '已绑定'}）。权限模型不变，仅留证。`
-        : '（本轮尚未绑定会话）。权限模型不变，仅留证。')
+    const head = `回写被拒（${input.code}）：调用方会话 ${input.callerPrefix}（解析来源 ${input.callerSource}）`
+    const text = input.code === 'record_actor_unbound'
+      ? `${head}不是节点「${nodeId}」第 ${input.round ?? '?'} 轮绑定的会话 ` +
+        (input.hasBound
+          ? `${input.boundPrefix}（${input.boundPending ? 'bindPending' : '已绑定'}）。权限模型不变，仅留证。`
+          : '（本轮尚未绑定会话）。权限模型不变，仅留证。')
+      : `${head}${input.detail ?? `绑定节点「${nodeId}」不能写上线记录；票当前在「${input.ticketStatus ?? '?'}」。`}权限模型不变，仅留证。`
     let activity: Activity | undefined
     let deduped = false
     await this.store.update((state) => {
@@ -16188,6 +16263,15 @@ export class WorkbenchService {
       })
     })
     return { activity, deduped }
+  }
+
+  /** #40 F0：record_actor_unbound 留证（文案逐字不变）；泛化入口见 recordCallerDenial。 */
+  async recordUnboundDenial(
+    ticketId: string,
+    nodeId: string,
+    input: { round?: number; callerPrefix: string; callerSource: string; boundPrefix: string; hasBound: boolean; boundPending: boolean },
+  ): Promise<{ activity?: Activity; deduped: boolean }> {
+    return this.recordCallerDenial(ticketId, nodeId, { ...input, code: 'record_actor_unbound' })
   }
 
   /**

@@ -31,6 +31,10 @@ import { RoleRegistry, type RoleModelConfig } from '../src/roles/registry'
 import { createSecretStore } from '../src/store/secrets'
 import { readChildSurface, resolveChildByCatalog } from '../src/host/child-session'
 import { PlatformServices, agentIsRunning, interruptChild, sessionIdentityOf } from '../src/host/platform-services'
+import { createHostMemoryGovernor, resolveHostMemoryThresholds } from '../src/host/host-memory'
+import { getHeapStatistics } from 'node:v8'
+import { createAgentLeaseRegistry, pickDisposeOwned } from '../src/host/agent-lease'
+import { createSessionExistenceChecker } from '../src/host/session-existence'
 import { readAutomationPrompt, readProjectAutomations, setAutomationActive } from '../src/host/automation'
 import { createSettlementWatcher } from '../src/host/settlement'
 import { RELEASE_FACTS_INTERVAL_MS, runReleaseFactsReconciliation } from '../src/host/release-facts'
@@ -457,20 +461,94 @@ export function apply(ctx: HostContext, config: { root: string }) {
   })
   const failedSessionReads = new Map<string, { until: number; message: string }>()
   const cachedSessionEvents = new Map<string, { until: number; events: unknown[] }>()
-  const SESSION_READ_HEAP_LIMIT = 2_500 * 1024 * 1024
-  const hostUnderMemoryPressure = () => process.memoryUsage().heapUsed >= SESSION_READ_HEAP_LIMIT
+  /** #157：同一会话的并发读取合并成一次，避免多个轮询各自把整段日志拉进堆。 */
+  const inflightSessionReads = new Map<string, Promise<{ events?: unknown[] } | undefined>>()
+  const memoryLog = (message: string) => console.log(`[alflow-workbench] ${message}`)
+  const memoryWarn = (message: string) => console.warn(`[alflow-workbench] ${message}`)
+  /**
+   * #157：把 1.32.0 的单一 2.5 GB 软阈值换成有级别的调节器（normal / elevated / critical）。
+   * elevated 起停止大型历史会话读取 / 轮次回填 / 实时快照；critical 再停冷恢复探测与运行恢复波次，
+   * 并释放 AlFlow 自己冷恢复出来且已空闲的 agent（会话日志换出堆）。
+   */
+  const hostMemory = createHostMemoryGovernor({
+    log: memoryLog,
+    // 阈值按 V8 堆上限缩放（4 GB 上限 → 1.8 / 2.4 GB），可用环境变量覆盖。
+    ...resolveHostMemoryThresholds({
+      heapLimitBytes: (() => {
+        try {
+          return getHeapStatistics().heap_size_limit
+        } catch {
+          return undefined
+        }
+      })(),
+      env: process.env,
+    }),
+  })
+  const agentLeases = createAgentLeaseRegistry()
+  const sessionExistence = createSessionExistenceChecker({
+    query: () => PlatformServices.sessionQuery(ctx),
+    log: memoryLog,
+  })
+  const hostUnderMemoryPressure = () => hostMemory.isElevated()
+  /** 压力下清空 AlFlow 自己的会话缓存：缓存里是整段事件数组，留着只会继续占堆。 */
+  const dropSessionCaches = () => {
+    cachedSessionEvents.clear()
+    failedSessionReads.clear()
+  }
   const pruneSessionCaches = (now: number) => {
     for (const [sessionId, entry] of failedSessionReads) if (entry.until <= now) failedSessionReads.delete(sessionId)
     for (const [sessionId, entry] of cachedSessionEvents) if (entry.until <= now) cachedSessionEvents.delete(sessionId)
     while (failedSessionReads.size > 600) failedSessionReads.delete(failedSessionReads.keys().next().value!)
-    while (cachedSessionEvents.size > 600) cachedSessionEvents.delete(cachedSessionEvents.keys().next().value!)
+    // 事件缓存每条都是整段会话日志：600 条上限在多票并行时足以吃掉上 GB，这里收紧到 32。
+    while (cachedSessionEvents.size > 32) cachedSessionEvents.delete(cachedSessionEvents.keys().next().value!)
   }
+  /**
+   * #157：内存压力清扫。elevated 起清空会话缓存，并按 LRU 释放 AlFlow 自己冷恢复出来、
+   * 当前没有活动租约且宿主确认空闲的 agent；critical 时一个都不留。
+   */
+  let disposeUnavailableLogged = false
+  const sweepHostMemory = async (): Promise<void> => {
+    if (!hostMemory.isElevated()) return
+    dropSessionCaches()
+    const agents = PlatformServices.agents(ctx)
+    for (const entry of agentLeases.entries()) {
+      if (!agents?.get(entry.sessionId)) agentLeases.forget(entry.sessionId)
+    }
+    const disposeOwned = pickDisposeOwned(PlatformServices.sessionController(ctx))
+    if (!disposeOwned) {
+      if (!disposeUnavailableLogged) {
+        disposeUnavailableLogged = true
+        memoryLog('宿主内存压力：当前 DSH 不提供 disposeOwned，只清空 AlFlow 会话缓存，不释放冷恢复 agent。')
+      }
+      return
+    }
+    const released = await agentLeases.releaseIdle({
+      maxKeep: hostMemory.isCritical() ? 0 : 1,
+      isIdle: (sessionId) => {
+        const agent = agents?.get(sessionId)
+        return !!agent && !agentIsRunning(agent)
+      },
+      dispose: disposeOwned,
+    })
+    if (released.length) {
+      memoryLog(`宿主内存 ${hostMemory.level()}：释放 ${released.length} 个已空闲的冷恢复会话（${released.map((id) => id.slice(0, 8)).join('、')}）`)
+    }
+  }
+  const memorySweepTimer = setInterval(() => {
+    void sweepHostMemory().catch((error: unknown) => {
+      memoryWarn(`内存压力清扫失败：${error instanceof Error ? error.message : String(error)}`)
+    })
+  }, 30_000)
+  memorySweepTimer.unref?.()
+  ctx.effect?.(() => () => clearInterval(memorySweepTimer))
   const readSessionCached = async (
     query: ReturnType<typeof PlatformServices.sessionQuery>,
     sessionId: string,
     ttlMs = 0,
   ): Promise<{ events?: unknown[] } | undefined> => {
     if (!query?.readSession) return undefined
+    // 闭包里再取会丢类型收窄；这里先绑定一次。
+    const readSession = query.readSession.bind(query)
     const now = Date.now()
     const failed = failedSessionReads.get(sessionId)
     if (failed && failed.until > now) throw new Error(failed.message)
@@ -478,26 +556,39 @@ export function apply(ctx: HostContext, config: { root: string }) {
       const hit = cachedSessionEvents.get(sessionId)
       if (hit && hit.until > now) return { events: hit.events }
     }
+    if (hostUnderMemoryPressure()) {
+      const message = 'DSH 宿主内存接近上限，暂缓读取大型历史会话。'
+      failedSessionReads.set(sessionId, { until: now + 30_000, message })
+      // 压力下连缓存一起丢：留着只会让堆继续居高不下。
+      dropSessionCaches()
+      pruneSessionCaches(now)
+      throw new Error(message)
+    }
+    // #157：同一会话的并发读取合并成一次（多个轮询 / 结算 / 详情同时读同一大日志）。
+    const inflight = inflightSessionReads.get(sessionId)
+    if (inflight) return inflight
+    const pending = (async () => {
+      try {
+        const data = await readSession(sessionId)
+        failedSessionReads.delete(sessionId)
+        if (ttlMs > 0 && Array.isArray(data?.events) && !hostUnderMemoryPressure()) {
+          cachedSessionEvents.set(sessionId, { until: Date.now() + ttlMs, events: data.events })
+        }
+        pruneSessionCaches(Date.now())
+        return data
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        // 损坏/早已删除的会话在 60 秒内直接复用失败结果，避免每 2~3 秒反复解压大日志。
+        failedSessionReads.set(sessionId, { until: Date.now() + 60_000, message })
+        pruneSessionCaches(Date.now())
+        throw error
+      }
+    })()
+    inflightSessionReads.set(sessionId, pending)
     try {
-      if (hostUnderMemoryPressure()) {
-        const message = 'DSH 宿主内存接近上限，暂缓读取大型历史会话。'
-        failedSessionReads.set(sessionId, { until: now + 30_000, message })
-        pruneSessionCaches(now)
-        throw new Error(message)
-      }
-      const data = await query.readSession(sessionId)
-      failedSessionReads.delete(sessionId)
-      if (ttlMs > 0 && Array.isArray(data?.events)) {
-        cachedSessionEvents.set(sessionId, { until: now + ttlMs, events: data.events })
-      }
-      pruneSessionCaches(now)
-      return data
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      // 损坏/早已删除的会话在 60 秒内直接复用失败结果，避免每 2~3 秒反复解压大日志。
-      failedSessionReads.set(sessionId, { until: now + 60_000, message })
-      pruneSessionCaches(now)
-      throw error
+      return await pending
+    } finally {
+      if (inflightSessionReads.get(sessionId) === pending) inflightSessionReads.delete(sessionId)
     }
   }
   /** 本票 DSH 会话的工作区：归属设备侧作用域 ③（按当前 owner sessionId 在 workspaceRegistry 里反查，缺 owner 才回落 creator）。 */
@@ -682,6 +773,9 @@ export function apply(ctx: HostContext, config: { root: string }) {
     ctx,
     service,
     store: runtimeStore,
+    // #157：内存临界时整波推迟恢复；冷恢复出来的 agent 登记租约，压力下可释放。
+    memory: hostMemory,
+    leases: agentLeases,
     // Minimal host-test doubles have neither service lookup nor effects. A real
     // DSH context exposes ctx.get even when its Cordis effect helper is absent.
     ...(typeof ctx.get === 'function' || typeof ctx.effect === 'function'
@@ -2240,6 +2334,10 @@ export function apply(ctx: HostContext, config: { root: string }) {
           getAgents: () => PlatformServices.agents(ctx),
           getSessionController: () => PlatformServices.sessionController({ get }),
           getSubagents: () => PlatformServices.subagents(scoped),
+          // #157：编排会话可达性改查会话目录（不物化 agent）；内存临界不再探测。
+          sessionExists: (sessionId) => sessionExistence.check(sessionId),
+          memory: hostMemory,
+          leases: agentLeases,
           // #80 审查 r5 B2：陈旧 running 预检需要会话事件（结构化 429）；与 settlement 用同一个 sessionQuery。
           readSession: async (id) => sessionQuery?.readSession?.(id),
           bootAfterMs: 15_000,

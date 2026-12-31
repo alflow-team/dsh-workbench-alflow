@@ -14914,9 +14914,9 @@ ${project.setupCommands.join("\n")}`,
     };
     if (parent0.integration?.status === "conflict") {
       const conflictRepo = repos.find((repo) => repo.id === (parent0.integration?.conflict?.repositoryId ?? "primary"));
-      const usable = conflictRepo ? await runGit(conflictRepo.worktree.path, ["rev-parse", "HEAD"]).then(() => true).catch(() => false) : false;
-      const held = usable && !!conflictRepo && !!await mergeHeadOf(conflictRepo.worktree.path);
-      if (!abortOnConflict && (!usable || held || !parent0.integration.conflict?.aborted)) return { status: "conflict", ticket: await latest() };
+      const usable2 = conflictRepo ? await runGit(conflictRepo.worktree.path, ["rev-parse", "HEAD"]).then(() => true).catch(() => false) : false;
+      const held = usable2 && !!conflictRepo && !!await mergeHeadOf(conflictRepo.worktree.path);
+      if (!abortOnConflict && (!usable2 || held || !parent0.integration.conflict?.aborted)) return { status: "conflict", ticket: await latest() };
       if (abortOnConflict && held) return { status: "conflict", ticket: await latest() };
     }
     if (abortOnConflict) {
@@ -17100,12 +17100,29 @@ ${body}`,
     });
     if (artifactSha256) await this.appendReleaseDeployRecord(ticket, project, resolved, artifactSha256);
     if (ticket.workflowId === "release-flow" && ticket.status === "production-deploy") {
-      if (actor === "node") {
-        await this.settleProductionDeployRoundForNode(ticketId, options.actorSessionId, text8, resolved);
+      let roundSettled;
+      let settleWarning;
+      try {
+        roundSettled = await this.settleOpenProductionDeployRound(
+          ticketId,
+          actor === "node" ? "node" : "main",
+          options.actorSessionId,
+          text8,
+          resolved,
+          artifactSha256 || void 0
+        );
+      } catch (error) {
+        settleWarning = `production-deploy \u8F6E\u6B21\u7ED3\u7B97\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`;
+        console.warn(`[alflow-workbench] ${settleWarning}`);
       }
       const autoAdvance = await this.autoAdvanceAfterReleaseDeploy(ticketId, resolved, options.actorSessionId);
+      const autoAdvanceInfo = settleWarning ? { ...autoAdvance.info, warning: [settleWarning, autoAdvance.info.warning].filter(Boolean).join("\uFF1B") } : autoAdvance.info;
       this.triggerReleaseDeployReconcile(ticketId);
-      return { ticket: autoAdvance.ticket, autoAdvance: autoAdvance.info };
+      return {
+        ticket: autoAdvance.ticket,
+        autoAdvance: autoAdvanceInfo,
+        ...roundSettled ? { roundSettled } : {}
+      };
     }
     this.triggerReleaseDeployReconcile(ticketId);
     return { ticket };
@@ -17120,16 +17137,37 @@ ${body}`,
     }
   }
   /**
-   * #106：发版节点子代理调用 alflow_record_deploy 后，先把当前 production-deploy 轮次结算为 completed
-   * （source=node，actorSessionId 指向本轮绑定会话），再走 #72 的 move + tester 派发，
-   * 避免 moveTicket 把还没结算的轮次标成 superseded。调用方不是本轮绑定会话则不动。
+   * #106 / #112：发版节点调用 alflow_record_deploy 后，先把当前打开的 production-deploy 轮次结算为 completed，
+   * 再走 #72 的 move + tester 派发，避免 moveTicket 把还没结算的轮次标成 superseded。
+   * - actor='node'：只结算 ref.sessionId === actorSessionId 的当前轮次（source=node → resultSource=node）；
+   * - actor='main'：结算任意打开的当前轮次（source=main + onBehalfOf + attestation → main-attested）。
+   * 两者都透传 artifactSha256（#112 第 1 项：deploymentScope 变体下 recordResult 需要指纹），
+   * 都故意不传 verdict（recordResult 对非 gate 的 pass 会自动流转；必须留到 #72 统一 move + 派 tester，
+   * 避免双推进）。返回结算到的轮次与结算方式；无打开轮次时返回 undefined。
    */
-  async settleProductionDeployRoundForNode(ticketId, actorSessionId, summary, rev) {
+  async settleOpenProductionDeployRound(ticketId, actor, actorSessionId, summary, rev, artifactSha256) {
     const { state } = await this.store.snapshot();
     const ticket = this.getTicket(state, ticketId);
     const ref = ticket.nodeSessions?.["production-deploy"];
-    if (!actorSessionId || !ref || ref.sessionId !== actorSessionId) return;
-    if (ref.finishedAt || ref.supersededAt) return;
+    if (!ref || ref.finishedAt || ref.supersededAt || ref.interruptedAt) return void 0;
+    const shaField = artifactSha256 ? { artifactSha256 } : {};
+    if (actor === "node") {
+      if (!actorSessionId || ref.sessionId !== actorSessionId) return void 0;
+      await this.recordResult(
+        {
+          ticketId,
+          nodeId: "production-deploy",
+          round: ref.round,
+          status: "completed",
+          summary,
+          rev,
+          ...shaField
+        },
+        { source: "node", actorSessionId }
+      );
+      return { round: ref.round, by: "node" };
+    }
+    const attestation = `main \u901A\u8FC7 alflow_record_deploy \u76F4\u63A5\u8BB0\u5F55\u5B9E\u9645\u90E8\u7F72 rev=${rev} sha256=${artifactSha256 ?? "\uFF08\u672A\u63D0\u4F9B\uFF09"}\uFF0C\u636E\u6B64\u7ED3\u7B97 production-deploy \u7B2C ${ref.round} \u8F6E\u3002`;
     await this.recordResult(
       {
         ticketId,
@@ -17137,10 +17175,14 @@ ${body}`,
         round: ref.round,
         status: "completed",
         summary,
-        rev
+        rev,
+        ...shaField,
+        onBehalfOf: { round: ref.round },
+        attestation
       },
-      { source: "node", actorSessionId }
+      { source: "main" }
     );
+    return { round: ref.round, by: "main-attested" };
   }
   /**
    * #72：record_deploy 成功后 release-flow 的引擎层自动推进。
@@ -21741,7 +21783,7 @@ ${line}
    * P1-7：repositoryId 指定关联仓库（缺省 primary，主仓库继续写 mergedRev / mergedAt）。
    * #30：子任务拒绝（subtask_merge_via_parent）；父任务还必须包含全部子任务分支（缺一条就拒绝 merge_missing_child_commit）。
    */
-  async recordMerge(ticketId, commit, summary, repositoryId = "primary") {
+  async recordMerge(ticketId, commit, summary, repositoryId = "primary", options = {}) {
     const rev = String(commit ?? "").trim();
     if (!rev) throw new ServiceError("\u8865\u5F55\u5408\u5E76\u5FC5\u987B\u63D0\u4F9B\u5B9E\u9645\u5408\u5165\u4E3B\u5E72\u7684 commit\u3002", 422, "merge_rev_required");
     const repoId = repositoryId.trim() || "primary";
@@ -21803,8 +21845,12 @@ ${line}
       this.pushActivity(state2, {
         ticketId,
         type: "merge",
-        actor: "main",
-        text: `\u8865\u5F55\u5408\u5E76\u8BB0\u5F55${repoId === "primary" ? "" : `\uFF08\u4ED3\u5E93 ${binding.name}\uFF09`}\uFF1Acommit ${resolved.slice(0, 12)}${summary ? `\uFF1B${summary}` : ""}`
+        // #112 第 5 项：按调用方记账（节点子会话 → agentName + actorSessionId / nodeId / round；main → main）。
+        actor: options.actor ?? "main",
+        text: `\u8865\u5F55\u5408\u5E76\u8BB0\u5F55${repoId === "primary" ? "" : `\uFF08\u4ED3\u5E93 ${binding.name}\uFF09`}\uFF1Acommit ${resolved.slice(0, 12)}${summary ? `\uFF1B${summary}` : ""}`,
+        ...options.actorSessionId ? { actorSessionId: options.actorSessionId } : {},
+        ...options.nodeId ? { nodeId: options.nodeId } : {},
+        ...options.round !== void 0 ? { round: options.round } : {}
       });
       ticketOut = current;
     });
@@ -22242,12 +22288,13 @@ ${envSkippedNoWorktree ? "\u9879\u76EE\u914D\u4E86\u6D4B\u8BD5\u73AF\u5883\u6A21
     return void 0;
   }
   /**
-   * #40 F0：record_* 返回 record_actor_unbound 时留证。不改权限模型与错误码，只把「谁被拒、
-   * 调用方 id 从哪解析出来、目标轮次绑的是谁」写进活动流，便于定位错绑还是解析失败。
-   * 只记 id 前 8 位；同一轮同一（调用方前缀, 解析来源, 绑定前缀）只记一次。
+   * #40 F0 / #112：record_* 被拒留证（host comment）。#112 把 #40 的 record_actor_unbound 留证泛化到任意
+   * 拒绝码（当前 record_deploy_node_forbidden）：不改权限模型与错误码，只把「谁被拒、为何被拒」写进活动流。
+   * 只记 id 前 8 位；同票 / 同节点 / 同轮次 / 同文案只记一次。
    */
-  async recordUnboundDenial(ticketId, nodeId, input) {
-    const text8 = `\u56DE\u5199\u88AB\u62D2\uFF08record_actor_unbound\uFF09\uFF1A\u8C03\u7528\u65B9\u4F1A\u8BDD ${input.callerPrefix}\uFF08\u89E3\u6790\u6765\u6E90 ${input.callerSource}\uFF09\u4E0D\u662F\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${input.round ?? "?"} \u8F6E\u7ED1\u5B9A\u7684\u4F1A\u8BDD ` + (input.hasBound ? `${input.boundPrefix}\uFF08${input.boundPending ? "bindPending" : "\u5DF2\u7ED1\u5B9A"}\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002` : "\uFF08\u672C\u8F6E\u5C1A\u672A\u7ED1\u5B9A\u4F1A\u8BDD\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002");
+  async recordCallerDenial(ticketId, nodeId, input) {
+    const head = `\u56DE\u5199\u88AB\u62D2\uFF08${input.code}\uFF09\uFF1A\u8C03\u7528\u65B9\u4F1A\u8BDD ${input.callerPrefix}\uFF08\u89E3\u6790\u6765\u6E90 ${input.callerSource}\uFF09`;
+    const text8 = input.code === "record_actor_unbound" ? `${head}\u4E0D\u662F\u8282\u70B9\u300C${nodeId}\u300D\u7B2C ${input.round ?? "?"} \u8F6E\u7ED1\u5B9A\u7684\u4F1A\u8BDD ` + (input.hasBound ? `${input.boundPrefix}\uFF08${input.boundPending ? "bindPending" : "\u5DF2\u7ED1\u5B9A"}\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002` : "\uFF08\u672C\u8F6E\u5C1A\u672A\u7ED1\u5B9A\u4F1A\u8BDD\uFF09\u3002\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002") : `${head}${input.detail ?? `\u7ED1\u5B9A\u8282\u70B9\u300C${nodeId}\u300D\u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u7968\u5F53\u524D\u5728\u300C${input.ticketStatus ?? "?"}\u300D\u3002`}\u6743\u9650\u6A21\u578B\u4E0D\u53D8\uFF0C\u4EC5\u7559\u8BC1\u3002`;
     let activity;
     let deduped = false;
     await this.store.update((state) => {
@@ -22271,6 +22318,10 @@ ${envSkippedNoWorktree ? "\u9879\u76EE\u914D\u4E86\u6D4B\u8BD5\u73AF\u5883\u6A21
       });
     });
     return { activity, deduped };
+  }
+  /** #40 F0：record_actor_unbound 留证（文案逐字不变）；泛化入口见 recordCallerDenial。 */
+  async recordUnboundDenial(ticketId, nodeId, input) {
+    return this.recordCallerDenial(ticketId, nodeId, { ...input, code: "record_actor_unbound" });
   }
   /**
    * #148 F5：record_* 工具的所有拒绝码留证（#40 F0 只覆盖了 record_actor_unbound）。
@@ -30500,7 +30551,7 @@ function toolAbortedBeforeDispatchResult(prior) {
 }
 
 // package.json
-var version2 = "1.36.65";
+var version2 = "1.36.68";
 
 // src/host/child-session.ts
 async function listChildCatalog(parentSessionId, sources) {
@@ -31756,6 +31807,23 @@ async function denyRecordCaller(deps) {
   }
   return recordCallerDenied(void 0);
 }
+async function recordDeployNodeForbiddenDenial(deps) {
+  const ref = deps.ticket.nodeSessions?.[deps.binding.nodeId];
+  try {
+    await deps.service.recordCallerDenial(deps.ticket.id, deps.binding.nodeId, {
+      code: "record_deploy_node_forbidden",
+      round: deps.binding.round,
+      callerPrefix: sessionPrefix(deps.actorSessionId),
+      callerSource: deps.actorSource,
+      boundPrefix: sessionPrefix(ref?.sessionId),
+      hasBound: !!ref?.sessionId,
+      boundPending: !!ref && (!!ref.bindPending || !ref.sessionId),
+      ticketStatus: deps.ticket.status,
+      detail: deps.detail
+    });
+  } catch {
+  }
+}
 var objectOutput = {
   // 作者侧无约束 JSON：返回值经 JSON 往返去掉 undefined，符合工具输出的 JSON 语义。
   schema: { type: "json" },
@@ -32092,6 +32160,21 @@ function allowNodeSession(sessionId, tools) {
   if (!sessionId) return;
   nodeToolSessions.set(sessionId, new Set(tools));
 }
+async function pruneNodeSessionGrants(service) {
+  try {
+    const { state } = await service.snapshot();
+    for (const sessionId of [...nodeToolSessions.keys()]) {
+      const binding = service.sessionRoundBindingInState(state, sessionId);
+      if (!binding || binding.superseded) nodeToolSessions.delete(sessionId);
+    }
+    for (const [operationId, registration] of [...nodeSideEffectTickets]) {
+      const binding = service.sessionRoundBindingInState(state, registration.sessionId);
+      if (!binding || binding.superseded) nodeSideEffectTickets.delete(operationId);
+    }
+  } catch {
+  }
+}
+var nodeSideEffectTickets = /* @__PURE__ */ new Map();
 async function gateNodeCaller(service, actorSessionId, isRegularSession, action = { verb: "\u767B\u8BB0 / \u7ED3\u6E05\u526F\u4F5C\u7528", tools: "\u526F\u4F5C\u7528\u767B\u8BB0 / \u7ED3\u6E05\u5DE5\u5177" }) {
   if (await isRegularSession(actorSessionId)) return { blocked: false, regular: true };
   const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : void 0;
@@ -32567,7 +32650,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
   tools.register(
     defineTool({
       name: "alflow_record_deploy",
-      description: "\u8BB0\u5F55\u4E00\u6B21\u4E0A\u7EBF\u3002main \u76F4\u63A5\u4E0A\u7EBF\uFF08hotfix / \u6536\u7F16 / \u672C\u5730\u5305\u4EA4\u4ED8\uFF09\u6216 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5B50\u4EE3\u7406\u53EF\u4EE5\u8C03\u7528\uFF08stocking / release-plan \u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF09\uFF1B\u6309\u8C03\u7528\u65B9\u8BB0\u8D26\uFF1Amain \u8BB0 main \u76F4\u63A5\u6267\u884C\uFF0C\u8282\u70B9\u5B50\u4EE3\u7406\u8BB0\u8BE5\u8F6E\u5B50\u4F1A\u8BDD\u3002\u5199\u4E00\u6761 deploy \u6D3B\u52A8\u548C ticket.deployedAt\uFF0C\u8BE6\u60C5\u300C\u6267\u884C\u8BB0\u5F55\u300D\u663E\u793A\u300C\u4E0A\u7EBF\u8BB0\u5F55\uFF08\u2026\uFF09\u300D\u3002\u3010\u4E0A\u7EBF\u7EAA\u5F8B\u3011\u53EA\u6709\u786E\u8BA4\u90E8\u7F72\u6210\u529F\u5E76\u5B8C\u6210\u5065\u5EB7\u68C0\u67E5\u540E\u624D\u8C03\u7528\uFF1Brev \u5FC5\u586B\uFF0C\u5FC5\u987B\u662F\u5B9E\u9645\u90E8\u7F72\u7684 commit\uFF08\u4E0D\u662F\u5F53\u524D HEAD\uFF09\uFF0C\u683C\u5F0F\u4E3A 7\u201340 \u4F4D\u5341\u516D\u8FDB\u5236 SHA\uFF08\u975E\u6CD5 \u2192 422 rev_invalid\uFF0C\u6821\u9A8C\u5148\u4E8E\u4EFB\u4F55\u5199\uFF1A\u4E0D\u5199\u7968 / \u6D3B\u52A8 / \u53D1\u7248\u8BB0\u5F55\uFF09\uFF0C\u4F1A\u6821\u9A8C\u5B83\u5728\u53D1\u5E03\u5206\u652F\u7956\u5148\u94FE\u4E0A\u4E14\u5305\u542B\u4EFB\u52A1\u5206\u652F\u3002main \u5982\u5DF2\u6839\u636E\u7528\u6237\u8981\u6C42\u548C\u771F\u5B9E\u90E8\u7F72\u7ED3\u679C\u4F5C\u5224\u65AD\uFF0C\u53EF\u586B\u5199 overrideReason \u8986\u76D6\u5173\u952E\u90E8\u7F72\u8282\u70B9\u6216\u7248\u672C\u7956\u5148\u7B56\u7565\uFF1B\u4E0D\u4F1A\u4F2A\u9020\u90E8\u7F72\u4E8B\u5B9E\uFF1B\u8282\u70B9\u5B50\u4EE3\u7406\u4E0D\u80FD\u4F7F\u7528 overrideReason\u3002summary \u5FC5\u987B\u5199\u6E05\u7248\u672C / commit / \u73AF\u5883 / \u9A8C\u8BC1\u7ED3\u679C\u3002#70 C\uFF08v3.2\uFF09\uFF1A\u53D1\u7248\u7968\uFF08release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u5FC5\u987B\u5148\u6709\u4E0E\u5F53\u524D release.plan \u5339\u914D\u7684 approved release.approval\uFF0C\u5426\u5219 403 release_approval_required\uFF08\u666E\u901A overrideReason \u4E0D\u80FD\u7ED5\u8FC7\u6B64\u95F8\u95E8\uFF09\uFF1B\u5931\u8D25\u65F6\u4E0D\u5199 deployed* / \u4E0D\u5199 deploy \u6D3B\u52A8 / \u4E0D\u8FFD\u52A0\u53D1\u7248\u8BB0\u5F55 / \u4E0D\u81EA\u52A8\u63A8\u8FDB\u3002#70 v3.7\uFF08M9\uFF09\uFF1A\u66FE\u5904\u5728\u5E26 release \u5BA1\u6279\u95E8\u7981\u5FEB\u7167\u91CC\u7684\u7968\uFF08releaseGateSeen\uFF09\uFF0C\u5373\u4F7F\u4E4B\u540E\u8FC1\u5230\u65E0\u95E8\u7981\u6D41\u7A0B / \u6A21\u677F\u6539\u7248\u628A\u95E8\u7981\u4ECE\u5FEB\u7167\u62C6\u6389\uFF0C\u90E8\u7F72\u4E8B\u5B9E\u5199\u5165\u4ECD\u8981\u6C42\u5339\u914D\u5F53\u524D release.plan \u7684 approved release.approval\uFF0C\u5426\u5219\u540C\u6837 403 release_approval_required\uFF08\u5F53\u524D\u5FEB\u7167\u4ECD\u542B\u95E8\u7981\u7684\u9ED8\u8BA4\u6A21\u677F\u53D1\u7248\u524D\u8282\u70B9 hotfix \u53E3\u5F84\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002#70 D\uFF1A\u53D1\u7248\u7968\u7684 rev \u5FC5\u987B\u7B49\u4E8E\u53D1\u5E03\u51C6\u5907\u767B\u8BB0\u7684 release.plan.commit\uFF0C\u5426\u5219 422 deploy_commit_mismatch\uFF08\u53EF\u586B overrideReason \u663E\u5F0F\u767B\u8BB0\u5DEE\u5F02\uFF09\uFF1B\u53D1\u7248\u7968\u5FC5\u987B\u5E26 artifactSha256\uFF0864 hex\uFF09\uFF0C\u843D ticket.deployedArtifactSha256 \u5E76\u5199\u5165 deploy \u6D3B\u52A8\uFF0Cdocs/releases/<version>.md \u5B58\u5728\u65F6\u81EA\u52A8\u8FFD\u52A0\u300C\u5B9E\u9645\u90E8\u7F72\u300D\u884C\uFF08\u4E0D\u521B\u5EFA\u6587\u4EF6\uFF09\u3002\u90E8\u7F72\u5931\u8D25\u4E0D\u8981\u8C03\u7528\uFF0C\u6539\u7528 alflow_record_result(status: failed|blocked) \u5E76\u8BF4\u660E\u5F71\u54CD\u8303\u56F4\u3002\u3010#72 \u81EA\u52A8\u63A8\u8FDB\u3011\u6210\u529F\u540E\u82E5\u7968\u5728 release-flow \u7684 production-deploy \u8282\u70B9\uFF0C\u4F1A\u6CBF\u7528\u5DF2\u901A\u8FC7\u7684\u53D1\u5E03\u6388\u6743\u81EA\u52A8 move \u5230 production-smoke\uFF0C\u5E76\u751F\u6210 production-smoke \u7684 tester \u6D3E\u53D1\u5DE5\u4F5C\u9879\uFF08autoDispatch=false \u4E5F\u4F1A\uFF09\u2014\u2014\u4E0D\u9700\u8981 main \u518D\u624B\u52A8 alflow_move_ticket\u3002\u8282\u70B9\u5B50\u4EE3\u7406\u8C03\u7528\u65F6\u5148\u628A\u5F53\u524D production-deploy \u8F6E\u6B21\u7ED3\u7B97\u4E3A completed\uFF08resultSource=node\uFF09\u518D\u81EA\u52A8\u63A8\u8FDB\uFF0C\u4E0D\u4F1A\u628A\u5B83\u7559\u6210 superseded\u3002\u8FD4\u56DE autoAdvance.dispatch \u662F\u6D3E\u53D1\u9879\u56DE\u6267\uFF1B\u82E5\u8DE8\u8BBE\u5907\u4E0D\u62FE\u53D6\uFF08#41 B2\uFF09\uFF0CautoAdvance.hint \u7ED9\u51FA main \u4EE3\u7B7E\u8DEF\u5F84\uFF08alflow_record_node_result + onBehalfOf.round + attestation\uFF09\u3002\u975E production-deploy \u8282\u70B9\u884C\u4E3A\u4E0D\u53D8\u3002",
+      description: "\u8BB0\u5F55\u4E00\u6B21\u4E0A\u7EBF\u3002main \u76F4\u63A5\u4E0A\u7EBF\uFF08hotfix / \u6536\u7F16 / \u672C\u5730\u5305\u4EA4\u4ED8\uFF09\u6216 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5B50\u4EE3\u7406\u53EF\u4EE5\u8C03\u7528\uFF08stocking / release-plan \u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF09\uFF1B\u6309\u8C03\u7528\u65B9\u8BB0\u8D26\uFF1Amain \u8BB0 main \u76F4\u63A5\u6267\u884C\uFF0C\u8282\u70B9\u5B50\u4EE3\u7406\u8BB0\u8BE5\u8F6E\u5B50\u4F1A\u8BDD\u3002\u5199\u4E00\u6761 deploy \u6D3B\u52A8\u548C ticket.deployedAt\uFF0C\u8BE6\u60C5\u300C\u6267\u884C\u8BB0\u5F55\u300D\u663E\u793A\u300C\u4E0A\u7EBF\u8BB0\u5F55\uFF08\u2026\uFF09\u300D\u3002\u3010\u4E0A\u7EBF\u7EAA\u5F8B\u3011\u53EA\u6709\u786E\u8BA4\u90E8\u7F72\u6210\u529F\u5E76\u5B8C\u6210\u5065\u5EB7\u68C0\u67E5\u540E\u624D\u8C03\u7528\uFF1Brev \u5FC5\u586B\uFF0C\u5FC5\u987B\u662F\u5B9E\u9645\u90E8\u7F72\u7684 commit\uFF08\u4E0D\u662F\u5F53\u524D HEAD\uFF09\uFF0C\u683C\u5F0F\u4E3A 7\u201340 \u4F4D\u5341\u516D\u8FDB\u5236 SHA\uFF08\u975E\u6CD5 \u2192 422 rev_invalid\uFF0C\u6821\u9A8C\u5148\u4E8E\u4EFB\u4F55\u5199\uFF1A\u4E0D\u5199\u7968 / \u6D3B\u52A8 / \u53D1\u7248\u8BB0\u5F55\uFF09\uFF0C\u4F1A\u6821\u9A8C\u5B83\u5728\u53D1\u5E03\u5206\u652F\u7956\u5148\u94FE\u4E0A\u4E14\u5305\u542B\u4EFB\u52A1\u5206\u652F\u3002main \u5982\u5DF2\u6839\u636E\u7528\u6237\u8981\u6C42\u548C\u771F\u5B9E\u90E8\u7F72\u7ED3\u679C\u4F5C\u5224\u65AD\uFF0C\u53EF\u586B\u5199 overrideReason \u8986\u76D6\u5173\u952E\u90E8\u7F72\u8282\u70B9\u6216\u7248\u672C\u7956\u5148\u7B56\u7565\uFF1B\u4E0D\u4F1A\u4F2A\u9020\u90E8\u7F72\u4E8B\u5B9E\uFF1B\u8282\u70B9\u5B50\u4EE3\u7406\u4E0D\u80FD\u4F7F\u7528 overrideReason\u3002summary \u5FC5\u987B\u5199\u6E05\u7248\u672C / commit / \u73AF\u5883 / \u9A8C\u8BC1\u7ED3\u679C\u3002#70 C\uFF08v3.2\uFF09\uFF1A\u53D1\u7248\u7968\uFF08release.plan / \u53D1\u7248\u8EAB\u4EFD\uFF09\u5FC5\u987B\u5148\u6709\u4E0E\u5F53\u524D release.plan \u5339\u914D\u7684 approved release.approval\uFF0C\u5426\u5219 403 release_approval_required\uFF08\u666E\u901A overrideReason \u4E0D\u80FD\u7ED5\u8FC7\u6B64\u95F8\u95E8\uFF09\uFF1B\u5931\u8D25\u65F6\u4E0D\u5199 deployed* / \u4E0D\u5199 deploy \u6D3B\u52A8 / \u4E0D\u8FFD\u52A0\u53D1\u7248\u8BB0\u5F55 / \u4E0D\u81EA\u52A8\u63A8\u8FDB\u3002#70 v3.7\uFF08M9\uFF09\uFF1A\u66FE\u5904\u5728\u5E26 release \u5BA1\u6279\u95E8\u7981\u5FEB\u7167\u91CC\u7684\u7968\uFF08releaseGateSeen\uFF09\uFF0C\u5373\u4F7F\u4E4B\u540E\u8FC1\u5230\u65E0\u95E8\u7981\u6D41\u7A0B / \u6A21\u677F\u6539\u7248\u628A\u95E8\u7981\u4ECE\u5FEB\u7167\u62C6\u6389\uFF0C\u90E8\u7F72\u4E8B\u5B9E\u5199\u5165\u4ECD\u8981\u6C42\u5339\u914D\u5F53\u524D release.plan \u7684 approved release.approval\uFF0C\u5426\u5219\u540C\u6837 403 release_approval_required\uFF08\u5F53\u524D\u5FEB\u7167\u4ECD\u542B\u95E8\u7981\u7684\u9ED8\u8BA4\u6A21\u677F\u53D1\u7248\u524D\u8282\u70B9 hotfix \u53E3\u5F84\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002#70 D\uFF1A\u53D1\u7248\u7968\u7684 rev \u5FC5\u987B\u7B49\u4E8E\u53D1\u5E03\u51C6\u5907\u767B\u8BB0\u7684 release.plan.commit\uFF0C\u5426\u5219 422 deploy_commit_mismatch\uFF08\u53EF\u586B overrideReason \u663E\u5F0F\u767B\u8BB0\u5DEE\u5F02\uFF09\uFF1B\u53D1\u7248\u7968\u5FC5\u987B\u5E26 artifactSha256\uFF0864 hex\uFF09\uFF0C\u843D ticket.deployedArtifactSha256 \u5E76\u5199\u5165 deploy \u6D3B\u52A8\uFF0Cdocs/releases/<version>.md \u5B58\u5728\u65F6\u81EA\u52A8\u8FFD\u52A0\u300C\u5B9E\u9645\u90E8\u7F72\u300D\u884C\uFF08\u4E0D\u521B\u5EFA\u6587\u4EF6\uFF09\u3002\u90E8\u7F72\u5931\u8D25\u4E0D\u8981\u8C03\u7528\uFF0C\u6539\u7528 alflow_record_result(status: failed|blocked) \u5E76\u8BF4\u660E\u5F71\u54CD\u8303\u56F4\u3002\u3010#72 \u81EA\u52A8\u63A8\u8FDB\u3011\u6210\u529F\u540E\u82E5\u7968\u5728 release-flow \u7684 production-deploy \u8282\u70B9\uFF0C\u4F1A\u6CBF\u7528\u5DF2\u901A\u8FC7\u7684\u53D1\u5E03\u6388\u6743\u81EA\u52A8 move \u5230 production-smoke\uFF0C\u5E76\u751F\u6210 production-smoke \u7684 tester \u6D3E\u53D1\u5DE5\u4F5C\u9879\uFF08autoDispatch=false \u4E5F\u4F1A\uFF09\u2014\u2014\u4E0D\u9700\u8981 main \u518D\u624B\u52A8 alflow_move_ticket\u3002\u8282\u70B9\u5B50\u4EE3\u7406\u8C03\u7528\u65F6\u5148\u628A\u5F53\u524D production-deploy \u8F6E\u6B21\u7ED3\u7B97\u4E3A completed\uFF08resultSource=node\uFF09\u518D\u81EA\u52A8\u63A8\u8FDB\uFF0C\u4E0D\u4F1A\u628A\u5B83\u7559\u6210 superseded\u3002#112\uFF1Amain \u5728 production-deploy \u8F6E\u6B21\u672A\u7ED3\u7B97\u65F6\u4E5F\u4F1A\u5148\u4EE5 main-attested \u4EE3\u7B7E\u7ED3\u7B97\u8BE5\u8F6E\u6B21\u518D\u81EA\u52A8\u63A8\u8FDB\uFF08\u7ED3\u7B97\u5931\u8D25\u53EA\u544A\u8B66\uFF0Cdeploy \u5DF2\u843D\u8D26\u4E0D\u56DE\u6EDA\uFF09\uFF1B\u8F6E\u6B21\u5DF2\u7ED3\u7B97 / \u5DF2\u53D6\u4EE3 / \u5DF2\u4E2D\u65AD\u65F6\u4E0D\u7ED3\u7B97\u3001\u65E0 roundSettled\uFF0C\u4F46\u7167\u5E38 #72 \u81EA\u52A8\u63A8\u8FDB\uFF08\u4E0E\u57FA\u7EBF\u4E00\u81F4\uFF09\uFF1B\u8FD4\u56DE roundSettled={round, by: node | main-attested} \u6807\u660E\u672C\u6B21\u7ED3\u7B97\u7684\u8F6E\u6B21\u4E0E\u7ED3\u7B97\u65B9\u5F0F\u3002\u8FD4\u56DE autoAdvance.dispatch \u662F\u6D3E\u53D1\u9879\u56DE\u6267\uFF1B\u82E5\u8DE8\u8BBE\u5907\u4E0D\u62FE\u53D6\uFF08#41 B2\uFF09\uFF0CautoAdvance.hint \u7ED9\u51FA main \u4EE3\u7B7E\u8DEF\u5F84\uFF08alflow_record_node_result + onBehalfOf.round + attestation\uFF09\u3002\u975E production-deploy \u8282\u70B9\u884C\u4E3A\u4E0D\u53D8\u3002",
       parameters: {
         ticketId: { type: "string", required: true, description: "\u4EFB\u52A1 id" },
         summary: { type: "string", required: true, description: "\u4E0A\u7EBF\u8BF4\u660E\uFF1A\u90E8\u7F72\u4E86\u4EC0\u4E48\u3001\u5230\u54EA\u4E2A\u73AF\u5883\u3001\u600E\u4E48\u9A8C\u8BC1\u7684" },
@@ -32586,24 +32669,40 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
             await service.assertTicketProjectCaller(args.ticketId, actorSessionId, { allowProjectNode: true });
           }
           const callerIsRegular = await isRegularSession(actorSessionId);
-          const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : void 0;
           let asNode = false;
           if (callerIsRegular) await service.assertTicketProjectCaller(args.ticketId, actorSessionId);
           if (!callerIsRegular) {
+            const binding = actorSessionId ? await service.sessionRoundBinding(actorSessionId) : void 0;
             if (binding?.superseded) await service.assertSessionNotSuperseded(actorSessionId);
             const { state } = await service.snapshot();
             const target = state.tickets.find((item) => item.id === args.ticketId);
-            const onReleaseNode = !!binding && binding.ticketId === args.ticketId && !!target && isReleaseNode(target, binding.nodeId);
-            asNode = onReleaseNode && isReleaseDeployNode(target, binding?.nodeId) && target?.status === binding?.nodeId;
+            const sameTicketBound = !!binding && binding.ticketId === args.ticketId;
+            const onReleaseNode = sameTicketBound && !!target && isReleaseNode(target, binding.nodeId);
+            asNode = onReleaseNode && isReleaseDeployNode(target, binding.nodeId) && target?.status === binding.nodeId;
             if (!asNode) {
-              if (onReleaseNode) {
-                return json({
-                  ok: false,
-                  error: {
-                    code: "record_deploy_node_forbidden",
-                    message: `\u8282\u70B9\u5B50\u4EE3\u7406\u53EA\u80FD\u5728 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u5F53\u524D\u7ED1\u5B9A\u8282\u70B9\u300C${binding?.nodeId}\u300D\u4E0D\u80FD\u5199 deployedAt / deployedRev\u3002\u5907\u8D27 / \u53D1\u5E03\u51C6\u5907\u8BF7\u7528 alflow_record_merge / alflow_record_node_result\u3002`
-                  }
+              if (sameTicketBound && target && binding) {
+                const deployNode = isReleaseDeployNode(target, binding.nodeId);
+                let message;
+                let detail;
+                if (onReleaseNode && deployNode) {
+                  message = `\u8282\u70B9\u5B50\u4EE3\u7406\u53EA\u80FD\u5728 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u5F53\u524D\u7ED1\u5B9A\u8282\u70B9\u300C${binding.nodeId}\u300D\u5DF2\u4E0D\u662F\u7968\u7684\u5F53\u524D\u8282\u70B9\uFF08\u7968\u5F53\u524D\u5728\u300C${target.status}\u300D\uFF09\uFF0C\u4E0D\u80FD\u5199 deployedAt / deployedRev\u3002`;
+                  detail = `\u7ED1\u5B9A\u8282\u70B9\u300C${binding.nodeId}\u300D\u7B2C ${binding.round} \u8F6E\u5DF2\u4E0D\u662F\u5F53\u524D\u8282\u70B9\uFF0C\u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u7968\u5F53\u524D\u5728\u300C${target.status}\u300D\u3002`;
+                } else if (onReleaseNode) {
+                  message = `\u8282\u70B9\u5B50\u4EE3\u7406\u53EA\u80FD\u5728 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u7ED1\u5B9A\u8282\u70B9\u300C${binding.nodeId}\u300D\u4E0D\u662F\u90E8\u7F72\u8282\u70B9\uFF08\u7968\u5F53\u524D\u5728\u300C${target.status}\u300D\uFF09\uFF0C\u4E0D\u80FD\u5199 deployedAt / deployedRev\u3002\u5907\u8D27 / \u53D1\u5E03\u51C6\u5907\u8BF7\u7528 alflow_record_merge / alflow_record_node_result\u3002`;
+                  detail = `\u7ED1\u5B9A\u8282\u70B9\u300C${binding.nodeId}\u300D\u7B2C ${binding.round} \u8F6E\u4E0D\u662F\u90E8\u7F72\u8282\u70B9\uFF0C\u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u7968\u5F53\u524D\u5728\u300C${target.status}\u300D\u3002`;
+                } else {
+                  message = `\u5F53\u524D\u4F1A\u8BDD\u7ED1\u5B9A\u5728\u672C\u4EFB\u52A1\u8282\u70B9\u300C${binding.nodeId}\u300D\uFF0C\u8BE5\u8282\u70B9\u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u53EA\u6709 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5B50\u4EE3\u7406\u53EF\u4EE5\u5199 deployedAt / deployedRev`;
+                  detail = `\u5F53\u524D\u4F1A\u8BDD\u7ED1\u5B9A\u5728\u672C\u4EFB\u52A1\u8282\u70B9\u300C${binding.nodeId}\u300D\u7B2C ${binding.round} \u8F6E\uFF0C\u8BE5\u8282\u70B9\u4E0D\u80FD\u5199\u4E0A\u7EBF\u8BB0\u5F55\uFF1B\u53EA\u6709 release-flow \u7684 production-deploy / release-rollback \u8282\u70B9\u5B50\u4EE3\u7406\u53EF\u4EE5\u5199 deployedAt / deployedRev\u3002`;
+                }
+                await recordDeployNodeForbiddenDenial({
+                  service,
+                  ticket: target,
+                  binding,
+                  actorSessionId,
+                  actorSource: actor.source,
+                  detail
                 });
+                return json({ ok: false, error: { code: "record_deploy_node_forbidden", message } });
               }
               return json(await denyRecordCaller({
                 service,
@@ -33218,6 +33317,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
           }
           const ticket = await service.bindNodeChild(args.ticketId, args.nodeId, real);
           allowNodeSession(real, nodeAgentTools(ticket, args.nodeId));
+          await pruneNodeSessionGrants(service);
           await restrictToolsForSession(real, {
             agents: PlatformServices.agents(host),
             sessionController: PlatformServices.sessionController(host)
@@ -33367,6 +33467,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
               ...args.overrideReason ? { mainOverrideReason: args.overrideReason } : {}
             }
           );
+          await pruneNodeSessionGrants(service);
           return json(options.hostRunsWorkQueue ? {
             ok: true,
             ...r,
@@ -33481,6 +33582,7 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
             },
             { source: asNode ? "node" : "main", actorSessionId, ...args.overrideReason ? { mainOverrideReason: args.overrideReason } : {} }
           );
+          await pruneNodeSessionGrants(service);
           return json(options.hostRunsWorkQueue ? {
             ok: true,
             ...r,
@@ -33900,7 +34002,10 @@ function registerAlflowTools(runtime, service, mainSessions, host, options = {})
               }
             });
           }
-          const ticket = await service.recordMerge(args.ticketId, args.commit, args.summary, args.repositoryId);
+          const ticket = await service.recordMerge(args.ticketId, args.commit, args.summary, args.repositoryId, {
+            ...gate.binding ? { actor: gate.binding.agentName, nodeId: gate.binding.nodeId, round: gate.binding.round } : {},
+            ...actorSessionId ? { actorSessionId } : {}
+          });
           return json({ ok: true, ticket });
         } catch (error) {
           return json({ ok: false, error: toError(error) });
@@ -37772,6 +37877,216 @@ function createSecretStore(root) {
   };
 }
 
+// src/host/host-memory.ts
+var HOST_MEMORY_ELEVATED_BYTES = 1800 * 1024 * 1024;
+var HOST_MEMORY_CRITICAL_BYTES = 2400 * 1024 * 1024;
+var HOST_MEMORY_CACHE_MS = 1e3;
+var MB = 1024 * 1024;
+function hostMemoryLevel(heapUsed, elevatedBytes = HOST_MEMORY_ELEVATED_BYTES, criticalBytes = HOST_MEMORY_CRITICAL_BYTES) {
+  if (!Number.isFinite(heapUsed) || heapUsed < 0) return "normal";
+  if (heapUsed >= criticalBytes) return "critical";
+  if (heapUsed >= elevatedBytes) return "elevated";
+  return "normal";
+}
+function formatHostMemory(sample) {
+  return `heapUsed ${(sample.heapUsed / MB).toFixed(0)} MB / heapTotal ${(sample.heapTotal / MB).toFixed(0)} MB / rss ${(sample.rss / MB).toFixed(0)} MB`;
+}
+function createHostMemoryGovernor(options = {}) {
+  const sample = options.sample ?? (() => {
+    const usage = process.memoryUsage();
+    return { heapUsed: usage.heapUsed, heapTotal: usage.heapTotal, rss: usage.rss, external: usage.external };
+  });
+  const elevatedBytes = options.elevatedBytes ?? HOST_MEMORY_ELEVATED_BYTES;
+  const criticalBytes = options.criticalBytes ?? HOST_MEMORY_CRITICAL_BYTES;
+  const now = options.now ?? (() => Date.now());
+  const cacheMs = options.cacheMs ?? HOST_MEMORY_CACHE_MS;
+  const log = options.log ?? (() => void 0);
+  let cached;
+  let lastLevel;
+  const read = (force = false) => {
+    const at = now();
+    if (!force && cached && at - cached.at < cacheMs) return cached;
+    let measured;
+    try {
+      measured = sample();
+    } catch {
+      return cached ?? { heapUsed: 0, heapTotal: 0, rss: 0, external: 0, level: "normal", at };
+    }
+    const level = hostMemoryLevel(measured.heapUsed, elevatedBytes, criticalBytes);
+    cached = { ...measured, level, at };
+    if (lastLevel !== void 0 && level !== lastLevel) {
+      log(`\u5BBF\u4E3B\u5185\u5B58 ${lastLevel} \u2192 ${level}\uFF08${formatHostMemory(measured)}\uFF09`);
+    }
+    lastLevel = level;
+    return cached;
+  };
+  return {
+    read,
+    level: () => read().level,
+    isElevated: () => read().level !== "normal",
+    isCritical: () => read().level === "critical",
+    allowsHeavyRead: () => read().level === "normal",
+    allowsColdRecovery: () => read().level !== "critical",
+    describe: () => formatHostMemory(read())
+  };
+}
+var CRITICAL_LIMIT_RATIO = 0.85;
+var ELEVATED_LIMIT_RATIO = 0.6;
+var BASELINE_LIMIT_BYTES = 4 * 1024 * 1024 * 1024;
+function resolveHostMemoryThresholds(options = {}) {
+  const env = options.env ?? {};
+  const fromEnv = (name2) => {
+    const raw = env[name2];
+    if (typeof raw !== "string" || !raw.trim()) return void 0;
+    const mb = Number(raw);
+    return Number.isFinite(mb) && mb > 0 ? Math.round(mb * MB) : void 0;
+  };
+  const elevatedEnv = fromEnv("ALFLOW_HOST_MEMORY_ELEVATED_MB");
+  const criticalEnv = fromEnv("ALFLOW_HOST_MEMORY_CRITICAL_MB");
+  const limit = options.heapLimitBytes && options.heapLimitBytes > 0 ? options.heapLimitBytes : void 0;
+  const scale = limit ? Math.max(1, limit / BASELINE_LIMIT_BYTES) : 1;
+  let elevatedBytes = elevatedEnv ?? Math.round(HOST_MEMORY_ELEVATED_BYTES * scale);
+  let criticalBytes = criticalEnv ?? Math.round(HOST_MEMORY_CRITICAL_BYTES * scale);
+  if (limit && elevatedEnv === void 0) elevatedBytes = Math.min(elevatedBytes, Math.round(limit * ELEVATED_LIMIT_RATIO));
+  if (limit && criticalEnv === void 0) criticalBytes = Math.min(criticalBytes, Math.round(limit * CRITICAL_LIMIT_RATIO));
+  if (criticalBytes <= elevatedBytes) criticalBytes = elevatedBytes + 1;
+  return { elevatedBytes, criticalBytes };
+}
+
+// dsh/server.ts
+import { getHeapStatistics } from "node:v8";
+
+// src/host/agent-lease.ts
+function createAgentLeaseRegistry(options = {}) {
+  const now = options.now ?? (() => Date.now());
+  const entries = /* @__PURE__ */ new Map();
+  const ensure = (sessionId, purpose, materialized) => {
+    const at = now();
+    const existing = entries.get(sessionId);
+    if (existing) {
+      existing.lastAt = at;
+      existing.purpose = purpose;
+      if (materialized) existing.owned = true;
+      return existing;
+    }
+    const entry2 = { sessionId, purpose, owned: materialized, active: 0, firstAt: at, lastAt: at };
+    entries.set(sessionId, entry2);
+    return entry2;
+  };
+  return {
+    acquire(sessionId, purpose, acquireOptions) {
+      if (!sessionId) return () => void 0;
+      const entry2 = ensure(sessionId, purpose, acquireOptions?.materialized === true);
+      entry2.active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = entries.get(sessionId);
+        if (!current) return;
+        current.active = Math.max(0, current.active - 1);
+        current.lastAt = now();
+      };
+    },
+    touch(sessionId) {
+      const entry2 = entries.get(sessionId);
+      if (entry2) entry2.lastAt = now();
+    },
+    entries: () => [...entries.values()].map((entry2) => ({ ...entry2 })),
+    size: () => entries.size,
+    forget(sessionId) {
+      entries.delete(sessionId);
+    },
+    async releaseIdle({ maxKeep, isIdle, dispose }) {
+      const candidates = [...entries.values()].filter((entry2) => entry2.owned && entry2.active === 0).sort((a, b) => b.lastAt - a.lastAt);
+      const released = [];
+      let kept = 0;
+      for (const entry2 of candidates) {
+        if (kept < maxKeep) {
+          if (isIdle(entry2.sessionId)) kept += 1;
+          continue;
+        }
+        if (!isIdle(entry2.sessionId)) continue;
+        let disposed = false;
+        try {
+          disposed = await dispose(entry2.sessionId);
+        } catch {
+          continue;
+        }
+        entries.delete(entry2.sessionId);
+        if (disposed) released.push(entry2.sessionId);
+      }
+      return released;
+    }
+  };
+}
+function pickDisposeOwned(controller) {
+  if (typeof controller?.disposeOwned === "function") {
+    const dispose = controller.disposeOwned.bind(controller);
+    return (sessionId) => dispose(sessionId);
+  }
+  const inner = controller?.agents;
+  if (typeof inner?.disposeOwned === "function") {
+    const dispose = inner.disposeOwned.bind(inner);
+    return (sessionId) => dispose(sessionId);
+  }
+  return void 0;
+}
+
+// src/host/session-existence.ts
+var recordId = (record) => record.header?.id ?? record.id;
+var usable = (record) => !record.formatStatus || record.formatStatus === "current";
+function createSessionExistenceChecker(options) {
+  const now = options.now ?? (() => Date.now());
+  const ttlMs = options.ttlMs ?? 3e4;
+  const log = options.log ?? (() => void 0);
+  let known;
+  let listedAt = Number.NEGATIVE_INFINITY;
+  let inFlight;
+  const list3 = async () => {
+    const query = options.query();
+    let records;
+    try {
+      if (typeof query?.listSessions === "function") records = await query.listSessions();
+      else if (typeof query?.filterSessions === "function") records = await query.filterSessions([]);
+    } catch (error) {
+      log(`\u4F1A\u8BDD\u76EE\u5F55\u5217\u4E3E\u5931\u8D25\uFF0C\u56DE\u9000\u51B7\u6062\u590D\u63A2\u6D4B\uFF1A${error instanceof Error ? error.message : String(error)}`);
+      return void 0;
+    }
+    if (!records) return void 0;
+    const next = /* @__PURE__ */ new Map();
+    for (const record of records) {
+      const id = recordId(record);
+      if (id) next.set(id, usable(record));
+    }
+    known = next;
+    listedAt = now();
+    return next;
+  };
+  const refresh = async () => {
+    if (inFlight) return inFlight;
+    inFlight = list3().finally(() => {
+      inFlight = void 0;
+    });
+    return inFlight;
+  };
+  return {
+    async check(sessionId) {
+      if (!sessionId) return void 0;
+      const query = options.query();
+      if (typeof query?.listSessions !== "function" && typeof query?.filterSessions !== "function") return void 0;
+      const fresh = known !== void 0 && now() - listedAt < ttlMs;
+      const snapshot = fresh ? known : await refresh();
+      if (!snapshot) return void 0;
+      return snapshot.get(sessionId) ?? false;
+    },
+    invalidate() {
+      known = void 0;
+      listedAt = Number.NEGATIVE_INFINITY;
+    }
+  };
+}
+
 // src/runtime/auto-update.ts
 import { createHash as createHash6, randomUUID as randomUUID11 } from "node:crypto";
 import { mkdir as mkdir13, writeFile as writeFile10 } from "node:fs/promises";
@@ -40247,6 +40562,7 @@ async function handleAgentCreatedForRoleModel(deps, payload) {
   if (!exactBinding) {
     try {
       await deps.service.bindNodeChild(target.ticket.id, target.nodeId, sessionId);
+      await pruneNodeSessionGrants(deps.service);
     } catch (error) {
       deps.warn?.(`agent/created \u81EA\u52A8\u7ED1\u5B9A\u5931\u8D25\uFF1A#${target.ticket.number} ${target.nodeId}\uFF1A${error instanceof Error ? error.message : String(error)}`);
     }
@@ -40891,6 +41207,8 @@ function createWorkObligationWorker(deps) {
   let startedThisTick = 0;
   const probeCache = /* @__PURE__ */ new Map();
   const unreachableSince = /* @__PURE__ */ new Map();
+  let memoryCriticalLogged = false;
+  let memoryGateLogged = false;
   const reachabilityOf = async (sessionId, nowMs, cacheMs) => {
     if (deps.getAgents()?.get(sessionId)) {
       probeCache.set(sessionId, { at: nowMs, result: "live" });
@@ -40898,12 +41216,37 @@ function createWorkObligationWorker(deps) {
     }
     const cached = probeCache.get(sessionId);
     if (cached && nowMs - cached.at < cacheMs) return cached.result;
+    if (deps.memory?.isCritical()) {
+      if (!memoryCriticalLogged) {
+        memoryCriticalLogged = true;
+        log("\u5BBF\u4E3B\u5185\u5B58\u4E34\u754C\uFF1A\u7F16\u6392\u4F1A\u8BDD\u53EF\u8FBE\u6027\u6682\u4E0D\u63A2\u6D4B\uFF0C\u6CBF\u7528\u4E0A\u6B21\u7ED3\u8BBA\uFF08\u4E0D\u5224\u65E0\u4E3B\uFF09\u3002");
+      }
+      const result2 = cached?.result ?? "cold";
+      probeCache.set(sessionId, { at: nowMs, result: result2 });
+      return result2;
+    }
+    memoryCriticalLogged = false;
+    const exists4 = await deps.sessionExists?.(sessionId).catch((error) => {
+      warn(`\u4F1A\u8BDD\u5B58\u5728\u6027\u68C0\u67E5\u5931\u8D25\uFF0C\u56DE\u9000\u51B7\u6062\u590D\u63A2\u6D4B\uFF1A${error instanceof Error ? error.message : String(error)}`);
+      return void 0;
+    });
+    if (exists4 !== void 0) {
+      const result2 = exists4 ? "cold" : "unreachable";
+      probeCache.set(sessionId, { at: nowMs, result: result2 });
+      return result2;
+    }
     const controller = deps.getSessionController();
     if (typeof controller?.resolveAgent !== "function") {
       probeCache.set(sessionId, { at: nowMs, result: "unreachable" });
       return "unreachable";
     }
-    const resolved = await controller.resolveAgent(sessionId).catch((error) => ({ error }));
+    const release = deps.leases?.acquire(sessionId, "probe", { materialized: true });
+    let resolved;
+    try {
+      resolved = await controller.resolveAgent(sessionId).catch((error) => ({ error }));
+    } finally {
+      release?.();
+    }
     const result = resolved && !resolved.error && resolved.agent ? "cold" : "unreachable";
     probeCache.set(sessionId, { at: nowMs, result });
     return result;
@@ -41290,6 +41633,13 @@ function createWorkObligationWorker(deps) {
       const runningAtStart = countRunningNodeSubagents(gateState, deps.getAgents());
       startedThisTick = 0;
       const gateReached = () => runningAtStart + startedThisTick >= dispatchLimit;
+      const memoryCritical = deps.memory?.isCritical() === true;
+      if (memoryCritical && !memoryGateLogged) {
+        memoryGateLogged = true;
+        log("\u5BBF\u4E3B\u5185\u5B58\u4E34\u754C\uFF1A\u672C\u5468\u671F\u4E0D\u9886\u53D6 dispatch / recover\uFF08\u4E0D\u542F\u52A8\u65B0\u7684\u8282\u70B9\u5B50\u4EE3\u7406\uFF09\u3002");
+      } else if (!memoryCritical) {
+        memoryGateLogged = false;
+      }
       const markGate = async () => {
         const snapshot = await readServiceSnapshot(deps.service);
         const at = now();
@@ -41309,8 +41659,8 @@ function createWorkObligationWorker(deps) {
         const item = await deps.service.claimWorkObligation(workerId, {
           now: now(),
           leaseMs,
-          // 达上限时只允许领取不启动子代理的 advance / decision（kind 过滤在 attempts +1 之前）。
-          ...gated ? { kinds: ["advance", "decision"] } : {}
+          // 达上限 / 内存临界时只允许领取不启动子代理的 advance / decision（kind 过滤在 attempts +1 之前）。
+          ...gated || memoryCritical ? { kinds: ["advance", "decision"] } : {}
         });
         if (!item) break;
         try {
@@ -43752,12 +44102,17 @@ function createHostRuntimeRecovery(input) {
     if (!controller) throw new Error("\u5BBF\u4E3B\u6CA1\u6709 sessionController\uFF0C\u65E0\u6CD5\u6062\u590D\u4E3B\u4F1A\u8BDD\u3002");
     let agent;
     if (typeof controller.resolveAgent === "function") {
-      const resolved = await controller.resolveAgent(run7.sessionId);
-      if (resolved.error) {
-        const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error);
-        throw new Error(`\u65E0\u6CD5\u51B7\u6062\u590D\u4E3B\u4F1A\u8BDD ${run7.sessionId.slice(0, 8)}\uFF1A${message}`);
+      const release = input.leases?.acquire(run7.sessionId, "recovery", { materialized: true });
+      try {
+        const resolved = await controller.resolveAgent(run7.sessionId);
+        if (resolved.error) {
+          const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error);
+          throw new Error(`\u65E0\u6CD5\u51B7\u6062\u590D\u4E3B\u4F1A\u8BDD ${run7.sessionId.slice(0, 8)}\uFF1A${message}`);
+        }
+        agent = resolved.agent;
+      } finally {
+        release?.();
       }
-      agent = resolved.agent;
     }
     agent ??= PlatformServices.agents(input.ctx)?.get(run7.sessionId);
     if (agent) {
@@ -43780,10 +44135,15 @@ function createHostRuntimeRecovery(input) {
     if (parentRun?.sessionId && parentRun.sessionId !== run7.sessionId) {
       const controller = PlatformServices.sessionController(input.ctx);
       if (typeof controller?.resolveAgent === "function") {
-        const resolved = await controller.resolveAgent(parentRun.sessionId);
-        if (resolved.error || !resolved.agent) {
-          const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error ?? "agent missing");
-          throw new Error(`\u65E0\u6CD5\u5148\u52A0\u8F7D\u5B50\u4EE3\u7406\u6811 root ${parentRun.sessionId.slice(0, 8)}\uFF1A${message}`);
+        const release = input.leases?.acquire(parentRun.sessionId, "recovery", { materialized: true });
+        try {
+          const resolved = await controller.resolveAgent(parentRun.sessionId);
+          if (resolved.error || !resolved.agent) {
+            const message = resolved.error instanceof Error ? resolved.error.message : String(resolved.error ?? "agent missing");
+            throw new Error(`\u65E0\u6CD5\u5148\u52A0\u8F7D\u5B50\u4EE3\u7406\u6811 root ${parentRun.sessionId.slice(0, 8)}\uFF1A${message}`);
+          }
+        } finally {
+          release?.();
         }
       }
     }
@@ -43859,19 +44219,25 @@ function createHostRuntimeRecovery(input) {
     }, checkpointDelayMs);
     checkpointTimer.unref?.();
   };
+  const emptySummary = (skipped) => ({
+    attached: [],
+    resumed: [],
+    preflightFailed: [],
+    waitingConfirmation: [],
+    delegated: [],
+    awaitingConfirmation: [],
+    failed: [],
+    skipped,
+    deferred: []
+  });
   const runOnce = async () => {
-    if (running) {
-      return {
-        attached: [],
-        resumed: [],
-        preflightFailed: [],
-        waitingConfirmation: [],
-        delegated: [],
-        awaitingConfirmation: [],
-        failed: [],
-        skipped: ["busy"],
-        deferred: []
-      };
+    if (running) return emptySummary(["busy"]);
+    if (input.memory?.isCritical()) {
+      log("\u5BBF\u4E3B\u5185\u5B58\u4E34\u754C\uFF1A\u672C\u8F6E\u8FD0\u884C\u6062\u590D\u63A8\u8FDF\uFF0C\u907F\u514D\u628A\u66F4\u591A\u4F1A\u8BDD\u65E5\u5FD7\u62C9\u8FDB\u5806\u3002");
+      later(input.retryAfterMs ?? 6e4, async () => {
+        await runOnce();
+      });
+      return emptySummary(["host_memory_critical"]);
     }
     running = true;
     mainDeliveredThisWave.clear();
@@ -44122,7 +44488,7 @@ ${detail}`
 var UNKNOWN_EFFECT_WAVE_DELAY_MS = 12e4;
 
 // dsh/server.ts
-var WORKBENCH_VERSION = "1.36.65";
+var WORKBENCH_VERSION = "1.36.68";
 var name = "dsh-workbench-alflow";
 var inject = ["connection"];
 var Config = Schema.object({
@@ -44262,16 +44628,77 @@ function apply(ctx, config) {
   });
   const failedSessionReads = /* @__PURE__ */ new Map();
   const cachedSessionEvents = /* @__PURE__ */ new Map();
-  const SESSION_READ_HEAP_LIMIT = 2500 * 1024 * 1024;
-  const hostUnderMemoryPressure = () => process.memoryUsage().heapUsed >= SESSION_READ_HEAP_LIMIT;
+  const inflightSessionReads = /* @__PURE__ */ new Map();
+  const memoryLog = (message) => console.log(`[alflow-workbench] ${message}`);
+  const memoryWarn = (message) => console.warn(`[alflow-workbench] ${message}`);
+  const hostMemory = createHostMemoryGovernor({
+    log: memoryLog,
+    // 阈值按 V8 堆上限缩放（4 GB 上限 → 1.8 / 2.4 GB），可用环境变量覆盖。
+    ...resolveHostMemoryThresholds({
+      heapLimitBytes: (() => {
+        try {
+          return getHeapStatistics().heap_size_limit;
+        } catch {
+          return void 0;
+        }
+      })(),
+      env: process.env
+    })
+  });
+  const agentLeases = createAgentLeaseRegistry();
+  const sessionExistence = createSessionExistenceChecker({
+    query: () => PlatformServices.sessionQuery(ctx),
+    log: memoryLog
+  });
+  const hostUnderMemoryPressure = () => hostMemory.isElevated();
+  const dropSessionCaches = () => {
+    cachedSessionEvents.clear();
+    failedSessionReads.clear();
+  };
   const pruneSessionCaches = (now) => {
     for (const [sessionId, entry2] of failedSessionReads) if (entry2.until <= now) failedSessionReads.delete(sessionId);
     for (const [sessionId, entry2] of cachedSessionEvents) if (entry2.until <= now) cachedSessionEvents.delete(sessionId);
     while (failedSessionReads.size > 600) failedSessionReads.delete(failedSessionReads.keys().next().value);
-    while (cachedSessionEvents.size > 600) cachedSessionEvents.delete(cachedSessionEvents.keys().next().value);
+    while (cachedSessionEvents.size > 32) cachedSessionEvents.delete(cachedSessionEvents.keys().next().value);
   };
+  let disposeUnavailableLogged = false;
+  const sweepHostMemory = async () => {
+    if (!hostMemory.isElevated()) return;
+    dropSessionCaches();
+    const agents = PlatformServices.agents(ctx);
+    for (const entry2 of agentLeases.entries()) {
+      if (!agents?.get(entry2.sessionId)) agentLeases.forget(entry2.sessionId);
+    }
+    const disposeOwned = pickDisposeOwned(PlatformServices.sessionController(ctx));
+    if (!disposeOwned) {
+      if (!disposeUnavailableLogged) {
+        disposeUnavailableLogged = true;
+        memoryLog("\u5BBF\u4E3B\u5185\u5B58\u538B\u529B\uFF1A\u5F53\u524D DSH \u4E0D\u63D0\u4F9B disposeOwned\uFF0C\u53EA\u6E05\u7A7A AlFlow \u4F1A\u8BDD\u7F13\u5B58\uFF0C\u4E0D\u91CA\u653E\u51B7\u6062\u590D agent\u3002");
+      }
+      return;
+    }
+    const released = await agentLeases.releaseIdle({
+      maxKeep: hostMemory.isCritical() ? 0 : 1,
+      isIdle: (sessionId) => {
+        const agent = agents?.get(sessionId);
+        return !!agent && !agentIsRunning(agent);
+      },
+      dispose: disposeOwned
+    });
+    if (released.length) {
+      memoryLog(`\u5BBF\u4E3B\u5185\u5B58 ${hostMemory.level()}\uFF1A\u91CA\u653E ${released.length} \u4E2A\u5DF2\u7A7A\u95F2\u7684\u51B7\u6062\u590D\u4F1A\u8BDD\uFF08${released.map((id) => id.slice(0, 8)).join("\u3001")}\uFF09`);
+    }
+  };
+  const memorySweepTimer = setInterval(() => {
+    void sweepHostMemory().catch((error) => {
+      memoryWarn(`\u5185\u5B58\u538B\u529B\u6E05\u626B\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, 3e4);
+  memorySweepTimer.unref?.();
+  ctx.effect?.(() => () => clearInterval(memorySweepTimer));
   const readSessionCached = async (query, sessionId, ttlMs = 0) => {
     if (!query?.readSession) return void 0;
+    const readSession = query.readSession.bind(query);
     const now = Date.now();
     const failed = failedSessionReads.get(sessionId);
     if (failed && failed.until > now) throw new Error(failed.message);
@@ -44279,25 +44706,36 @@ function apply(ctx, config) {
       const hit = cachedSessionEvents.get(sessionId);
       if (hit && hit.until > now) return { events: hit.events };
     }
+    if (hostUnderMemoryPressure()) {
+      const message = "DSH \u5BBF\u4E3B\u5185\u5B58\u63A5\u8FD1\u4E0A\u9650\uFF0C\u6682\u7F13\u8BFB\u53D6\u5927\u578B\u5386\u53F2\u4F1A\u8BDD\u3002";
+      failedSessionReads.set(sessionId, { until: now + 3e4, message });
+      dropSessionCaches();
+      pruneSessionCaches(now);
+      throw new Error(message);
+    }
+    const inflight = inflightSessionReads.get(sessionId);
+    if (inflight) return inflight;
+    const pending = (async () => {
+      try {
+        const data = await readSession(sessionId);
+        failedSessionReads.delete(sessionId);
+        if (ttlMs > 0 && Array.isArray(data?.events) && !hostUnderMemoryPressure()) {
+          cachedSessionEvents.set(sessionId, { until: Date.now() + ttlMs, events: data.events });
+        }
+        pruneSessionCaches(Date.now());
+        return data;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        failedSessionReads.set(sessionId, { until: Date.now() + 6e4, message });
+        pruneSessionCaches(Date.now());
+        throw error;
+      }
+    })();
+    inflightSessionReads.set(sessionId, pending);
     try {
-      if (hostUnderMemoryPressure()) {
-        const message = "DSH \u5BBF\u4E3B\u5185\u5B58\u63A5\u8FD1\u4E0A\u9650\uFF0C\u6682\u7F13\u8BFB\u53D6\u5927\u578B\u5386\u53F2\u4F1A\u8BDD\u3002";
-        failedSessionReads.set(sessionId, { until: now + 3e4, message });
-        pruneSessionCaches(now);
-        throw new Error(message);
-      }
-      const data = await query.readSession(sessionId);
-      failedSessionReads.delete(sessionId);
-      if (ttlMs > 0 && Array.isArray(data?.events)) {
-        cachedSessionEvents.set(sessionId, { until: now + ttlMs, events: data.events });
-      }
-      pruneSessionCaches(now);
-      return data;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      failedSessionReads.set(sessionId, { until: now + 6e4, message });
-      pruneSessionCaches(now);
-      throw error;
+      return await pending;
+    } finally {
+      if (inflightSessionReads.get(sessionId) === pending) inflightSessionReads.delete(sessionId);
     }
   };
   const sessionWorkspacePathFor = (ticket) => {
@@ -44454,6 +44892,9 @@ function apply(ctx, config) {
     ctx,
     service,
     store: runtimeStore,
+    // #157：内存临界时整波推迟恢复；冷恢复出来的 agent 登记租约，压力下可释放。
+    memory: hostMemory,
+    leases: agentLeases,
     // Minimal host-test doubles have neither service lookup nor effects. A real
     // DSH context exposes ctx.get even when its Cordis effect helper is absent.
     ...typeof ctx.get === "function" || typeof ctx.effect === "function" ? {} : { bootAfterMs: null, heartbeatMs: null },
@@ -45834,6 +46275,10 @@ function apply(ctx, config) {
           getAgents: () => PlatformServices.agents(ctx),
           getSessionController: () => PlatformServices.sessionController({ get }),
           getSubagents: () => PlatformServices.subagents(scoped),
+          // #157：编排会话可达性改查会话目录（不物化 agent）；内存临界不再探测。
+          sessionExists: (sessionId) => sessionExistence.check(sessionId),
+          memory: hostMemory,
+          leases: agentLeases,
           // #80 审查 r5 B2：陈旧 running 预检需要会话事件（结构化 429）；与 settlement 用同一个 sessionQuery。
           readSession: async (id) => sessionQuery?.readSession?.(id),
           bootAfterMs: 15e3,
