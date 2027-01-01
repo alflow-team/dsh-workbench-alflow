@@ -1,10 +1,13 @@
 // 轻量 Markdown 富文本渲染（不注入 HTML，全部走 React 元素，天然防 XSS）：
 // 段落 / 标题 / 加粗斜体删除线 / 行内代码 / 代码块 / 有序无序列表 / 引用 / 表格 / 链接 / 图片。
 // 图片支持 http(s) 与本地路径（本地路径经 util.image 转 data URL）。
-import React, { useEffect, useState } from 'react'
+import React, { useContext, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { command } from './api'
 import { openHref } from './open'
+import { TicketRefHandlersContext } from './ticket-ref-context'
+import { AlflowProtocolLink, TicketRefLink, useTicketDirectory } from './task-ref'
+import { parseAlflowUri, TICKET_REF_SOURCE } from './ticket-refs'
 
 const IMG_EXT = 'png|jpe?g|gif|webp|bmp|svg'
 const FILE_EXT = `${IMG_EXT}|pdf|docx?|xlsx?|pptx?|txt|md|markdown|json|ya?ml|csv|log|zip|tar|gz|tgz|7z|rar|apk|ipa|exe|dmg|pkg|mp4|mov|avi|mkv|mp3|wav|ogg|m4a|html?|htm`
@@ -24,6 +27,8 @@ const codeStyle: React.CSSProperties = {
 function safeHref(href: string): string | undefined {
   const t = href.trim()
   if (!t) return undefined
+  // alflow:// 只由上面的协议分支渲染，普通 markdown 链接不接受它。
+  if (/^alflow:/i.test(t)) return undefined
   if (/^(https?:|mailto:|file:)/i.test(t)) return t
   if (t.startsWith('/') || t.startsWith('./') || t.startsWith('../')) return t
   if (t.startsWith('~/')) return t
@@ -173,11 +178,23 @@ const INLINE_RE = new RegExp(
     `((?:file:\\/\\/)?(?:\\/|\\.\\.?\\/|~\\/|(?:[\\w.\\-\\p{L}\\p{N}]+\\/)+)[^\\s()<>\\[\\]"'，。；！？、（）【】「」『』\\\\]+?\\.(?:${FILE_EXT}))`,
     `([\\w.\\-\\p{L}\\p{N}]+\\.(?:${FILE_EXT})(?![\\w]))`,
     '(\\n)',
+    TICKET_REF_SOURCE,
   ].join('|'),
   'gu',
 )
 
-function renderInline(text: string, ticketId?: string, keyPrefix = 'i'): React.ReactNode[] {
+interface InlineRefs {
+  handlers: NonNullable<React.ContextType<typeof TicketRefHandlersContext>>
+  directory: ReturnType<typeof useTicketDirectory>
+}
+
+function renderInline(
+  text: string,
+  ticketId?: string,
+  keyPrefix = 'i',
+  refs?: InlineRefs,
+  inLink = false,
+): React.ReactNode[] {
   const out: React.ReactNode[] = []
   let last = 0
   let key = 0
@@ -190,34 +207,63 @@ function renderInline(text: string, ticketId?: string, keyPrefix = 'i'): React.R
       continue
     }
     if (m.index > last) out.push(text.slice(last, m.index))
-    const [full, imgAlt, imgSrc, linkText, linkHref, code, bold, bold2, strike, italic, url, bareImg, bareFile, bareName, newline] = m
+    const [full, imgAlt, imgSrc, linkText, linkHref, code, bold, bold2, strike, italic, url, bareImg, bareFile, bareName, newline, ticketRefNumber] = m
     const k = `${keyPrefix}-${key++}`
     if (imgSrc !== undefined) out.push(<RichImage key={k} src={imgSrc} alt={imgAlt ?? ''} ticketId={ticketId} />)
     else if (linkHref !== undefined) {
-      const href = safeHref(linkHref)
-      out.push(
-        href ? (
-          <a
-            key={k}
-            href={href}
-            onClick={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              void openHref(href, ticketId)
-            }}
-            style={linkStyle}
-            title={href}
-          >
-            {renderInline(linkText ?? '', ticketId, `${k}-t`)}
-          </a>
-        ) : (
-          <span key={k}>{linkText}</span>
-        ),
-      )
+      const isAlflow = /^alflow:/i.test(linkHref)
+      const alflowTarget = isAlflow && refs ? parseAlflowUri(linkHref) : undefined
+      if (isAlflow) {
+        if (alflowTarget?.kind === 'ticket') {
+          out.push(
+            <TicketRefLink
+              key={k}
+              number={alflowTarget.number}
+              label={renderInline(linkText ?? '', ticketId, `${k}-t`, refs, true)}
+              projectId={alflowTarget.projectId}
+              round={alflowTarget.round}
+              href={linkHref}
+            />,
+          )
+        } else if (alflowTarget) {
+          out.push(
+            <AlflowProtocolLink
+              key={k}
+              href={linkHref}
+              label={renderInline(linkText ?? '', ticketId, `${k}-t`, refs, true)}
+            />,
+          )
+        } else {
+          // 未知 host / 非法参数 / 没有索引：保持纯文本，不做可点入口。
+          out.push(<span key={k}>{linkText}</span>)
+        }
+      } else {
+        const href = safeHref(linkHref)
+        out.push(
+          href ? (
+            <a
+              key={k}
+              href={href}
+              onClick={(event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                void openHref(href, ticketId)
+              }}
+              style={linkStyle}
+              title={href}
+            >
+              {renderInline(linkText ?? '', ticketId, `${k}-t`, refs, true)}
+            </a>
+          ) : (
+            <span key={k}>{linkText}</span>
+          ),
+        )
+      }
     } else if (code !== undefined) out.push(<code key={k} style={codeStyle}>{code}</code>)
-    else if (bold !== undefined || bold2 !== undefined) out.push(<strong key={k}>{renderInline(bold ?? bold2 ?? '', ticketId, `${k}-b`)}</strong>)
-    else if (strike !== undefined) out.push(<del key={k}>{renderInline(strike, ticketId, `${k}-s`)}</del>)
-    else if (italic !== undefined) out.push(<em key={k}>{renderInline(italic, ticketId, `${k}-e`)}</em>)
+    // #164 复审 B2：链接标签里的强调 / 删除线递归必须继续带着 inLink，避免嵌套 <a>。
+    else if (bold !== undefined || bold2 !== undefined) out.push(<strong key={k}>{renderInline(bold ?? bold2 ?? '', ticketId, `${k}-b`, refs, inLink)}</strong>)
+    else if (strike !== undefined) out.push(<del key={k}>{renderInline(strike, ticketId, `${k}-s`, refs, inLink)}</del>)
+    else if (italic !== undefined) out.push(<em key={k}>{renderInline(italic, ticketId, `${k}-e`, refs, inLink)}</em>)
     else if (url !== undefined)
       out.push(
         <a
@@ -267,6 +313,10 @@ function renderInline(text: string, ticketId?: string, keyPrefix = 'i'): React.R
         </a>,
       )
     else if (newline !== undefined) out.push(<br key={k} />)
+    else if (ticketRefNumber !== undefined) {
+      if (refs && !inLink) out.push(<TicketRefLink key={k} number={Number(ticketRefNumber)} auto />)
+      else out.push(<span key={k}>{full}</span>)
+    }
     last = m.index + full.length
   }
   if (last < text.length) out.push(text.slice(last))
@@ -403,16 +453,16 @@ function parseBlocks(text: string): Block[] {
   return blocks
 }
 
-function renderList(items: ListItem[], ticketId?: string): React.ReactNode {
+function renderList(items: ListItem[], ticketId?: string, refs?: InlineRefs): React.ReactNode {
   return (
     <>
       {items.map((item, idx) => {
         const Tag = item.ordered ? 'ol' : 'ul'
         return (
           <li key={idx} style={{ margin: '2px 0' }}>
-            {renderInline(item.text, ticketId, `li-${idx}`)}
+            {renderInline(item.text, ticketId, `li-${idx}`, refs)}
             {item.children.length > 0 && (
-              <Tag style={{ margin: '2px 0 2px 0', paddingLeft: 18 }}>{renderList(item.children, ticketId)}</Tag>
+              <Tag style={{ margin: '2px 0 2px 0', paddingLeft: 18 }}>{renderList(item.children, ticketId, refs)}</Tag>
             )}
           </li>
         )
@@ -423,6 +473,10 @@ function renderList(items: ListItem[], ticketId?: string): React.ReactNode {
 
 export function RichText({ text, ticketId, style }: { text?: string; ticketId?: string; style?: React.CSSProperties }) {
   const blocks = parseBlocks(text ?? '')
+  // #164：只有外层提供 TicketRefHandlersContext 时才做自动链接化；没有索引的旧用法保持纯文本。
+  const handlers = useContext(TicketRefHandlersContext)
+  const directory = useTicketDirectory()
+  const refs: InlineRefs | undefined = handlers ? { handlers, directory } : undefined
   return (
     <div className="af-rich" style={{ fontSize: 13, lineHeight: 1.65, overflowWrap: 'anywhere', ...style }}>
       {blocks.map((b, idx) => {
@@ -430,14 +484,14 @@ export function RichText({ text, ticketId, style }: { text?: string; ticketId?: 
           case 'paragraph':
             return (
               <p key={idx} style={{ margin: '0 0 8px' }}>
-                {renderInline(b.lines.join('\n'), ticketId, `p${idx}`)}
+                {renderInline(b.lines.join('\n'), ticketId, `p${idx}`, refs)}
               </p>
             )
           case 'heading': {
             const size = [16, 15, 14, 13.5, 13, 13][Math.min(b.level - 1, 5)]
             return (
               <div key={idx} style={{ fontSize: size, fontWeight: 700, margin: idx ? '10px 0 4px' : '0 0 4px', lineHeight: 1.4 }}>
-                {renderInline(b.text, ticketId, `h${idx}`)}
+                {renderInline(b.text, ticketId, `h${idx}`, refs)}
               </div>
             )
           }
@@ -449,8 +503,10 @@ export function RichText({ text, ticketId, style }: { text?: string; ticketId?: 
             )
           case 'quote':
             return (
-              <blockquote key={idx} style={{ margin: '6px 0', padding: '2px 0 2px 10px', borderLeft: '3px solid var(--af-accent)', opacity: 0.85, whiteSpace: 'pre-wrap' }}>
-                {b.lines.join('\n')}
+              <blockquote key={idx} style={{ margin: '6px 0', padding: '2px 0 2px 10px', borderLeft: '3px solid var(--af-accent)', opacity: 0.85 }}>
+                {b.lines.map((line, li) => (
+                  <div key={li}>{renderInline(line, ticketId, `q${idx}-${li}`, refs)}</div>
+                ))}
               </blockquote>
             )
           case 'hr':
@@ -462,7 +518,7 @@ export function RichText({ text, ticketId, style }: { text?: string; ticketId?: 
             const Tag = ordered ? 'ol' : 'ul'
             return (
               <Tag key={idx} style={{ margin: '4px 0 8px', paddingLeft: 20 }}>
-                {renderList(b.items, ticketId)}
+                {renderList(b.items, ticketId, refs)}
               </Tag>
             )
           }
@@ -474,7 +530,7 @@ export function RichText({ text, ticketId, style }: { text?: string; ticketId?: 
                     <tr>
                       {b.header.map((c, ci) => (
                         <th key={ci} style={{ textAlign: 'left', padding: '4px 8px', border: '1px solid var(--af-border-soft)', background: 'var(--af-hover)', fontWeight: 600 }}>
-                          {renderInline(c, ticketId, `th${idx}-${ci}`)}
+                          {renderInline(c, ticketId, `th${idx}-${ci}`, refs)}
                         </th>
                       ))}
                     </tr>
@@ -484,7 +540,7 @@ export function RichText({ text, ticketId, style }: { text?: string; ticketId?: 
                       <tr key={ri}>
                         {row.map((c, ci) => (
                           <td key={ci} style={{ padding: '4px 8px', border: '1px solid var(--af-border-soft)', verticalAlign: 'top' }}>
-                            {renderInline(c, ticketId, `td${idx}-${ri}-${ci}`)}
+                            {renderInline(c, ticketId, `td${idx}-${ri}-${ci}`, refs)}
                           </td>
                         ))}
                       </tr>

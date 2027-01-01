@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../dsh/server'
+import { seedLegacyTemplatesForHost } from './helpers/legacy-workflows'
 
 type Route = { path: string; methods?: string[]; fetch(request: Request): Promise<Response> | Response }
 
@@ -46,6 +47,7 @@ beforeEach(async () => {
   }
   apply(ctx as never, { root })
   await new Promise((resolve) => setTimeout(resolve, 80))
+  await seedLegacyTemplatesForHost(post)
 })
 
 afterEach(async () => {

@@ -112,7 +112,14 @@ async function seedReleasePlanTicket(
   workflowId = 'software-dev-standard',
   bindSessionId?: string,
 ): Promise<string> {
-  const ticket = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: `发版票 ${workflowId}`, workflowId, autoDispatch: false })
+  const ticket = await service.createTicket({
+    creatorSessionId: 'main-A',
+    projectId,
+    title: `发版票 ${workflowId}`,
+    workflowId,
+    ...(workflowId === 'custom-release' ? { releaseVersion: '1.0.0' } : {}),
+    autoDispatch: false,
+  })
   const prep = await service.prepareWorktree(ticket.id, join(tmp, 'worktrees'))
   await store.update((state) => {
     const current = state.tickets.find((t) => t.id === ticket.id)!
@@ -208,10 +215,17 @@ describe('#70 M4（v3.4）：回滚清空 release 后仍受约束，重新 prepa
       ticketId, to: 'production-smoke', actor: 'main', verdict: 'pass', mainOverrideReason: '模拟正式目标已 live',
     })
 
-    // 已获批（无未批准在途票）→ 允许覆盖导入；去掉模板 kind 身份（快照门禁仍在票上）。
+    // #158：模板上还有在途票（即使已获批）→ 覆盖导入改 kind 被拒（workflow_kind_in_use）。
     const stripped: WorkflowDef = { ...customReleaseFlow, kind: undefined, version: '2' }
-    const imported = await service.importWorkflow(stripped, { overwrite: true })
-    expect(imported.overwritten).toBe(true)
+    await expect(service.importWorkflow(stripped, { overwrite: true }))
+      .rejects.toMatchObject({ code: 'workflow_kind_in_use', status: 409 })
+    // 模拟历史 / 被篡改的数据：模板 kind 已被拿掉（快照门禁仍在票上）——后续判据不得因 kind 不在而失效。
+    await store.update((state) => {
+      const workflow = state.workflows.find((w) => w.templateId === 'custom-release')!
+      delete workflow.kind
+      workflow.version = '2'
+      workflow.revision = (workflow.revision ?? 1) + 1
+    })
     const template = (await service.read()).state.workflows.find((w) => w.templateId === 'custom-release')!
     expect(template.kind).toBeUndefined()
     expect((await ticketOf(ticketId)).workflowSteps.some((s) => s.id === 'release-approval')).toBe(true)
@@ -419,7 +433,7 @@ describe('#70 v3.5（M5）：发版段语义字段保护（edit_workflow / impor
 
     // r10 E1b / E4：原有的两条旁路仍被拦（release-plan → blocked / 直跳 production-deploy）。
     await expect(service.moveTicket({
-      ticketId, to: 'blocked', actor: 'main', reason: '暂停',
+      ticketId, to: 'blocked', actor: 'main', reason: '暂停', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' },
     })).rejects.toMatchObject({ code: 'release_plan_missing' })
     await expect(service.moveTicket({
       ticketId, to: 'production-deploy', actor: 'main', verdict: 'pass',
@@ -534,7 +548,7 @@ describe('#70 v3.5（M6）：进入发版段固化意图，迁移 / 模板刷新
 
     // move → blocked：意图不清。
     const blocked = await service.moveTicket({
-      ticketId, to: 'blocked', actor: 'main', mainOverrideReason: '暂停上线', reason: '暂停',
+      ticketId, to: 'blocked', actor: 'main', mainOverrideReason: '暂停上线', reason: '暂停', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' },
     })
     expect(blocked.ticket.status).toBe('blocked')
     expect(blocked.ticket.releaseApprovalRequired).toBe(true)
@@ -546,7 +560,9 @@ describe('#70 v3.5（M6）：进入发版段固化意图，迁移 / 模板刷新
       ticketId, { targetWorkflowId: 'software-dev-standard', targetNodeId: 'release-plan' }, 'main-A',
     )
     expect(target.ticket.workflowId).toBe('software-dev-standard')
-    expect(target.ticket.status).toBe('release-plan')
+    // #56 R6：blocked 票显式迁移保持 blocked，只把 blockedFrom 映射到目标流程节点；审批意图不丢。
+    expect(target.ticket.status).toBe('blocked')
+    expect(target.ticket.blockedFrom).toBe('release-plan')
     expect(target.ticket.releaseApprovalRequired).toBe(true)
   })
 })
@@ -882,6 +898,8 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
         { from: 'ship', to: 'done' },
       ],
     }, { overwrite: true, actorSessionId: 'main-A' })
+    // #56：覆盖导入不改写在途票快照；显式编辑一次（同模板刷新）让票采用新模板，再验证部署闸门。
+    await service.editWorkflow('t-plain-overwrite', [{ op: 'rename_step', step_id: 'build', name: '构建（升级）' }], { actorSessionId: 'main-A' })
     const refreshed = await ticketOf(ticket.id)
     expect(refreshed.workflowSteps.some((s) => s.id === 'ship' && s.evidence === 'deploy')).toBe(true)
     expect(refreshed.releaseGateSeen).toBe(true)
@@ -971,8 +989,8 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
       workflowIds: ['software-dev-standard', 'custom-release', 't-member-release', 't-plain-target'],
     })
 
-    // 成员发版流程（kind=release，无审批门禁）的票照旧可以 hotfix 记录上线。
-    const member = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '成员发版票', workflowId: 't-member-release', autoDispatch: false })
+    // 成员发版流程（kind=release，无审批门禁）的票照旧可以 hotfix 记录上线（#158：新建发版票必须带 releaseVersion）。
+    const member = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '成员发版票', workflowId: 't-member-release', releaseVersion: '1.0.0', autoDispatch: false })
     await store.update((state) => {
       const current = state.tickets.find((t) => t.id === member.id)!
       current.status = 'ship'
@@ -986,12 +1004,30 @@ describe('#70 v3.7（M9）：两步链「迁到无发布语义流程 → 模板�
     expect(deployed.deployedArtifactSha256).toBeUndefined()
     expect(deployed.releaseGateSeen).toBeUndefined()
 
-    // 源 / 目标都无门禁的普通迁移照常，不置意图 / 标记，done 不被审批卡死。
+    // #158：迁入 kind=release 流程被拒（发版票必须经 alflow_create_ticket(version) 新建并过硬检查 / 取锁）。
     const plain = await service.createTicket({ creatorSessionId: 'main-A', projectId, title: '无门禁迁移', workflowId: 't-plain-target', autoDispatch: false })
-    const moved = await service.migrateTicketWorkflow(
+    await expect(service.migrateTicketWorkflow(
       plain.id, { targetWorkflowId: 't-member-release', targetNodeId: 'todo', reason: '换到成员发版流程的待办' }, 'main-A',
+    )).rejects.toMatchObject({ code: 'release_workflow_migration_unsupported', status: 422 })
+    // 源 / 目标都无门禁的普通迁移照常，不置意图 / 标记，done 不被审批卡死。
+    await service.importWorkflow({
+      templateId: 't-plain-member',
+      name: '普通成员流程',
+      version: '1',
+      steps: [
+        { id: 'todo', title: '待办', isStart: true },
+        { id: 'release-wait', title: '待发版', awaitingRelease: true },
+      ],
+      edges: [{ from: 'todo', to: 'release-wait' }],
+    })
+    await service.setProjectWorkflows({
+      projectId,
+      workflowIds: ['software-dev-standard', 'custom-release', 't-member-release', 't-plain-target', 't-plain-member'],
+    })
+    const moved = await service.migrateTicketWorkflow(
+      plain.id, { targetWorkflowId: 't-plain-member', targetNodeId: 'todo', reason: '换到普通成员流程的待办' }, 'main-A',
     )
-    expect(moved.ticket.workflowId).toBe('t-member-release')
+    expect(moved.ticket.workflowId).toBe('t-plain-member')
     expect(moved.ticket.status).toBe('todo')
     expect(moved.ticket.releaseGateSeen).toBeUndefined()
     expect(moved.ticket.releaseApprovalRequired).toBeUndefined()

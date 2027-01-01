@@ -35,7 +35,6 @@ const releaseFlow: WorkflowDef = {
   templateId: 'release-flow',
   name: '发版流程',
   version: '1',
-  kind: 'release',
   steps: [
     { id: 'stocking', title: '备货', isStart: true },
     { id: 'release-plan', title: '发布准备' },

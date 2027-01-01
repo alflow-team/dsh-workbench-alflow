@@ -172,6 +172,29 @@ describe('M2：移交标记不再把会话入口锁成只读', () => {
 
     const project = await post('/api/alflow/command', { op: 'project.create', input: { name: '旧移交票' } })
     const projectId = (project.body.result as { id: string }).id
+    // #161：新工作区零模板、面板导入必须带作用域；先在本项目作用域建一套流程再建票。
+    const importedTemplate = await post('/api/alflow/command', {
+      op: 'workflow.import',
+      input: {
+        templateId: 't-legacy-handoff',
+        name: '旧移交票流程',
+        version: '1',
+        steps: [
+          { id: 'spec', title: '需求', isStart: true, assigneeRole: 'developer' },
+          { id: 'impl', title: '实现', assigneeRole: 'developer' },
+        ],
+        edges: [{ from: 'spec', to: 'impl' }, { from: 'impl', to: 'done' }],
+        completionModes: [{ id: 'done', name: '已完成' }],
+        projectId,
+      },
+    })
+    expect(importedTemplate.body.ok).toBe(true)
+    // 面板导入只建模板；登记为项目默认后才能用它建票（与工具层 alflow_import_workflow + setDefault 同口径）。
+    const registered = await post('/api/alflow/command', {
+      op: 'project.workflows',
+      input: { projectId, workflowIds: ['t-legacy-handoff'], defaultWorkflowId: 't-legacy-handoff' },
+    })
+    expect(registered.body.ok).toBe(true)
     const created = await post('/api/alflow/command', { op: 'ticket.create', input: { projectId, title: '旧移交票', actor: 'user' } })
     const ticketId = (created.body.result as { id: string }).id
 

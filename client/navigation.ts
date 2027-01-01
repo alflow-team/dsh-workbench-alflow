@@ -292,6 +292,8 @@ export interface NavigationRuntime {
   takePending(navId: string): NavigationIntent | undefined
   applyIntent(intent: NavigationIntent): Promise<NavigateResult | undefined>
   navigateFromUi(input: NavigateInput): Promise<NavigateResult | undefined>
+  /** 任务引用 / alflow:// 链接入口：允许跨项目，走 tab params 接力（与 agent 导航同一条应用器）。 */
+  navigateFromReference(input: NavigateInput): Promise<NavigateResult | undefined>
   stateChanged(): void
 }
 
@@ -595,6 +597,31 @@ export function createNavigationRuntime(options: NavigationRuntimeOptions): Navi
     return result
   }
 
+  /**
+   * #164 任务引用 / alflow:// 链接入口：与 navigateFromUi 共用 host 解析与统一应用器，
+   * 但允许跨项目（不弹「请切到它所在的工作区」），通过 tab params 接力切到目标项目。
+   * 这样在会话里点 #161 能直接打开别的项目里的同号任务。
+   */
+  async function navigateFromReference(input: NavigateInput): Promise<NavigateResult | undefined> {
+    let result: ScopedNavigateResult
+    try {
+      result = (await options.source.navigate(input)) as ScopedNavigateResult
+    } catch (error) {
+      notify(`页面导航失败：${messageOf(error)}`)
+      return undefined
+    }
+    if (!result.ok) {
+      notifyError(result.error)
+      return result
+    }
+    if (result.warnings?.length) warn('[alflow-workbench] 导航提示：', result.warnings)
+    const intent = navigationIntentFromResult(result)
+    const state = target?.state() ?? {}
+    if (target && !needsTabRelay(intent, state)) return await applyIntent(intent)
+    await relay(intent)
+    return result
+  }
+
   function stateChanged(): void {
     if (disposed) return
     abortController?.abort()
@@ -683,6 +710,7 @@ export function createNavigationRuntime(options: NavigationRuntimeOptions): Navi
     takePending: (navId: string) => pending.get(navId)?.intent,
     applyIntent,
     navigateFromUi,
+    navigateFromReference,
     stateChanged,
   }
 }
@@ -724,6 +752,16 @@ export function navigateFromUi(input: NavigateInput): Promise<NavigateResult | u
     return Promise.resolve(undefined)
   }
   return runtime.navigateFromUi(input)
+}
+
+/** #164 任务引用 / alflow:// 链接入口（允许跨项目，tab params 接力）。 */
+export function navigateFromReference(input: NavigateInput): Promise<NavigateResult | undefined> {
+  const runtime = activeRuntime
+  if (!runtime) {
+    console.warn('[alflow-workbench] 导航运行时尚未启动，无法导航。')
+    return Promise.resolve(undefined)
+  }
+  return runtime.navigateFromReference(input)
 }
 
 /** 面板挂载时注册应用目标（返回反注册函数，供 useEffect 清理）。 */

@@ -11,7 +11,6 @@ import { createStore } from '../src/store/json-store'
 import { WorkbenchService } from '../src/domain/service'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
 import { registerAlflowTools, type GuardExecution, type ToolRuntimeLike } from '../src/tools'
-import { seedOwnerTicket } from './helpers/owners'
 
 const run = promisify(execFile)
 const git = async (cwd: string, args: string[]) => (await run('git', args, { cwd })).stdout.trim()
@@ -143,6 +142,7 @@ async function ticketAtReleaseApproval(): Promise<Ticket> {
     projectId,
     title: '发版 1.36.42',
     workflowId: 'release-flow',
+    releaseVersion: '1.36.42',
     creatorSessionId: 'main-1',
     autoDispatch: false,
   })
@@ -335,7 +335,8 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     await service.moveTicket({ ticketId: t.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
     await clearSession(t.id)
     // #142：项目级权限来自「拥有该项目某张未归档票」——main-1 另有种子票；owner 缺失的票仍按项目归属补写。
-    await seedOwnerTicket(service, projectId, 'main-1', '夹具：main-1 的 owner 种子票')
+    // 本项目默认流程是 release-flow；种子票用普通成员流程，避免额外占一张在途发版票。
+    await service.createTicket({ projectId, title: '夹具：main-1 的 owner 种子票', creatorSessionId: 'main-1', workflowId: 't-release', autoDispatch: false })
     const r = await service.recordDeployWithOutcome(t.id, '本项目 main 调 record_deploy', 'main', {
       rev: head,
       artifactSha256: ARTIFACT_SHA,
@@ -344,9 +345,17 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
     expect(r.ticket.status).toBe('production-smoke')
     expect(r.ticket.sessionId).toBe('main-1')
 
+    // #158：同项目同时只能有一张在途发版票；第一张已不参与后续断言，先收口再建下一张。
+    await store.update((state) => {
+      state.tickets.find((x) => x.id === t.id)!.status = 'done'
+    })
     // 调用方 bound-orch 绑的是本项目的另一张票：同样属于本票项目。
     const boundTicket = await ticketAtReleaseApproval()
     await service.bindSession(boundTicket.id, 'bound-orch', { hostAuthorized: true })
+    // #158：同项目同时只能有一张在途发版票；第一张已不参与后续断言，先收口再建第二张。
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === boundTicket.id)!.status = 'done'
+    })
     const second = await ticketAtReleaseApproval()
     await service.moveTicket({ ticketId: second.id, to: 'production-deploy', actor: 'main', verdict: 'pass', mainOverrideReason: OVERRIDE, actorSessionId: 'main-1', userQuote: USER_QUOTE })
     await clearSession(second.id)
@@ -362,7 +371,7 @@ describe('#23 中-1（r6）：autoAdvance 补写 ticket.sessionId 的归属校�
 
 describe('#72 alflow_record_release：发版票自身尚未 done 时给出警告', () => {
   it('发版票尚未 done：允许回写成员票，但返回 warnings 警告并在活动流留痕', async () => {
-    const release = await service.createTicket({ projectId, title: '发版票', workflowId: 'release-flow', creatorSessionId: 'main-1', autoDispatch: false })
+    const release = await service.createTicket({ projectId, title: '发版票', workflowId: 'release-flow', releaseVersion: '1.36.42', creatorSessionId: 'main-1', autoDispatch: false })
     const member = await service.createTicket({ projectId, title: '待发版成员票', workflowId: 't-release', creatorSessionId: 'main-1', autoDispatch: false })
     await service.moveTicket({ ticketId: member.id, to: 'release-wait', actor: 'main' })
 
@@ -386,7 +395,7 @@ describe('#72 alflow_record_release：发版票自身尚未 done 时给出警告
   })
 
   it('发版票已 done：不返回 warnings', async () => {
-    const release = await service.createTicket({ projectId, title: '已完成发版票', workflowId: 'release-flow', creatorSessionId: 'main-1', autoDispatch: false })
+    const release = await service.createTicket({ projectId, title: '已完成发版票', workflowId: 'release-flow', releaseVersion: '1.36.42', creatorSessionId: 'main-1', autoDispatch: false })
     const member = await service.createTicket({ projectId, title: '待发版成员票 2', workflowId: 't-release', creatorSessionId: 'main-1', autoDispatch: false })
     await service.moveTicket({ ticketId: member.id, to: 'release-wait', actor: 'main' })
     await store.update((state) => { state.tickets.find((t) => t.id === release.id)!.status = 'done' })

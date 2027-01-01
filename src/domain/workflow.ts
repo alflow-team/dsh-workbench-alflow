@@ -5,7 +5,7 @@
 
 import type { CompletionModeDef, Ticket, WorkflowDef, WorkflowEdge, WorkflowStepDef } from './types'
 import { KEEP_CURRENT, isSystemState } from './system-states'
-import { normalizeCompletionModes, validateCompletionModes } from './completion'
+import { isReleaseTicket, normalizeCompletionModes, validateCompletionModes } from './completion'
 
 /** 取节点的规范 id。 */
 export function stepIdOf(s: Partial<WorkflowStepDef> | null | undefined): string {
@@ -41,20 +41,52 @@ export function findStep(steps: WorkflowStepDef[] | undefined, nodeId: string): 
 }
 
 /**
- * #106（QA r1 P2-1）：能代表节点子代理写上线记录（alflow_record_deploy）的发版节点。
- * 只有 release-flow 的 production-deploy 和 recoveryKind === 'release-rollback' 的回滚节点；
- * 备货 / 发布准备节点虽可调 record_merge / side_effect，但不能写 deployedAt / deployedRev。
- * 其它流程即使有同名节点 / recoveryKind=release-rollback 也不算。
+ * #161：参与发版语义判定的票形状。发版身份不再按固定模板 id（release-flow）判定。
+ * 调用方能拿到本机模板表时应传入 `workflows`（按 kind==='release' 派生，模板缺失 fail-closed）；
+ * 纯函数调用（没有模板表）退回票上 releaseTicket 快照。
+ */
+export interface ReleaseNodeTicketShape extends Pick<Ticket, 'workflowSteps'> {
+  workflowId?: Ticket['workflowId']
+  releaseTicket?: Ticket['releaseTicket']
+  parentId?: Ticket['parentId']
+}
+
+/** #161：这张票是否带发版身份（kind:'release' 流程；子任务不算）。 */
+export function ticketHasReleaseIdentity(
+  ticket: ReleaseNodeTicketShape | undefined,
+  workflows?: readonly Pick<WorkflowDef, 'templateId' | 'kind'>[],
+): boolean {
+  if (!ticket) return false
+  if (workflows) return isReleaseTicket({ workflowId: ticket.workflowId ?? '', parentId: ticket.parentId }, workflows)
+  return ticket.releaseTicket === true
+}
+
+/**
+ * #106 / #161：能代表节点子代理写上线记录（alflow_record_deploy）的发版节点。
+ * 发版身份按模板 kind==='release'（或票上 releaseTicket 快照）判定，不再看固定 templateId；
+ * 节点按快照字段判定：recoveryKind=release-rollback、正式部署（deploymentScope=production / evidence=deploy
+ * 且不是 staging / requiresReleaseLive）或发版流程里的 production-deploy 节点。
+ * 备货 / 发布准备节点虽可调 record_merge / side_effect，但不能写 deployedAt / deployedRev；
+ * 非发版流程（没有 kind:'release'）即使有同名节点 / rollback 节点也不算。
  */
 export function isReleaseDeployNode(
-  ticket: (Pick<Ticket, 'workflowSteps'> & { workflowId?: Ticket['workflowId'] }) | undefined,
+  ticket: ReleaseNodeTicketShape | undefined,
   nodeId: string | undefined,
+  workflows?: readonly Pick<WorkflowDef, 'templateId' | 'kind'>[],
 ): boolean {
-  if (!ticket || !nodeId || ticket.workflowId !== 'release-flow') return false
+  if (!ticket || !nodeId) return false
+  if (!ticketHasReleaseIdentity(ticket, workflows)) return false
   const step = (ticket.workflowSteps ?? []).find((s) => s.id === nodeId || s.name === nodeId || s.title === nodeId)
   if (step?.recoveryKind === 'release-rollback') return true
   if (step === undefined) return nodeId === 'production-deploy' || nodeId === 'release-rollback'
-  return stepIdOf(step) === 'production-deploy'
+  if (step.approvalBy === 'user') return false
+  const id = stepIdOf(step)
+  if (id === 'production-deploy') return true
+  if (step.deploymentScope === 'production') return true
+  if (step.evidence === 'deploy' && step.deploymentScope !== 'staging') return true
+  if (step.evidence === 'release') return true
+  if (step.requiresReleaseLive === true) return true
+  return false
 }
 
 /** 从入口出发可达的节点集合。 */

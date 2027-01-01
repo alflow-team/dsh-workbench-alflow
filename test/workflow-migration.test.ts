@@ -285,24 +285,30 @@ describe('换流程迁移：成功路径', () => {
     expect(activity.text).toContain('负责角色 developer → code_reviewer')
   })
 
-  it('blocked 的票可以迁移：blockedFrom / waitReason / autoAdvance 清掉，executionState 按目标节点重算', async () => {
+  it('#56 blocked 的票可以迁移：保持 blocked，按 blockedFrom → 目标节点映射来源，waitReason / autoAdvance 不动', async () => {
     const ticketId = await legacyTicketAt('blocked', (t) => {
       t.blockedFrom = 'code-review'
       t.waitReason = 'waiting_human'
       t.autoAdvance = { fromNodeId: 'code-review', toNodeId: 'qa-testing', at: 1, deadlineAt: 2 }
       t.executionState = 'blocked'
     })
-    const { ticket } = await service.migrateTicketWorkflow(
+    const { ticket, activity } = await service.migrateTicketWorkflow(
       ticketId,
       { targetWorkflowId: 'req-flow', targetNodeId: 'user-acceptance' },
       'main-p',
     )
-    expect(ticket.status).toBe('user-acceptance')
-    expect(ticket.blockedFrom).toBeUndefined()
-    expect(ticket.waitReason).toBeUndefined()
-    expect(ticket.autoAdvance).toBeUndefined()
-    // user-acceptance 是用户验收节点：等人。
-    expect(ticket.executionState).toBe('waiting_human')
+    expect(ticket.status).toBe('blocked')
+    expect(ticket.blockedFrom).toBe('user-acceptance')
+    expect(ticket.waitReason).toBe('waiting_human')
+    expect(ticket.autoAdvance).toEqual({ fromNodeId: 'code-review', toNodeId: 'qa-testing', at: 1, deadlineAt: 2 })
+    expect(ticket.executionState).toBe('blocked')
+    expect(ticket.workflowId).toBe('req-flow')
+    expect(ticket.workflowRevision).toBe(1)
+    expect(ticket.needsMapping).toBe(false)
+    expect(activity.from).toBe('blocked')
+    expect(activity.to).toBe('blocked')
+    expect(activity.text).toContain('阻塞票')
+    expect(activity.text).toContain('来源节点 code-review → user-acceptance')
   })
 
   it('幂等：重复迁移到同一流程同一节点不产生第二条活动，也不改票', async () => {
@@ -494,15 +500,15 @@ describe('换流程迁移：只读建议', () => {
     expect(suggestion.message).toContain('legacy-only')
   })
 
-  it('票停在系统态（blocked）：没有可匹配节点，需要人工指定目标节点', async () => {
+  it('#56 票停在系统态（blocked）：按 blockedFrom 匹配目标模板同名节点并给建议', async () => {
     const ticketId = await legacyTicketAt('blocked', (t) => {
       t.blockedFrom = 'code-review'
     })
     const suggestion = await service.suggestTicketWorkflowMigration(ticketId, 'req-flow', 'main-p')
-    expect(suggestion.currentNodeId).toBeNull()
-    expect(suggestion.suggestedNodeId).toBeNull()
-    expect(suggestion.requiresManualTarget).toBe(true)
-    expect(suggestion.message).toContain('需要人工指定目标节点')
+    expect(suggestion.currentNodeId).toBe('code-review')
+    expect(suggestion.suggestedNodeId).toBe('code-review')
+    expect(suggestion.requiresManualTarget).toBe(false)
+    expect(suggestion.message).toContain('阻塞票迁移后保持阻塞')
   })
 
   it('blockers 与迁移拒绝码同口径', async () => {

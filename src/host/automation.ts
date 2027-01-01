@@ -47,6 +47,17 @@ export interface AutomationView {
   bound: boolean
   /** 触发后建票用哪套流程；缺省用项目默认流程。 */
   workflowId?: string
+  /**
+   * #69 / #163：这条绑定的项目自动化会话登记（事实来源 = project.automations[].sessionId）。
+   * 自动化会话在绑定项目内有最小写权限（allowlist），永不成为票 owner。
+   */
+  sessionId?: string
+  /** 是否已登记自动化会话（sessionId 非空）。 */
+  sessionRegistered: boolean
+  /** 已绑定流程但尚未登记会话（bound && !registered）——写模式前置未满足。 */
+  sessionPending: boolean
+  /** 宿主 schedule 目录里的 target.sessionId（供 main 核对 / 重新绑定补登）。 */
+  targetSessionId?: string
   lastDeliveredAt?: string
 }
 
@@ -55,6 +66,81 @@ export interface AutomationListResult {
   automations: AutomationView[]
   /** 读取宿主目录失败时的原因；界面显示错误态，不反复弹同一条错误。 */
   error?: string
+}
+
+/** #69 代码审查 r7 R-3：登记项目自动化会话前的 id 校验失败原因。 */
+export interface AutomationSessionIdProblem {
+  code: 'automation_session_mismatch' | 'automation_session_unverifiable'
+  message: string
+}
+
+const SESSION_ID_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+
+/** 会话 id 的「形」：uuid 段归一成 <uuid>（`session-<uuid>` 与裸 uuid 不同形）。 */
+export function automationSessionIdShape(sessionId: string): string {
+  return sessionId.trim().toLowerCase().replace(SESSION_ID_UUID, '<uuid>')
+}
+
+/**
+ * #69 代码审查 r7 R-3：项目自动化会话登记必须用平台会话 id 原样。
+ *
+ * 按顺序，满足任一条即放行（目录不可用 / 无 live agent 时只看形态，fail-closed）：
+ *  1) 与同 scheduleId 的目录 target.sessionId 精确一致——不一致直接拒绝（automation_session_mismatch）；
+ *  2) agents.get(id) 有 live agent（证明是平台会话 id）；
+ *  3) 与目录里其它 target.sessionId 同形（冷态预登记的 new_once 预留会话，当前形如 session-<uuid>）。
+ */
+export function automationSessionIdProblem(
+  entries: ScheduleCatalogEntryLike[] | undefined,
+  scheduleId: string,
+  sessionId: string,
+  hasLiveAgent: boolean,
+): AutomationSessionIdProblem | undefined {
+  const list = (entries ?? []).filter((entry) => entry && typeof entry.id === 'string')
+  const target = list.find((entry) => entry.id === scheduleId)?.target?.sessionId?.trim()
+  if (target) {
+    if (target !== sessionId) {
+      return {
+        code: 'automation_session_mismatch',
+        message:
+          `项目自动化会话 id 与宿主 schedule 目录不一致：定时任务「${scheduleId}」的 target.sessionId 是 ${target}，` +
+          `不是 ${sessionId}。请用平台会话 id 原样登记；不传 sessionId 时按目录回退。`,
+      }
+    }
+    return undefined
+  }
+  if (hasLiveAgent) return undefined
+  const shape = automationSessionIdShape(sessionId)
+  if (
+    list.some((entry) => {
+      const other = entry.target?.sessionId?.trim()
+      return !!other && automationSessionIdShape(other) === shape
+    })
+  ) {
+    return undefined
+  }
+  return {
+    code: 'automation_session_unverifiable',
+    message:
+      `无法确认 ${sessionId} 是平台会话 id：它不在宿主 schedule 目录里、没有 live 会话，` +
+      '也与目录里已有的 target.sessionId 不同形。项目自动化会话必须登记平台会话 id 原样（如 session-<uuid>）。',
+  }
+}
+
+/** host 侧校验入口：读目录 + agents.get，再调纯函数（目录不可用 → 不抛，按无目录 fail-closed）。 */
+export async function checkAutomationSessionId(
+  ctx: HostLike | undefined,
+  scheduleId: string,
+  sessionId: string,
+): Promise<AutomationSessionIdProblem | undefined> {
+  let entries: ScheduleCatalogEntryLike[] | undefined
+  try {
+    const raw = await PlatformServices.schedule(ctx)?.catalog?.()
+    entries = Array.isArray(raw) ? raw : undefined
+  } catch {
+    entries = undefined
+  }
+  const hasLiveAgent = !!PlatformServices.agents(ctx)?.get?.(sessionId)
+  return automationSessionIdProblem(entries, scheduleId, sessionId, hasLiveAgent)
 }
 
 /** 读宿主定时任务目录，并合并本项目的绑定。宿主没有 schedule 服务时 supported=false。 */
@@ -90,6 +176,11 @@ export async function readProjectAutomations(
         status: entry.status ?? 'unknown',
         bound: !!binding,
         ...(binding?.workflowId ? { workflowId: binding.workflowId } : {}),
+        // #163 §4.4：每条带会话登记状态 + 宿主目录里的 target.sessionId（供 main 核对登记）。
+        ...(binding?.sessionId ? { sessionId: binding.sessionId } : {}),
+        sessionRegistered: !!binding?.sessionId,
+        sessionPending: !!binding && !binding.sessionId,
+        ...(entry.target?.sessionId?.trim() ? { targetSessionId: entry.target.sessionId.trim() } : {}),
         ...(entry.lastDelivery?.deliveredAt ? { lastDeliveredAt: entry.lastDelivery.deliveredAt } : {}),
       }
     }),

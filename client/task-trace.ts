@@ -42,6 +42,8 @@ const TRACE_EVENT_TYPES = new Set<Activity['type']>([
   'generation_stale',
   'side_effect_blocked',
   'side_effect_reconciled',
+  // #155：AI 自主决策是任务轨迹里的一种行（type=ai_decision 走 event 分支，不能进互动行）。
+  'ai_decision',
 ])
 
 function activityTextBody(activity: Activity): string | undefined {

@@ -81,6 +81,7 @@ async function newStockingTicket(): Promise<Ticket> {
     projectId,
     title: '发版 1.0.0：#147 部署语义 ⊕ requiresReleasePlan',
     workflowId: 'release-flow',
+    releaseVersion: '1.0.0',
     autoDispatch: false,
   })
 }

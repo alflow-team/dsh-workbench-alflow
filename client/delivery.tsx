@@ -465,7 +465,7 @@ export function DeliveryConfigPanel(props: {
       <div style={{ marginTop: 8 }}>
         <Group
           title="设备"
-          hint="自动检测真机、MuMu、AVD 和 iOS 模拟器；确认后才会加入"
+          hint="自动检测真机、MuMu、AVD 和 iOS 模拟器；选中后加入交付设备"
           right={
             <span style={{ display: 'inline-flex', gap: 6 }}>
               <button type="button" style={ghostBtn} disabled={discovering} onClick={() => void loadDevices()}>
@@ -960,7 +960,7 @@ export function DeliverySection(props: {
       {deployNote && <div style={{ fontSize: 11, color: 'var(--af-accent)', marginBottom: 4 }}>{deployNote}</div>}
       {detectedDevices.length > 0 && (
         <div style={{ display: 'grid', gap: 5, padding: '7px 8px', marginBottom: 6, background: 'var(--af-accent-soft)', borderRadius: 8 }}>
-          <span style={{ fontSize: 11, fontWeight: 600 }}>检测到本机设备，确认后加入交付设备</span>
+          <span style={{ fontSize: 11, fontWeight: 600 }}>检测到本机设备，点「加入」后成为交付设备</span>
           {detectedDevices.map((device) => (
             <div key={device.candidateId} style={{ display: 'flex', gap: 7, alignItems: 'center', flexWrap: 'wrap', fontSize: 11 }}>
               <span style={{ fontWeight: 600 }}>{device.label || DEVICE_KIND_LABEL[device.kind]}</span>

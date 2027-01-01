@@ -141,7 +141,7 @@ describe('收件箱列表 / 已读', () => {
 })
 
 describe('工具与 host 入口', () => {
-  it('alflow_list_inbox 开放，默认未读；移除远程验收后工具总数为 88（#130 新增 alflow_list_main_queue）', async () => {
+  it('alflow_list_inbox 开放，默认未读；#161 工具总数 93（新增 validate / delete workflow）', async () => {
     class FakeTools implements ToolRuntimeLike {
       registered = new Map<string, { name: string; execute(args: any, exec: any): Promise<any> }>()
       guardFn?: (e: any) => string | undefined

@@ -24,6 +24,8 @@ export class FakeRuntime implements EnvRuntime {
   spawnFails = false
   /** 命中子串的 shell 命令失败（退出码 1）。 */
   failShell: string[] = []
+  /** #58：每次 shell 前先问一遍：返回结果就照用（用来模拟 already exists / 日志尾部）。 */
+  shellHook?: (command: string) => EnvRunResult | undefined
   /** 命中子串的 exec 调用失败（退出码 1）。 */
   failExec: string[] = []
   /** 每次 exec 前先问一遍：返回结果就照用（用来模拟「前两次失败、第三次成功」）。 */
@@ -57,6 +59,8 @@ export class FakeRuntime implements EnvRuntime {
 
   async shell(command: string): Promise<EnvRunResult> {
     this.shells.push(command)
+    const hooked = this.shellHook?.(command)
+    if (hooked) return hooked
     if (this.failShell.some((f) => command.includes(f))) return { code: 1, stdout: '', stderr: `命令失败：${command}` }
     return { code: 0, stdout: 'ok', stderr: '' }
   }

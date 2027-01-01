@@ -136,6 +136,50 @@ describe('交付配置解析', () => {
     expect(errors.join('\n')).toContain('重复')
     expect(errors.join('\n')).toContain('http(s)')
   })
+
+  it('#158 B1：releaseCheck 解析后进入返回的 config（缺失 / 非法 / 未知键都报错）', () => {
+    const base = { targets: [{ id: 'web', kind: 'web' }] }
+    const ok = parseProjectDelivery({
+      ...base,
+      releaseCheck: {
+        repositoryId: 'release-repo',
+        versionPath: 'workbench/package.json',
+        updateFeedUrl: 'https://alflow.cn/sync/workbench/update.json',
+      },
+    })
+    expect(ok.errors).toEqual([])
+    expect(ok.config?.releaseCheck).toEqual({
+      repositoryId: 'release-repo',
+      versionPath: 'workbench/package.json',
+      updateFeedUrl: 'https://alflow.cn/sync/workbench/update.json',
+    })
+    // 测试 / 离线用的 data:application/json 允许；空对象 / null 表示未配置（清除）。
+    const offline = parseProjectDelivery({ ...base, releaseCheck: { updateFeedUrl: 'data:application/json,%7B%7D' } })
+    expect(offline.errors).toEqual([])
+    expect(offline.config?.releaseCheck).toEqual({ updateFeedUrl: 'data:application/json,%7B%7D' })
+    expect(parseProjectDelivery({ ...base, releaseCheck: {} }).config?.releaseCheck).toBeUndefined()
+    expect(parseProjectDelivery({ ...base, releaseCheck: null }).config?.releaseCheck).toBeUndefined()
+
+    const notObject = parseProjectDelivery({ ...base, releaseCheck: 'x' })
+    expect(notObject.config).toBeUndefined()
+    expect(notObject.errors.join('\n')).toContain('releaseCheck 必须是一个对象')
+    for (const field of ['repositoryId', 'versionPath', 'updateFeedUrl'] as const) {
+      const empty = parseProjectDelivery({ ...base, releaseCheck: { [field]: '' } })
+      expect(empty.config).toBeUndefined()
+      expect(empty.errors.join('\n')).toContain(`releaseCheck.${field} 必须是非空字符串`)
+    }
+    const badUrl = parseProjectDelivery({ ...base, releaseCheck: { updateFeedUrl: 'http://example.com/update.json' } })
+    expect(badUrl.config).toBeUndefined()
+    expect(badUrl.errors.join('\n')).toContain('https://')
+    const badPath = parseProjectDelivery({ ...base, releaseCheck: { versionPath: '../package.json' } })
+    expect(badPath.config).toBeUndefined()
+    expect(badPath.errors.join('\n')).toContain('相对路径')
+    const absPath = parseProjectDelivery({ ...base, releaseCheck: { versionPath: '/package.json' } })
+    expect(absPath.config).toBeUndefined()
+    const unknown = parseProjectDelivery({ ...base, releaseCheck: { repositoryID: 'x' } })
+    expect(unknown.config).toBeUndefined()
+    expect(unknown.errors.join('\n')).toContain('未知字段')
+  })
 })
 
 describe('交付配置与验证', () => {

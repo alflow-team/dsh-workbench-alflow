@@ -228,6 +228,10 @@ export interface MergeResult {
   pushed?: boolean
   /** 合并成功但树校验失败时，回滚前给当前 HEAD 打的备份 ref。 */
   preAbortBackupRef?: string
+  /** #53：任务分支 HEAD 早已是 target 祖先（#30 形态）——不打备份 ref、不产生合并提交。 */
+  alreadyMerged?: boolean
+  /** #53：带入该分支的 main 提交（containedBy）。 */
+  containedBy?: string
 }
 
 /**
@@ -328,6 +332,34 @@ export async function mergeBranch(input: {
   const currentBranch = await git(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
   if (currentBranch !== target) {
     await git(repoPath, ['checkout', '-q', target])
+  }
+  // #53（F5）：no-ff 模式下任务分支 HEAD 已是 target 祖先（#30 形态）→ 已在主干，不走完整合并：
+  // 不打备份 ref、不产生合并提交、不写假 merge 活动；mergedRev 记带入它的提交（containedBy）。
+  if ((input.mode ?? 'no-ff') !== 'squash') {
+    const branchHead = await tryGit(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+    if (branchHead) {
+      const contained = await tryGit(repoPath, ['merge-base', '--is-ancestor', branchHead, target]) !== undefined
+      if (contained) {
+        const ancestry = await tryGit(repoPath, ['rev-list', '--ancestry-path', '--merges', `${branchHead}..${target}`])
+        const targetHead = await tryGit(repoPath, ['rev-parse', target])
+        const containedBy = (ancestry?.split('\n').map((line) => line.trim()).filter(Boolean).at(-1)) ?? targetHead
+        if (containedBy) {
+          return {
+            merged: true,
+            mode: 'no-ff',
+            targetBranch: target,
+            backupRef: '',
+            conflictFiles: [],
+            aborted: false,
+            summary: `任务分支已在主干（由 ${containedBy.slice(0, 12)} 带入），本次未产生合并提交`,
+            mergedCommit: containedBy,
+            pushed: false,
+            alreadyMerged: true,
+            containedBy,
+          }
+        }
+      }
+    }
   }
   const backupRef = `refs/alflow/pre-merge/t-${ticketNumber}-${Date.now()}`
   await git(repoPath, ['update-ref', backupRef, 'HEAD'])

@@ -4,10 +4,14 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { RoleDef, RoleRegistry } from '../roles/registry'
+import { MAIN_INTAKE_SKILL } from './intake-seed'
+import { TASK_REFERENCE_SPEC, TASK_REFERENCE_SPEC_MARKER } from '../domain/task-reference-spec'
 
-export const MAIN_ROLE_SKILL_NAME = 'alflow-role-main'
+/** 种子文本与 skill 注册共用同一份 skill 名字面量（#162）。 */
+export const MAIN_ROLE_SKILL_NAME = MAIN_INTAKE_SKILL
 export const ALFLOW_ROLE_SKILL_PROVIDER = 'alflow-role'
 export const ALFLOW_ROLE_SKILL_RANK = 250
+export const WORKFLOW_BUILDER_SKILL_NAME = 'alflow-workflow-builder'
 
 export interface RuntimeSkillRegistrationLike {
   name: string
@@ -72,8 +76,10 @@ export async function buildRoleSkillDefinitions(
   const definitions: RoleSkillDefinition[] = []
   for (const role of roles) {
     const dedicated = await readFile(join(rolesDir, 'skills', `${role.role}.md`), 'utf8').catch(() => '')
-    const content = (dedicated.trim() || role.systemPrompt.trim())
-    if (!content) continue
+    const body = (dedicated.trim() || role.systemPrompt.trim())
+    if (!body) continue
+    // #164 任务引用输出规范：统一追加，角色专用 skill 已自带时去重（单一来源，避免各角色漂移）。
+    const content = body.includes(TASK_REFERENCE_SPEC_MARKER) ? body : `${body}\n\n${TASK_REFERENCE_SPEC}`
     definitions.push({
       role: role.role,
       name: roleSkillName(role.role),
@@ -99,6 +105,8 @@ export function installRoleSkills(input: {
   registry: RuntimeSkillRegistryLike
   roles: Pick<RoleRegistry, 'list'>
   rolesDir: string
+  /** #161：建模板 skill 文件（随工作台插件提供；只对 AlFlow scope 可见）。 */
+  builderSkillPath?: string
   isScopeVisible: (options: RuntimeSkillLookupOptionsLike) => boolean | Promise<boolean>
   log?: (message: string) => void
   warn?: (message: string) => void
@@ -172,6 +180,22 @@ export function installRoleSkills(input: {
     if (disposed || !unregister) return
     const current = ++generation
     const next = await buildRoleSkillDefinitions(await input.roles.list(), input.rolesDir)
+    // #161：建模板 skill 与角色 skill 同一 scoped provider；非 AlFlow 会话目录里不会出现。
+    if (input.builderSkillPath) {
+      const builderContent = await readFile(input.builderSkillPath, 'utf8').catch(() => '')
+      if (builderContent.trim()) {
+        next.push({
+          role: 'workflow-builder',
+          name: WORKFLOW_BUILDER_SKILL_NAME,
+          description: 'AlFlow 建模板 skill：按用户任务设计 / 校验 / 导入 / 登记流程，配置本工作区环境并诊断问题。',
+          whenToUse: '项目首会话、项目无可用流程期间自动加载；用户要建 / 改 / 删流程或配置环境时使用。',
+          content: builderContent,
+          source: 'custom',
+          provider: ALFLOW_ROLE_SKILL_PROVIDER,
+          invocation: { modelInvocable: true, userInvocable: true },
+        })
+      }
+    }
     if (disposed || current !== generation) return
     definitions = next
     notifyVisibilityChanged()
@@ -191,4 +215,9 @@ export function installRoleSkills(input: {
       control = undefined
     },
   }
+}
+
+/** 读取建模板 skill 正文（首会话 / 零流程自动注入用）。 */
+export async function readWorkflowBuilderSkill(rolesDir: string): Promise<string> {
+  return readFile(join(rolesDir, 'skills', 'workflow-builder.md'), 'utf8').catch(() => '')
 }

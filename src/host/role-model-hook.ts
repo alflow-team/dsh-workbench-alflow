@@ -88,7 +88,9 @@ export async function handleAgentCreatedForRoleModel(
   }
 
   // 第一轮请求前把工具集裁到节点子代理需要的范围；失败不影响执行。
-  const nodeTools = nodeAgentTools(target.ticket, target.nodeId)
+  // #161：发版节点工具按模板 kind==='release' 判定（迁移副本 / 新模板同样生效），传入本机模板表。
+  const workflows = (await deps.service.snapshot()).state.workflows
+  const nodeTools = nodeAgentTools(target.ticket, target.nodeId, workflows)
   restrictToolsForAgent(agent, deps.log, nodeTools)
   // #106：会话级放行表登记（合并节点三件套 / 发版节点四件套）；旧 onMergeNodeSession 仍兼容。
   deps.onNodeSession?.(sessionId, nodeTools)

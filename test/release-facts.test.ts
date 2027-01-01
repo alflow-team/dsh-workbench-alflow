@@ -87,6 +87,7 @@ async function setupRelease(version: string) {
     projectId,
     title: `发版 ${version}：对账测试`,
     workflowId: 'release-flow',
+    releaseVersion: version,
     creatorSessionId: 'main-1',
     autoDispatch: false,
   })
@@ -305,8 +306,11 @@ describe('#102 · C 审查 B1 回归 · 对账幂等与成员收窄', () => {
 
   it('M2：同一轮多张插件票只拉一次 feed', async () => {
     await setupRelease('1.36.99')
+    // #158：同项目同时只能有一张在途发版票；第二张放到另一个项目（同一账号仍只拉一次 feed）。
+    const otherProject = await service.createProject({ name: 'P2', defaultWorkflowId: 't-member' })
+    await service.setProjectWorkflows({ projectId: otherProject.id, workflowIds: ['t-member', 'release-flow'] })
     const release2 = await service.createTicket({
-      projectId, title: '发版 1.36.99：第二张', workflowId: 'release-flow', creatorSessionId: 'main-1', autoDispatch: false,
+      projectId: otherProject.id, title: '发版 1.36.99：第二张', workflowId: 'release-flow', releaseVersion: '1.36.99', creatorSessionId: 'main-1', autoDispatch: false,
     })
     await store.update((state) => {
       const t = state.tickets.find((item) => item.id === release2.id)!
@@ -356,6 +360,10 @@ describe('#114 B · 终态票不再对账 / 结果全同不写票 / 5min 间隔'
     const doneIds: string[] = []
     for (let i = 0; i < 14; i += 1) {
       const { releaseId } = await setupRelease(`1.36.${38 + i}`)
+      // #158：本地预检不允许同项目同时两张在途发版票；本用例要的是 14 张 done 票，逐张收口后再建下一张。
+      await store.update((state) => {
+        state.tickets.find((item) => item.id === releaseId)!.status = 'done'
+      })
       doneIds.push(releaseId)
     }
     // setupRelease 现在造的是在途票；这 14 张改回终态 done（B4 场景）。
@@ -364,7 +372,7 @@ describe('#114 B · 终态票不再对账 / 结果全同不写票 / 5min 间隔'
     })
     // 1 张在途发版票（stocking）：预置成与下一轮观测完全一致的对账结果 → same → 不写票。
     const inflight = await service.createTicket({
-      projectId, title: '发版 9.9.9：在途发版票', workflowId: 'release-flow', creatorSessionId: 'main-1', autoDispatch: false,
+      projectId, title: '发版 9.9.9：在途发版票', workflowId: 'release-flow', releaseVersion: '9.9.9', creatorSessionId: 'main-1', autoDispatch: false,
     })
     expect((await getTicket(inflight.id)).status).toBe('stocking')
     await store.update((state) => {

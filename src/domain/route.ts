@@ -357,6 +357,12 @@ export function humanGateOf(
   return undefined
 }
 
+/** 人工确认 gate（所有 AI 介入频率档位下都不受设置影响，仍停下来等用户）：approvalBy=user 或无 assigneeRole 的 gate。 */
+export function isHumanWorkflowGate(_ticket: Pick<Ticket, 'id'>, step?: WorkflowStepDef | null): boolean {
+  if (!step) return false
+  return step.approvalBy === 'user' || (step.gate === true && !step.assigneeRole)
+}
+
 /** 路线里是否存在某个节点（含系统态排除）。 */
 export function routeIncludes(ticket: Pick<Ticket, 'route' | 'workflowSteps' | 'workflowEdges'>, nodeId: string): boolean {
   return routeStops(ticket).includes(nodeId)

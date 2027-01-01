@@ -74,7 +74,7 @@ afterEach(async () => {
 })
 
 describe('注册', () => {
-  it('全部 89 个工具注册（P0-3 新增 alflow_commit_worktree；#18 新增多流程 / 完成方式 / 发版回写 / 自动化 5 个；#130 新增 alflow_list_main_queue；本票新增 alflow_probe_runtime），远程验收已从产品入口移除', () => {
+  it('全部工具注册（#161 新增 alflow_validate_workflow / alflow_delete_workflow；远程验收已从产品入口移除）', () => {
     expect([...tools.registered.keys()].sort()).toEqual([...ALFLOW_TOOLS].sort())
     expect(ALFLOW_TOOLS).not.toContain('alflow_request_remote_acceptance')
     expect(ALFLOW_TOOLS).toContain('alflow_notify_user')
@@ -246,12 +246,33 @@ describe('可见性 guard', () => {
   })
 
   it('合并节点子会话放行合并三件套；普通会话同样可调但仍由 handler 校验 owner', () => {
+    // #54 D5：guard 继续放行合并节点子会话（tool-scope 已在第一轮请求前裁掉 alflow_merge /
+    // alflow_record_merge），目的是让 execute 能返回结构化的 merge_reserved_by_host。
     allowMergeNodeSession('child-merge')
     expect(tools.guardFn!({ name: 'alflow_merge_check', agent: { sessionId: 'child-merge' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_merge', agent: { sessionId: 'child-merge' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_record_merge', agent: { sessionId: 'child-merge' } })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_move_ticket', agent: { sessionId: 'child-merge' } })).toMatch(/节点子代理/)
     expect(tools.guardFn!({ name: 'alflow_merge', agent: { sessionId: 's-other' } })).toBeUndefined()
+  })
+
+  it('AC-M1 #54：绑定在节点轮次上的子会话调用 alflow_merge / alflow_record_merge → merge_reserved_by_host，store 不变', async () => {
+    const ticket = await service.createTicket({ projectId, title: '合并由宿主执行', creatorSessionId: 'session-main' })
+    await service.dispatch({ ticketId: ticket.id, nodeId: 'spec', actor: 'main' })
+    await service.bindNodeChild(ticket.id, 'spec', 'child-node')
+    allowMergeNodeSession('child-node')
+    const before = JSON.stringify((await service.read()).state)
+
+    const merged = await tool('alflow_merge').execute({ ticketId: ticket.id }, exec('child-node'))
+    expect(merged).toMatchObject({ ok: false, error: { code: 'merge_reserved_by_host' } })
+    expect(merged.error.message).toContain('宿主执行')
+    expect(merged.error.message).toContain('main 会话')
+
+    const recorded = await tool('alflow_record_merge').execute({ ticketId: ticket.id, commit: 'deadbeef' }, exec('child-node'))
+    expect(recorded).toMatchObject({ ok: false, error: { code: 'merge_reserved_by_host' } })
+
+    // 未绑定会话与 main 不受这一条约束（main 走原有 guard / 手工路径）。
+    expect(JSON.stringify((await service.read()).state)).toBe(before)
   })
 
   it('list_projects / create_project / create_ticket / ask_user / notify_user 对所有会话开放；非 alflow_ 工具不受影响', () => {
@@ -360,7 +381,9 @@ describe('工具行为', () => {
   })
 
   it('一个工作区可以绑定多个项目，更新与归档恢复不会修改绑定', async () => {
-    const a = await service.createProject({ name: 'A', defaultWorkflowId: 't-gate', workspaceId: 'ws-1' })
+    // #161：项目带 workspaceId 时，模板必须属于该工作区（不能引用无归属旧模板）。
+    const wsFlow = await service.importWorkflow({ ...flow, templateId: 't-ws1', name: 'ws1 flow' }, { workspaceId: 'ws-1' })
+    const a = await service.createProject({ name: 'A', defaultWorkflowId: wsFlow.templateId, workspaceId: 'ws-1' })
     const b = await service.createProject({ name: 'B', workspaceId: 'ws-1' })
     expect([a.workspaceId, b.workspaceId]).toEqual(['ws-1', 'ws-1'])
     await service.setProjectArchived(a.id, true)

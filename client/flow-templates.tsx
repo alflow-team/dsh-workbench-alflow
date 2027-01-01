@@ -2,16 +2,12 @@
 // 纯函数（选项分组 / 新建导入体 / 登记入参）都在这里，界面只是它们的接线：
 // 命令入参不藏在组件里，单测直接测纯函数 + 静态渲染。
 import { useEffect, useState, type CSSProperties } from 'react'
-import type { Ticket, WorkflowDef } from '../src/domain/types'
+import type { Project, Ticket, WorkflowDef } from '../src/domain/types'
 import { command, projectWorkflowIds } from './api'
 import { useEnterSubmit } from './enter-submit'
 
-/** 流程页用到的项目字段：默认流程 + 登记列表 + id（登记命令要 projectId）。 */
-export interface FlowTemplateScope {
-  id?: string
-  defaultWorkflowId?: string
-  workflowIds?: string[]
-}
+/** 流程页用到的项目字段：默认流程 + 登记列表 + id（登记命令要 projectId）+ #161 作用域字段。 */
+export type FlowTemplateScope = Partial<Pick<Project, 'id' | 'name' | 'workspaceId' | 'defaultWorkflowId' | 'workflowIds' | 'automations'>>
 
 export interface FlowTemplateOption {
   id: string
@@ -80,8 +76,11 @@ export interface NewTemplateDraft {
   source?: WorkflowDef
 }
 
-/** workflow.import 的入参：不带 templateId（服务端生成），也不带 store 管的 revision / builtin。 */
-export type NewTemplateImportInput = Omit<WorkflowDef, 'templateId' | 'revision' | 'builtin'> & {
+/**
+ * workflow.import 的入参：不带 templateId（服务端生成），也不带 store 管的 revision / builtin。
+ * #161：workspaceId 由宿主按调用方会话 / 项目解析，客户端不传，避免误把模板写到别的工区。
+ */
+export type NewTemplateImportInput = Omit<WorkflowDef, 'templateId' | 'revision' | 'builtin' | 'workspaceId'> & {
   templateId?: string
 }
 
@@ -297,16 +296,22 @@ export function NewTemplateDialog(props: {
   source?: WorkflowDef
   /** 没有当前项目时不给登记勾选。 */
   canRegister: boolean
+  /** #161：项目还没有可用流程时默认把新模板设为默认，导入后直接进入可建票状态。 */
+  preferDefault?: boolean
   busy?: boolean
   onCancel: () => void
   onSubmit: (draft: NewTemplateDraft, choice: TemplateRegisterChoice) => void
 }) {
-  const { source, canRegister, busy, onCancel, onSubmit } = props
+  const { source, canRegister, preferDefault, busy, onCancel, onSubmit } = props
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [start, setStart] = useState<NewTemplateStart>('blank')
   // R3-M1：新建后切到新模板编辑要能保存——有当前项目时默认登记到项目（与导入弹窗默认一致）。
-  const [choice, setChoice] = useState<TemplateRegisterChoice>({ register: canRegister, setDefault: false })
+  // #161：零可用流程时默认设为项目默认，建好就能建票；这是默认勾选，不是额外确认步骤。
+  const [choice, setChoice] = useState<TemplateRegisterChoice>({
+    register: canRegister,
+    setDefault: canRegister && preferDefault === true,
+  })
   const canCopy = !!source
   const submit = () => {
     if (!name.trim() || busy) return
@@ -419,7 +424,6 @@ export function NewTemplateDialog(props: {
 
 
 /** #24 FR-14 / §6.1：项目设置「项目流程」区（勾选登记 / 设为默认 / 保存）。 */
-const BUNDLED_TEMPLATE_IDS = new Set(['software-dev-standard', 'simple-kanban'])
 
 export interface ProjectWorkflowsSectionProps {
   project: { id: string; defaultWorkflowId?: string; workflowIds?: string[] }
@@ -455,9 +459,8 @@ export function ProjectWorkflowsSection(props: ProjectWorkflowsSectionProps) {
 
   const toggle = (id: string): void => {
     if (id === defaultPick) return
+    // #161 铁律 a：取消登记不会破坏已有任务（在途票继续按自己的快照走），不再弹确认框；在途票数量已在行内展示。
     if (selected.includes(id)) {
-      const n = inTransit(id)
-      if (n > 0 && !window.confirm(`有 ${n} 张在途票仍在该流程上，取消登记后它们不受影响，但新票不能再选这套流程。确定？`)) return
       setSelected(selected.filter((x) => x !== id))
       return
     }
@@ -501,12 +504,11 @@ export function ProjectWorkflowsSection(props: ProjectWorkflowsSectionProps) {
         </button>
       </div>
       {ordered.length === 0 && (
-        <div style={{ fontSize: 12, opacity: 0.6 }}>还没有模板。用「更多 → 导入 workflow 模板…」创建。</div>
+        <div style={{ fontSize: 12, opacity: 0.6 }}>这个工作区还没有可用模板。可以到流程页让 AI 帮我设计，或在「更多 → 导入 workflow 模板…」导入。</div>
       )}
       {ordered.map((w) => {
         const isDefault = w.templateId === defaultPick
         const registered = selected.includes(w.templateId)
-        const builtin = w.builtin === true || BUNDLED_TEMPLATE_IDS.has(w.templateId)
         const waiting = registered ? 0 : inTransit(w.templateId)
         return (
           <div key={w.templateId} style={{ border: '1px solid var(--af-border-soft)', borderRadius: 8, padding: '6px 9px', background: 'var(--af-surface-2)', fontSize: 12 }}>
@@ -524,7 +526,6 @@ export function ProjectWorkflowsSection(props: ProjectWorkflowsSectionProps) {
               </label>
               <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11, opacity: 0.7 }}>{w.templateId}</span>
               <span style={{ fontSize: 11, opacity: 0.7 }}>{w.steps.length} 节点</span>
-              {builtin && <span style={{ fontSize: 11, opacity: 0.75 }}>内置</span>}
               {!isDefault && (
                 <button type="button" style={plainBtn} onClick={() => chooseDefault(w.templateId)}>
                   设为默认

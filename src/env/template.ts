@@ -155,9 +155,21 @@ export function parseEnvTemplate(raw: unknown): ParsedEnvTemplate {
           continue
         }
         seen.add(name)
+        // #150 D16：静态产物目录（相对 worktree）——只能声明 worktree 内的相对路径，不能以 / 开头、不能含 ..。
+        let staticDir: string | undefined
+        if (s.staticDir !== undefined) {
+          staticDir = relPath(s.staticDir)
+          // 中-2：`.` / `./` / `./site` / `site/.` 会把 worktree 根（.env / .git / node_modules）当上传目录；
+          // 每段都必须是非空、非 `.` 的名字。
+          if (!staticDir || staticDir.split(/[\\/]/).some((seg) => seg === '' || seg === '.')) {
+            errors.push(`services[${i}].staticDir 必须是 worktree 内的相对路径（不能绝对路径 / .. / . 段）。`)
+            continue
+          }
+        }
         services.push({
           name,
           start,
+          ...(staticDir ? { staticDir } : {}),
           ...(str(s.health, 500) ? { health: str(s.health, 500) } : {}),
           ...(s.port !== undefined ? { port: s.port as number } : {}),
           ...(s.healthTimeoutSec !== undefined ? { healthTimeoutSec: s.healthTimeoutSec as number } : {}),
@@ -186,6 +198,8 @@ export function parseEnvTemplate(raw: unknown): ParsedEnvTemplate {
         const create = str(d.create, 4000)
         if (!create) errors.push('db.kind=command 时 db.create 必填。')
         else db.create = create
+        const exists = str(d.exists, 4000)
+        if (exists) db.exists = exists
         const drop = str(d.drop, 4000)
         if (drop) db.drop = drop
         if (d.init !== undefined) {

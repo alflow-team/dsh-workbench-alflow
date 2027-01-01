@@ -360,7 +360,7 @@ export function InboxPanel({
                   )}
 
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 13, lineHeight: '19px', fontWeight: 500, minWidth: 0 }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, height: 17, lineHeight: '17px', padding: '0 5px', borderRadius: 5, background: 'var(--af-accent-soft)', color: 'var(--af-accent)', flexShrink: 0 }}>需要你</span>
+                    <span style={{ fontSize: 11, fontWeight: 600, height: 17, lineHeight: '17px', padding: '0 5px', borderRadius: 5, background: 'var(--af-accent-soft)', color: 'var(--af-accent)', flexShrink: 0 }}>{todo.messageType === 'user.blocking_failure' ? '需要你做什么' : '需要你'}</span>
                     <span data-testid="inbox-what" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>{todo.whatUserMustDo}</span>
                   </div>
 

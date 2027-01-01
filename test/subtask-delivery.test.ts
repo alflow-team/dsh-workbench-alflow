@@ -16,6 +16,7 @@ import { createWorkObligationWorker } from '../src/host/work-obligation-worker'
 import { CONFLICT_FILE_READ_LIMIT, ServiceError } from '../src/domain/service'
 import { registerAlflowTools, type ToolRuntimeLike } from '../src/tools'
 import type { Ticket, WorkflowDef } from '../src/domain/types'
+import { STALE_RUNNING_EXPIRE_MS } from '../src/domain/types'
 
 const run = promisify(execFile)
 const git = async (cwd: string, args: string[]) => (await run('git', args, { cwd })).stdout.trim()
@@ -25,7 +26,6 @@ const flow: WorkflowDef = {
   templateId: 't-delivery',
   name: '交付流程',
   version: '1',
-  kind: 'release',
   steps: [
     { id: 'req-review', title: '需求评审', assigneeRole: 'product_manager' },
     { id: 'dev', title: '开发', assigneeRole: 'developer' },
@@ -66,12 +66,43 @@ const noQaFlow: WorkflowDef = {
   ],
 }
 
+// #158：真正的发版票流程（kind='release'）；普通交付成员用 t-delivery 即可。
+const ticketFlow: WorkflowDef = { ...flow, templateId: 't-release-ticket', name: '发版票流程', kind: 'release' }
+
 const simpleFlow: WorkflowDef = {
   templateId: 't-simple',
   name: '简易',
   version: '1',
   steps: [{ id: 'todo', title: '待开始' }, { id: 'executing', title: '进行中', assigneeRole: 'developer' }, { id: 'finished', title: '已完成' }],
   edges: [{ from: 'todo', to: 'executing' }, { from: 'executing', to: 'finished' }],
+}
+
+/** #169：首个 QA 之后还有第二个非交付 QA 节点（自定义流程），第一个 QA 之后仍有非交付节点。 */
+const twoQaFlow: WorkflowDef = {
+  templateId: 't-two-qa',
+  name: '双质量验收',
+  version: '1',
+  steps: [
+    { id: 'req-review', title: '需求评审', assigneeRole: 'product_manager' },
+    { id: 'dev', title: '开发', assigneeRole: 'developer' },
+    { id: 'code-review', title: '代码审查', assigneeRole: 'code_reviewer', gate: true },
+    { id: 'qa-testing', title: '质量验收', assigneeRole: 'tester', gate: true, evidence: 'qa' },
+    { id: 'qa-testing-2', title: '二次质量验收', assigneeRole: 'tester', gate: true, evidence: 'qa' },
+    { id: 'user-acceptance', title: '待用户验收', gate: true, approvalBy: 'user' },
+    { id: 'merge', title: '代码合并', assigneeRole: 'developer', evidence: 'merge', requiresAcceptedCommit: true },
+  ],
+  edges: [
+    { from: 'req-review', to: 'dev' },
+    { from: 'dev', to: 'code-review' },
+    { from: 'code-review', to: 'qa-testing' },
+    { from: 'code-review', to: 'dev', kind: 'reject' },
+    { from: 'qa-testing', to: 'qa-testing-2' },
+    { from: 'qa-testing', to: 'dev', kind: 'reject' },
+    { from: 'qa-testing-2', to: 'user-acceptance' },
+    { from: 'qa-testing-2', to: 'dev', kind: 'reject' },
+    { from: 'user-acceptance', to: 'merge' },
+    { from: 'user-acceptance', to: 'dev', kind: 'reject' },
+  ],
 }
 
 let tmp: string
@@ -137,10 +168,13 @@ beforeEach(async () => {
   service = new WorkbenchService(store)
   service.setPaths({ root: join(tmp, 'data') })
   await service.importWorkflow(flow)
+  await service.importWorkflow(ticketFlow)
   await service.importWorkflow(noQaFlow)
   await service.importWorkflow(simpleFlow)
+  await service.importWorkflow(twoQaFlow)
   const project = await service.createProject({ name: 'P', repoPath: repo, baseBranch: 'main', defaultWorkflowId: flow.templateId })
   projectId = project.id
+  await service.setProjectWorkflows({ projectId, workflowIds: [flow.templateId, noQaFlow.templateId, ticketFlow.templateId, simpleFlow.templateId, twoQaFlow.templateId] })
 })
 
 afterEach(async () => {
@@ -279,7 +313,7 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
 
   it('父任务停在 blocked 也能推进；正在运行的轮次标 superseded', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(1, { withCode: false })
-    await service.moveTicket({ ticketId: parent.id, to: 'blocked', actor: 'main' })
+    await service.moveTicket({ ticketId: parent.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main' })
     await service.dispatch({ ticketId: parent.id, nodeId: 'blocked', orchestratorSessionId: 'main', force: true }).catch(() => undefined)
     await markDone(children[0]!.id)
     const result = await service.advanceParentIfReady(parent.id)
@@ -294,13 +328,13 @@ describe('AC81 / AC85 父任务自动推进（D32：质量验收优先）', () =
     const { parent, children } = await family(2, { withCode: false })
     await service.moveTicket({ ticketId: parent.id, to: 'user-acceptance', actor: 'main', mainOverrideReason: '用户要求直接进入验收（测试）' })
     await markDone(children[0]!.id)
-    await service.moveTicket({ ticketId: children[1]!.id, to: 'blocked', actor: 'main' })
+    await service.moveTicket({ ticketId: children[1]!.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main' })
     expect((await service.advanceParentIfReady(parent.id)).reason).toBe('parent_in_delivery')
     expect((await ticketOf(parent.id)).status).toBe('user-acceptance')
 
     const other = await family(1, { withCode: false })
     expect((await service.advanceParentIfReady(other.parent.id)).reason).toBe('children_not_finished')
-    await service.moveTicket({ ticketId: other.children[0]!.id, to: 'blocked', actor: 'main' })
+    await service.moveTicket({ ticketId: other.children[0]!.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main' })
     expect((await service.advanceParentIfReady(other.parent.id)).reason).toBe('children_not_finished')
     expect((await ticketOf(other.parent.id)).status).toBe('req-review')
   })
@@ -568,7 +602,7 @@ describe('AC84 发版级联', () => {
     const { parent, children } = await family(2)
     for (const child of children) await markDone(child.id)
     await service.moveTicket({ ticketId: parent.id, to: 'pending-release', actor: 'main', mainOverrideReason: '用户要求直接进入待发版（测试）' })
-    const releaseTicket = await service.createTicket({ creatorSessionId: 'main', projectId, title: '发版 1.37.0' })
+    const releaseTicket = await service.createTicket({ creatorSessionId: 'main', projectId, title: '发版 1.37.0', workflowId: ticketFlow.templateId, releaseVersion: '1.37.0' })
     return { parent: await ticketOf(parent.id), children, releaseTicket }
   }
 
@@ -665,7 +699,7 @@ describe('AC85 存量迁移', () => {
   it('存量转换后子任务全部终态 → 父任务重算自动推进；仍有阻塞子任务时不推进', { timeout: 30_000 }, async () => {
     const { parent, children } = await family(2, { withCode: false })
     await service.moveTicket({ ticketId: children[0]!.id, to: 'merge', actor: 'main', mainOverrideReason: '存量（测试）' })
-    await service.moveTicket({ ticketId: children[1]!.id, to: 'blocked', actor: 'main' })
+    await service.moveTicket({ ticketId: children[1]!.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main' })
     await service.migrateSubtaskDelivery()
     expect((await ticketOf(children[0]!.id)).status).toBe('done')
     expect((await ticketOf(parent.id)).status).toBe('req-review')
@@ -699,6 +733,271 @@ describe('syncWorkObligations：子任务全部终态的父任务不再派发当
     expect(decisions).toHaveLength(1)
     await service.syncWorkObligations({ now: 3 })
     expect((await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision' && o.reason.startsWith('集成冲突'))).toHaveLength(1)
+  })
+})
+
+// #166：父票的自动推进目标就是当前节点时必须正常派发（典型：父票已停在 qa-testing）。
+describe('#166 父票停在 qa-testing 时 QA 派发不被对账 superseded', () => {
+  it('父+子全部 done、父停在 qa-testing → 对账后 QA dispatch 仍 pending（不 superseded）并被 worker 派出、绑定 QA 轮次', { timeout: 60_000 }, async () => {
+    const { parent, children } = await family(1)
+    await passQa(children[0]!.id)
+    const advanced = await ticketOf(parent.id)
+    expect(advanced.status).toBe('qa-testing')
+    const qaItems = async () => (await obligations()).filter((o) => o.ticketId === parent.id && o.nodeId === 'qa-testing')
+    // 自动推进到 qa-testing 时由 moveTicket 建了派发项；此前 worker 下一轮对账会把它关成 superseded（父票卡死的直接原因）。
+    expect((await qaItems()).some((o) => o.kind === 'dispatch' && o.state === 'pending')).toBe(true)
+    await service.syncWorkObligations({ now: Date.now() })
+    await service.syncWorkObligations({ now: Date.now() + 1000 })
+    expect((await qaItems()).filter((o) => o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))).toHaveLength(1)
+    expect((await qaItems()).filter((o) => o.closedReason === 'superseded')).toHaveLength(0)
+    expect((await qaItems()).filter((o) => o.kind === 'decision')).toHaveLength(0)
+    // 父票已在目标节点：不迁移、也不重复集成。
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('already_at_target')
+    expect((await service.settleParentDelivery()).advanced).toBe(0)
+    // worker 一轮：领取 dispatch → 真正启动 QA 子代理并绑定轮次（不再是 attempts=0 被静默关闭）。
+    const worker = createWorkObligationWorker({
+      service,
+      getAgents: () => ({
+        get: (id) => (id === 'main' ? { id, status: 'idle' as const, steer() {}, followup() {} } : undefined),
+      }),
+      getSessionController: () => ({ resolveAgent: async () => ({ agent: { id: 'main', status: 'idle' as const, steer() {}, followup() {} } }) }),
+      getSubagents: () => ({
+        async startActivation(spec) {
+          return { childId: 'qa-child-166', name: spec.name ?? 'x', dispose: async () => undefined }
+        },
+      }),
+      bootAfterMs: null,
+      intervalMs: null,
+      log: () => undefined,
+      warn: () => undefined,
+    })
+    await worker.runOnce(2)
+    worker.dispose()
+    const after = await ticketOf(parent.id)
+    expect(after.status).toBe('qa-testing')
+    expect(after.nodeSessions?.['qa-testing']).toMatchObject({ sessionId: 'qa-child-166', state: 'running' })
+    // 派发项由 worker 领取并结算为 done（不是 superseded）；不产生 decision。
+    const dispatched = (await qaItems()).filter((o) => o.kind === 'dispatch')
+    expect(dispatched.some((o) => o.closedReason === 'superseded')).toBe(false)
+    expect(dispatched.some((o) => o.state === 'done')).toBe(true)
+    expect((await qaItems()).filter((o) => o.kind === 'decision')).toHaveLength(0)
+  })
+
+  it('父票停在 qa-testing 但集成冲突 → 仍关闭 QA 派发并给 main 一条可执行 decision（不静默卡死）', { timeout: 30_000 }, async () => {
+    const { parent, children } = await family(1, { withCode: false })
+    await passQa(children[0]!.id)
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+    await store.update((state) => {
+      const p = state.tickets.find((t) => t.id === parent.id)!
+      p.integration = { status: 'conflict', merged: [], skipped: [], conflict: { ticketId: children[0]!.id, number: children[0]!.number, branch: 'alflow/t-x', files: ['a.ts'], at: 5 }, updatedAt: 5 }
+    })
+    await service.syncWorkObligations({ now: Date.now() })
+    const items = (await obligations()).filter((o) => o.ticketId === parent.id && o.nodeId === 'qa-testing')
+    expect(items.filter((o) => o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))).toHaveLength(0)
+    const decisions = items.filter((o) => o.kind === 'decision')
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]!.reason).toContain('集成冲突')
+  })
+
+  it('父票在交付节点（待用户验收）→ 对账不派子代理、不生成 dispatch，也不推进', { timeout: 30_000 }, async () => {
+    const { parent, children } = await family(1, { withCode: false })
+    await markDone(children[0]!.id)
+    await service.moveTicket({ ticketId: parent.id, to: 'user-acceptance', actor: 'main', mainOverrideReason: '测试：直接进入验收' })
+    await service.syncWorkObligations({ now: Date.now() })
+    const active = (await obligations()).filter((o) =>
+      o.ticketId === parent.id
+      && o.nodeId === 'user-acceptance'
+      && (o.kind === 'dispatch' || o.kind === 'recover' || o.kind === 'held')
+      && (o.state === 'pending' || o.state === 'leased'))
+    expect(active).toHaveLength(0)
+    expect((await ticketOf(parent.id)).nodeSessions?.['user-acceptance']).toBeUndefined()
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('parent_in_delivery')
+    expect((await service.settleParentDelivery()).advanced).toBe(0)
+    expect((await ticketOf(parent.id)).status).toBe('user-acceptance')
+  })
+
+  it('子任务未全部终态 → 不推进父票（#166 的条件不提前生效）', { timeout: 30_000 }, async () => {
+    const { parent, children } = await family(2, { withCode: false })
+    await markDone(children[0]!.id)
+    await service.syncWorkObligations({ now: Date.now() })
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('children_not_finished')
+    expect((await service.settleParentDelivery()).advanced).toBe(0)
+    await service.syncWorkObligations({ now: Date.now() + 1000 })
+    expect((await ticketOf(parent.id)).status).toBe('req-review')
+  })
+
+  it('没有质量验收 / 用户验收 / 合并目标的流程 → 对账仍关闭当前节点派发并推 no-target decision', { timeout: 30_000 }, async () => {
+    const project = await service.createProject({ name: 'S-166', defaultWorkflowId: simpleFlow.templateId })
+    const parent = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, title: '父' })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, parentId: parent.id, title: '子' })
+    await service.moveTicket({ ticketId: child.id, to: 'executing', actor: 'main' })
+    await service.moveTicket({ ticketId: child.id, to: 'finished', actor: 'main' })
+    await service.moveTicket({ ticketId: child.id, to: 'done', actor: 'main' })
+    await service.syncWorkObligations({ now: Date.now() })
+    const decisions = (await obligations()).filter((o) => o.ticketId === parent.id && o.kind === 'decision' && o.reason.includes('请手工流转'))
+    expect(decisions).toHaveLength(1)
+    expect((await obligations()).filter((o) =>
+      o.ticketId === parent.id && o.nodeId === 'todo' && o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))).toHaveLength(0)
+    expect((await ticketOf(parent.id)).status).toBe('todo')
+  })
+
+  it('存量卡死父票（qa-testing 的 dispatch 已被旧版本 superseded）→ 下一轮对账重建可派发工作项', { timeout: 30_000 }, async () => {
+    const { parent, children } = await family(1, { withCode: false })
+    await passQa(children[0]!.id)
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+    // 模拟旧版本造成的存量：#42 形态——进入 qa-testing 时的 dispatch 项被对账关闭为 superseded、attempts=0。
+    await store.update((state) => {
+      for (const item of state.obligations ?? []) {
+        if (item.ticketId !== parent.id || item.nodeId !== 'qa-testing' || item.kind !== 'dispatch') continue
+        item.state = 'done'
+        item.completedAt = 1000
+        item.updatedAt = 1000
+        item.closedReason = 'superseded'
+        delete item.leasedBy
+        delete item.leaseUntil
+      }
+    })
+    expect((await obligations()).filter((o) =>
+      o.ticketId === parent.id && o.nodeId === 'qa-testing' && o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))).toHaveLength(0)
+    await service.syncWorkObligations({ now: Date.now() })
+    const rebuilt = (await obligations()).filter((o) =>
+      o.ticketId === parent.id && o.nodeId === 'qa-testing' && o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))
+    expect(rebuilt).toHaveLength(1)
+    expect(rebuilt[0]!.closedReason).toBeUndefined()
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+  })
+})
+
+// #169：自定义流程在首个 QA 之后还有非交付节点（QA1 → QA2 → user-acceptance）时，父票停在 QA2 仍要能派发。
+describe('#169 自定义流程首个 QA 之后的非交付节点不再被静默抑制', () => {
+  /** 建一个双 QA 流程的父 + 子，子 done 后让父票自动推进到第一个 QA。 */
+  async function twoQaFamily() {
+    const project = await service.createProject({ name: 'P-169', repoPath: repo, baseBranch: 'main', defaultWorkflowId: twoQaFlow.templateId })
+    const parent = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, title: '父任务' })
+    const child = await service.createTicket({ creatorSessionId: 'main', projectId: project.id, parentId: parent.id, title: '子任务' })
+    await markDone(child.id)
+    await service.advanceParentIfReady(parent.id)
+    return { parent: await ticketOf(parent.id), child: await ticketOf(child.id) }
+  }
+
+  it('父+子全 done、父停在 QA2 → 对账不 superseded、无 decision，worker 真正派发 QA2', { timeout: 60_000 }, async () => {
+    const { parent } = await twoQaFamily()
+    expect(parent.status).toBe('qa-testing')
+    await service.moveTicket({
+      ticketId: parent.id, to: 'qa-testing-2', actor: 'main', verdict: 'pass',
+      mainOverrideReason: '测试：父票直接进入二次质量验收',
+    })
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing-2')
+    const qa2Items = async () => (await obligations()).filter((o) => o.ticketId === parent.id && o.nodeId === 'qa-testing-2')
+    // 修复前：pickParentAdvanceTarget 仍返回第一个 QA（qa-testing ≠ qa-testing-2）→ 对账关闭 QA2 派发且不推 decision。
+    await service.syncWorkObligations({ now: Date.now() })
+    await service.syncWorkObligations({ now: Date.now() + 1000 })
+    expect((await qa2Items()).filter((o) => o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))).toHaveLength(1)
+    expect((await qa2Items()).filter((o) => o.closedReason === 'superseded')).toHaveLength(0)
+    expect((await qa2Items()).filter((o) => o.kind === 'decision')).toHaveLength(0)
+    // 修复前：advanceParentIfReady / settleParentDelivery 会把父票从 QA2 拉回第一个 QA（target），刚建的 QA2 派发项又变 node_not_current。
+    expect((await service.advanceParentIfReady(parent.id)).reason).toBe('already_at_target')
+    expect((await service.settleParentDelivery()).advanced).toBe(0)
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing-2')
+    // worker 一轮：仍停在 QA2 并真实启动二轮 QA 子代理（不能被 settleParentDelivery 拉回第一个 QA）。
+    const worker = createWorkObligationWorker({
+      service,
+      getAgents: () => ({
+        get: (id) => (id === 'main' ? { id, status: 'idle' as const, steer() {}, followup() {} } : undefined),
+      }),
+      getSessionController: () => ({ resolveAgent: async () => ({ agent: { id: 'main', status: 'idle' as const, steer() {}, followup() {} } }) }),
+      getSubagents: () => ({
+        async startActivation(spec) {
+          return { childId: 'qa-child-169', name: spec.name ?? 'x', dispose: async () => undefined }
+        },
+      }),
+      bootAfterMs: null,
+      intervalMs: null,
+      log: () => undefined,
+      warn: () => undefined,
+    })
+    await worker.runOnce(2)
+    worker.dispose()
+    const after = await ticketOf(parent.id)
+    expect(after.status).toBe('qa-testing-2')
+    expect(after.nodeSessions?.['qa-testing-2']).toMatchObject({ sessionId: 'qa-child-169', state: 'running' })
+    const dispatched = (await qa2Items()).filter((o) => o.kind === 'dispatch')
+    expect(dispatched.some((o) => o.closedReason === 'superseded')).toBe(false)
+    expect(dispatched.some((o) => o.state === 'done')).toBe(true)
+    expect((await qa2Items()).filter((o) => o.kind === 'decision')).toHaveLength(0)
+  })
+
+  it('父停在 QA1 之前的前置节点 → 对账仍抑制当前节点派发（防过度放宽）', { timeout: 30_000 }, async () => {
+    const { parent } = await twoQaFamily()
+    expect(parent.status).toBe('qa-testing')
+    // 模拟父票还停在自动推进目标之前（产物会被自动推进取代）。
+    await store.update((state) => {
+      state.tickets.find((t) => t.id === parent.id)!.status = 'req-review'
+    })
+    await service.syncWorkObligations({ now: Date.now() })
+    const active = (await obligations()).filter((o) =>
+      o.ticketId === parent.id && o.nodeId === 'req-review' && o.kind === 'dispatch' && (o.state === 'pending' || o.state === 'leased'))
+    expect(active).toHaveLength(0)
+    expect((await ticketOf(parent.id)).status).toBe('req-review')
+  })
+
+  it('syncWorkObligations 的 429 预检：父票 qa-testing（目标=当前）不被抑制，conflict / deferred 仍抑制', { timeout: 30_000 }, async () => {
+    const stale429 = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'llm/retry', data: { retry: 1, failure: { message: '429 Too Many Requests', code: 'RATE_LIMIT', status: 429 } } },
+    ]
+    // ① 父票停在 qa-testing（目标=当前）：预检应结算陈旧 running 的 429 轮次，而不是跳过。
+    const { parent, children } = await family(1, { withCode: false })
+    await markDone(children[0]!.id)
+    await service.advanceParentIfReady(parent.id)
+    expect((await ticketOf(parent.id)).status).toBe('qa-testing')
+    await service.dispatch({ ticketId: parent.id, nodeId: 'qa-testing', orchestratorSessionId: 'main' })
+    await service.bindNodeChild(parent.id, 'qa-testing', 'qa-child-169-stale')
+    const settleAt = Date.now() + STALE_RUNNING_EXPIRE_MS + 1000
+    const reads: string[] = []
+    await service.syncWorkObligations({
+      now: settleAt,
+      isRunning: () => false,
+      readSession: async (sessionId) => {
+        reads.push(sessionId)
+        return { events: stale429 }
+      },
+    })
+    expect(reads).toEqual(['qa-child-169-stale'])
+    let t = await ticketOf(parent.id)
+    expect(t.rateLimit).toMatchObject({ nodeId: 'qa-testing', strikes: 1 })
+    expect(t.nodeSessions?.['qa-testing']).toMatchObject({ state: 'settled', resultStatus: 'failed' })
+    const recover = (await obligations()).find((o) => o.ticketId === parent.id && o.nodeId === 'qa-testing' && o.kind === 'recover')
+    expect(recover).toBeDefined()
+    expect(recover!.rateLimit).toMatchObject({ strike: 1 })
+    // ② 集成 conflict / deferred：仍按原口径抑制（不结算陈旧轮次）。
+    for (const status of ['conflict', 'deferred'] as const) {
+      const current = await family(1, { withCode: false })
+      await markDone(current.children[0]!.id)
+      await service.advanceParentIfReady(current.parent.id)
+      expect((await ticketOf(current.parent.id)).status).toBe('qa-testing')
+      await service.dispatch({ ticketId: current.parent.id, nodeId: 'qa-testing', orchestratorSessionId: 'main' })
+      await service.bindNodeChild(current.parent.id, 'qa-testing', `qa-child-169-${status}`)
+      await store.update((state) => {
+        const p = state.tickets.find((x) => x.id === current.parent.id)!
+        p.integration = status === 'conflict'
+          ? { status: 'conflict', merged: [], skipped: [], conflict: { ticketId: current.children[0]!.id, number: current.children[0]!.number, branch: 'alflow/t-169', files: ['a.ts'], at: 5 }, updatedAt: 5 }
+          : { status: 'deferred', deferredReason: '测试：父任务 worktree 有未提交改动', merged: [], skipped: [], updatedAt: 5 }
+      })
+      let skipReads = 0
+      await service.syncWorkObligations({
+        now: Date.now() + STALE_RUNNING_EXPIRE_MS + 1000,
+        isRunning: () => false,
+        readSession: async () => {
+          skipReads++
+          return { events: stale429 }
+        },
+      })
+      expect(skipReads).toBe(0)
+      t = await ticketOf(current.parent.id)
+      expect(t.rateLimit).toBeUndefined()
+      expect(t.nodeSessions?.['qa-testing']?.state).toBe('running')
+    }
   })
 })
 

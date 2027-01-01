@@ -30,7 +30,6 @@ const releaseFlow: WorkflowDef = {
   templateId: 't-release',
   name: '发版流程',
   version: '1',
-  kind: 'release',
   steps: [
     { id: 'dev', title: '开发' },
     { id: 'release-wait', title: '待发版', awaitingRelease: true },
@@ -38,6 +37,9 @@ const releaseFlow: WorkflowDef = {
   edges: [{ from: 'dev', to: 'release-wait' }],
   completionModes: [{ id: 'released', name: '已上线', requiresVersion: true }],
 }
+
+// #158：真正的发版票流程（kind='release'）；t-release 作普通成员流程。
+const ticketFlow: WorkflowDef = { ...releaseFlow, templateId: 't-release-ticket', name: '发版票流程', kind: 'release' }
 
 let root: string
 let store: ReturnType<typeof createStore>
@@ -58,8 +60,11 @@ beforeEach(async () => {
   store = createStore(root)
   service = new WorkbenchService(store)
   await service.importWorkflow(releaseFlow)
+  await service.importWorkflow(ticketFlow)
   projectP = (await service.createProject({ name: 'P', defaultWorkflowId: 't-release' })).id
   projectQ = (await service.createProject({ name: 'Q', defaultWorkflowId: 't-release' })).id
+  await service.setProjectWorkflows({ projectId: projectP, workflowIds: ['t-release', 't-release-ticket'] })
+  await service.setProjectWorkflows({ projectId: projectQ, workflowIds: ['t-release', 't-release-ticket'] })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-p', 'main-q', 'bound-p', 'bound-q', 'stranger']))
 })
@@ -70,7 +75,7 @@ afterEach(async () => {
 
 /** P 项目的发版票 + 待发版成员票；bound-p 绑在 P 的另一张票上，bound-q 绑在 Q 的票上。 */
 const setupRelease = async () => {
-  const release = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: '发版票', workflowId: 't-release' })
+  const release = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: '发版票', workflowId: 't-release-ticket', releaseVersion: '1.0.0' })
   const member = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: '待发版成员', workflowId: 't-release' })
   await service.moveTicket({ ticketId: member.id, to: 'release-wait', actor: 'main' })
   const boundTicket = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: 'bound-p 绑定的票', workflowId: 't-release' })
@@ -157,20 +162,31 @@ describe('发版回写：调用方归属（M-S2）', () => {
   })
 })
 
-describe('#142 项目 / 全局配置写工具：会话层一律 host_confirmation_required；读工具仍按项目 owner 校验', () => {
-  it('set_project_workflows / bind_automation / import_workflow 会话调用一律 host_confirmation_required（任何调用方、零写入）；宿主命令路径记来源', async () => {
+describe('#142/#161 项目 / 全局配置写工具：本工作区会话直写并留 actorSessionId；跨项目 / 未识别拒绝；读工具仍按项目 owner 校验', () => {
+  it('#161 set_project_workflows / bind_automation / import_workflow 会话直写本工作区（不再 host_confirmation_required）并记 actorSessionId；跨项目 / 未识别零写入', async () => {
     await setupRelease()
-    const def = { templateId: 't-new', name: '新流程', version: '1', steps: [{ id: 'only', title: '唯一' }], edges: [] }
-    const deniedCalls = [
-      { name: 'alflow_set_project_workflows', args: { projectId: projectP, workflowIds: ['t-release'] } },
-      { name: 'alflow_bind_automation', args: { projectId: projectP, scheduleId: 'sch-1', title: '班车' } },
-      { name: 'alflow_import_workflow', args: { workflow: def, projectId: projectP } },
+    const def = {
+      templateId: 't-new',
+      name: '新流程',
+      version: '1',
+      steps: [{ id: 'only', title: '唯一', isStart: true, assigneeRole: 'developer' }],
+      edges: [{ from: 'only', to: 'done' }],
+      completionModes: [{ id: 'done', name: '已完成' }],
+    }
+    const calls = [
+      { name: 'alflow_set_project_workflows', args: { projectId: projectP, workflowIds: ['t-release'] }, scope: 'workflow' },
+      { name: 'alflow_bind_automation', args: { projectId: projectP, scheduleId: 'sch-1', title: '班车' }, scope: 'automation' },
+      { name: 'alflow_import_workflow', args: { workflow: def, projectId: projectP }, scope: 'workflow' },
     ]
     const before = (await service.read()).state
-    for (const caller of ['main-p', 'main-q', 'bound-q', 'stranger', undefined]) {
-      for (const call of deniedCalls) {
+    // 跨项目（main-q / bound-q）、无关会话、未识别会话 → 拒绝且零写入（不再是 host_confirmation_required）。
+    for (const caller of ['main-q', 'bound-q', 'stranger', undefined]) {
+      for (const call of calls) {
         const r = await tools.registered.get(call.name)!.execute(call.args, exec(caller))
-        expect(r, `${call.name} by ${String(caller)}`).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+        expect(r, `${call.name} by ${String(caller)}`).toMatchObject({ ok: false })
+        expect(r.error.code, `${call.name} by ${String(caller)}`).toBe(
+          caller === undefined ? `${call.scope}_caller_unidentified` : `${call.scope}_caller_project_mismatch`,
+        )
       }
     }
     const after = (await service.read()).state
@@ -185,39 +201,58 @@ describe('#142 项目 / 全局配置写工具：会话层一律 host_confirmatio
     expect(await tool('alflow_list_automations').execute({ projectId: projectP }, exec('main-p')))
       .toMatchObject({ ok: true, supported: false })
 
-    // 宿主命令（面板 project.workflows / automation.bind / workflow.import）直接调 service：写库并记来源。
-    await service.setProjectWorkflows({ projectId: projectP, workflowIds: ['t-release'], actorSessionId: 'main-p' })
-    await service.setProjectAutomation({ projectId: projectP, scheduleId: 'sch-1', title: '班车', actorSessionId: 'main-p' })
-    const imported = await service.importWorkflow(def, { actorSessionId: 'main-p' })
+    // 本工作区项目会话（main-p 是 P 项目票的 owner）直接执行：成功、写库并留 actorSessionId。
+    expect(await tool('alflow_set_project_workflows').execute({ projectId: projectP, workflowIds: ['t-release'] }, exec('main-p')))
+      .toMatchObject({ ok: true })
+    expect(await tool('alflow_bind_automation').execute({ projectId: projectP, scheduleId: 'sch-1', title: '班车' }, exec('main-p')))
+      .toMatchObject({ ok: true })
+    const imported = await tool('alflow_import_workflow').execute({ workflow: def, projectId: projectP }, exec('main-p'))
     expect(imported).toMatchObject({ ok: true, templateId: 't-new' })
     const { state } = await service.read()
     const workflowActivities = state.activities.filter((a) => a.projectId === projectP && a.type === 'workflow' && a.actorSessionId === 'main-p')
     const texts = workflowActivities.map((a) => a.text).join('\n')
     expect(texts).toContain('项目流程登记')
     expect(texts).toContain('自动化绑定：sch-1')
-    expect(texts).toContain('由票 #')
+    expect(texts).toContain('流程模板导入')
     expect(state.activities.some((a) => a.actorSessionId === 'main-q' || a.actorSessionId === 'bound-q')).toBe(false)
   })
 
-  it('模板导入覆盖（宿主命令 service.importWorkflow + actorSessionId）也记来源', async () => {
+  it('#161 模板导入覆盖（会话工具层 + 宿主命令）同样写审计并记 actorSessionId', async () => {
     await setupRelease()
-    await service.setProjectWorkflows({ projectId: projectP, workflowIds: ['t-release'] })
-    // #142：会话工具层 import_workflow 一律 host_confirmation_required；覆盖走宿主命令。
-    const denied = await tool('alflow_import_workflow').execute(
-      { workflow: { ...releaseFlow, name: '发版流程 v2', version: '2' }, overwrite: true },
+    const scope = `project:${projectP}`
+    const valid = {
+      templateId: 't-overwrite-audit',
+      name: '覆盖审计流程',
+      version: '1',
+      steps: [{ id: 'a', title: '需求', isStart: true, assigneeRole: 'developer' }],
+      edges: [{ from: 'a', to: 'done' }],
+      completionModes: [{ id: 'done', name: '已完成' }],
+    }
+    await service.importWorkflow(valid, { workspaceId: scope })
+    // 会话工具层覆盖：直接执行（不再 host_confirmation_required），归属不可变。
+    const overwritten = await tool('alflow_import_workflow').execute(
+      { workflow: { ...valid, name: '覆盖审计流程 v2', version: '2' }, overwrite: true },
       exec('main-p'),
-    )
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
-    const overwritten = await service.importWorkflow(
-      { ...releaseFlow, name: '发版流程 v2', version: '2' },
-      { overwrite: true, actorSessionId: 'main-p' },
     )
     expect(overwritten).toMatchObject({ ok: true, overwritten: true, revision: 2 })
     const { state } = await service.read()
-    const matched = state.activities.filter((a) => a.projectId === projectP && a.text.includes('流程模板导入覆盖：t-release'))
-    expect(matched.some((a) => a.actorSessionId === 'main-p')).toBe(true)
-    const activity = matched.find((a) => a.actorSessionId === 'main-p')!
-    expect(activity.text).toMatch(/由票 #\d+ 的 owner 会话 main-p 发起/)
+    const activity = state.activities.find((a) => (
+      a.projectId === projectP && a.text.includes('流程模板导入覆盖：t-overwrite-audit（revision 1 → 2）')
+    ))
+    expect(activity?.actorSessionId).toBe('main-p')
+    expect(state.workflows.find((w) => w.templateId === 't-overwrite-audit')!.workspaceId).toBe(scope)
+
+    // 宿主命令路径（service + actorSessionId）也记来源（旧路径保持）。
+    await service.setProjectWorkflows({ projectId: projectP, workflowIds: ['t-release'], actorSessionId: 'main-p' })
+    const overwrittenDirect = await service.importWorkflow(
+      { ...valid, name: '覆盖审计流程 v3', version: '3' },
+      { overwrite: true, actorSessionId: 'main-p', workspaceId: scope },
+    )
+    expect(overwrittenDirect).toMatchObject({ ok: true, overwritten: true, revision: 3 })
+    const direct = (await service.read()).state.activities.find((a) => (
+      a.projectId === projectP && a.text.includes('流程模板导入覆盖：t-overwrite-audit（revision 2 → 3）')
+    ))
+    expect(direct?.actorSessionId).toBe('main-p')
   })
 })
 

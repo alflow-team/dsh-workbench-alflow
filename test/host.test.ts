@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../dsh/server'
+import { seedLegacyTemplatesForHost } from './helpers/legacy-workflows'
 
 type Route = { path: string; methods?: string[]; fetch(request: Request): Promise<Response> | Response }
 
@@ -37,6 +38,7 @@ beforeEach(async () => {
   apply(ctx as never, { root })
   // 等内置模板异步灌入完成
   await new Promise((r) => setTimeout(r, 50))
+  await seedLegacyTemplatesForHost(post)
 })
 
 afterEach(async () => {
@@ -103,10 +105,21 @@ describe('host 路由', () => {
 
 
 
-  it('启动后内置模板已灌入', async () => {
-    const { body } = await call('/api/alflow/state')
-    const state = body.state as { workflows: { templateId: string }[] }
-    expect(state.workflows.map((w) => w.templateId).sort()).toEqual(['simple-kanban', 'software-dev-standard'])
+  it('#161 启动不再 seed 内置模板：全新工作区模板数为 0（不预置任何模板）', async () => {
+    const freshRoot = await mkdtemp(join(tmpdir(), 'alflow-host-fresh-'))
+    const freshRoutes = new Map<string, Route>()
+    apply({
+      connection: { fetch: { register(route: Route) { freshRoutes.set(route.path, route) } } },
+    } as never, { root: freshRoot })
+    try {
+      const route = freshRoutes.get('/api/alflow/state')!
+      const response = await route.fetch(new Request('http://localhost/api/alflow/state'))
+      const body = (await response.json()) as { state: { workflows: unknown[] } }
+      // 新工作区默认零模板：不 seed software-dev-standard / simple-kanban，也不预置任何模板。
+      expect(body.state.workflows).toEqual([])
+    } finally {
+      await rm(freshRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
   })
 
   it('看板 state 按项目裁剪执行记录和全量活动；revision 未变化时只返回未变化标记', async () => {
@@ -527,6 +540,88 @@ describe('host 路由', () => {
     const afterRestart = await call('/api/alflow/state')
     const reloaded = (afterRestart.body.state as { tickets: Array<{ id: string; nodeHistory?: unknown[] }> }).tickets.find((t) => t.id === ticketId)!
     expect(reloaded.nodeHistory).toHaveLength(1)
+  })
+
+  it('automation.bind 命令入口从 schedule 目录取 target.sessionId（#163 §4.4 ③，不新增 UI）', async () => {
+    const project = await post('/api/alflow/command', { op: 'project.create', input: { name: '自动化登记' } })
+    const projectId = (project.body.result as { id: string }).id
+    const target = 'session-11111111-2222-4333-8444-555555555555'
+    ctx.get = (name: string) =>
+      name === 'schedule'
+        ? { catalog: async () => [{ id: 'sch-host-auto', target: { kind: 'new_once', sessionId: target } }] }
+        : undefined
+    const bound = await post('/api/alflow/command', {
+      op: 'automation.bind',
+      input: { projectId, scheduleId: 'sch-host-auto', workflowId: undefined },
+    })
+    expect(bound.body.ok).toBe(true)
+    const state = (await call('/api/alflow/state')).body.state as {
+      projects: Array<{ id: string; automations?: Array<{ scheduleId: string; sessionId?: string }> }>
+    }
+    expect(
+      state.projects.find((p) => p.id === projectId)?.automations?.find((a) => a.scheduleId === 'sch-host-auto')?.sessionId,
+    ).toBe(target)
+    // automation.list 暴露登记状态 + targetSessionId
+    const listed = await post('/api/alflow/command', { op: 'automation.list', input: { projectId } })
+    const item = (listed.body.result as { automations: Array<Record<string, unknown>> }).automations.find((a) => a.id === 'sch-host-auto')!
+    expect(item.sessionRegistered).toBe(true)
+    expect(item.sessionPending).toBe(false)
+    expect(item.sessionId).toBe(target)
+    expect(item.targetSessionId).toBe(target)
+    // 目录没给出 target.sessionId → 绑定照存，sessionPending=true
+    ctx.get = (name: string) => (name === 'schedule' ? { catalog: async () => [] } : undefined)
+    const pending = await post('/api/alflow/command', {
+      op: 'automation.bind',
+      input: { projectId, scheduleId: 'sch-host-pending' },
+    })
+    expect(pending.body.ok).toBe(true)
+    ctx.get = (name: string) =>
+      name === 'schedule' ? { catalog: async () => [{ id: 'sch-host-pending', title: '待登记会话' }] } : undefined
+    const listed2 = await post('/api/alflow/command', { op: 'automation.list', input: { projectId } })
+    const item2 = (listed2.body.result as { automations: Array<Record<string, unknown>> }).automations.find((a) => a.id === 'sch-host-pending')!
+    expect(item2.bound).toBe(true)
+    expect(item2.sessionRegistered).toBe(false)
+    expect(item2.sessionPending).toBe(true)
+  })
+
+  it('automation.bind 命令入口校验 sessionId：非字符串 / 与目录不一致 / 认不出 → 422，不落库', async () => {
+    const project = await post('/api/alflow/command', { op: 'project.create', input: { name: '自动化校验' } })
+    const projectId = (project.body.result as { id: string }).id
+    const target = 'session-11111111-2222-4333-8444-555555555555'
+    const wrong = 'session-22222222-3333-4444-8555-666666666666'
+    ctx.get = (name: string) =>
+      name === 'schedule'
+        ? { catalog: async () => [{ id: 'sch-host-r3', target: { kind: 'new_once', sessionId: target } }] }
+        : undefined
+    for (const bad of [12345, { a: 1 }, true, [target]]) {
+      const r = await post('/api/alflow/command', {
+        op: 'automation.bind',
+        input: { projectId, scheduleId: 'sch-host-r3', sessionId: bad },
+      })
+      expect(r.status).toBe(422)
+      expect((r.body.error as { code: string }).code).toBe('invalid_session_id')
+    }
+    const mismatch = await post('/api/alflow/command', {
+      op: 'automation.bind',
+      input: { projectId, scheduleId: 'sch-host-r3', sessionId: wrong },
+    })
+    expect(mismatch.status).toBe(422)
+    expect((mismatch.body.error as { code: string }).code).toBe('automation_session_mismatch')
+    const unknown = await post('/api/alflow/command', {
+      op: 'automation.bind',
+      input: { projectId, scheduleId: 'sch-host-other', sessionId: 'not-a-session' },
+    })
+    expect(unknown.status).toBe(422)
+    expect((unknown.body.error as { code: string }).code).toBe('automation_session_unverifiable')
+    const state = (await call('/api/alflow/state')).body.state as {
+      projects: Array<{ id: string; automations?: unknown[] }>
+    }
+    expect(state.projects.find((p) => p.id === projectId)?.automations).toBeUndefined()
+    const accepted = await post('/api/alflow/command', {
+      op: 'automation.bind',
+      input: { projectId, scheduleId: 'sch-host-r3', sessionId: target },
+    })
+    expect(accepted.body.ok).toBe(true)
   })
 
 })

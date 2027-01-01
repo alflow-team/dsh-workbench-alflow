@@ -8,6 +8,8 @@ import { DEFAULT_ENV_PORT_POOL, type EnvDbDef, type EnvDeviceDef, type EnvOnline
 import { envTemplateIsNoPreview, parseEnvTemplate } from '../src/env/template'
 import { repositoryDisplayName } from '../src/domain/preview-commits'
 import { previewOverrideSummary } from '../src/domain/preview-overrides'
+import { RemotePreviewControl } from './remote-preview'
+import { remotePreviewStaticService } from '../src/domain/remote-preview'
 
 const btn: React.CSSProperties = { padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap', cursor: 'pointer' }
 const ghostBtn: React.CSSProperties = { ...btn, background: 'transparent', border: '1px solid var(--af-border)' }
@@ -68,6 +70,8 @@ interface EnvStatusView {
   /** #42 D2：本票预览类 main override 次数（从活动派生）。 */
   previewOverrideCount?: number
   previewOverride?: { count: number; lastAt?: number; codes: string[] }
+  /** #150 S2：远程预览控件是否可渲染（staticDir 产物存在）+ 账号是否已配对。 */
+  remotePreview?: { eligible: boolean; paired: boolean; siteKey?: string }
 }
 
 /** #42 C5：预览的按仓库 commit 展示（主仓在前；旧记录无 commits 时只显示主仓 commit）。 */
@@ -139,6 +143,8 @@ interface ServiceDraft {
   health: string
   port: string
   healthTimeoutSec: string
+  /** #150：静态产物目录（相对 worktree）；空 = 该服务没有静态产物。 */
+  staticDir: string
 }
 
 /** 表单草稿：所有输入都按字符串保存，保存时再转成 EnvTemplate。 */
@@ -193,6 +199,7 @@ export function draftFromTemplate(template?: EnvTemplate): EnvDraft {
       health: s.health ?? '',
       port: s.port === undefined ? '' : String(s.port),
       healthTimeoutSec: s.healthTimeoutSec === undefined ? '' : String(s.healthTimeoutSec),
+      staticDir: s.staticDir ?? '',
     })),
     dbKind: template?.db?.kind ?? 'none',
     dbNamePattern: template?.db?.namePattern ?? '',
@@ -246,6 +253,7 @@ export function templateFromDraft(draft: EnvDraft): EnvTemplate | undefined {
     if (s.port.trim() && Number.isSafeInteger(port)) service.port = port
     const timeout = Number(s.healthTimeoutSec)
     if (s.healthTimeoutSec.trim() && Number.isSafeInteger(timeout)) service.healthTimeoutSec = timeout
+    if (s.staticDir.trim()) service.staticDir = s.staticDir.trim()
     services.push(service)
   }
   if (services.length) template.services = services
@@ -422,7 +430,7 @@ export function EnvTemplatePanel(props: { projectId: string; template?: EnvTempl
   const patchService = (index: number, value: Partial<ServiceDraft>) =>
     setDraft((d) => ({ ...d, services: d.services.map((s, i) => (i === index ? { ...s, ...value } : s)) }))
   const addService = () =>
-    setDraft((d) => ({ ...d, services: [...d.services, { name: '', start: '', health: '', port: '', healthTimeoutSec: '' }] }))
+    setDraft((d) => ({ ...d, services: [...d.services, { name: '', start: '', health: '', port: '', healthTimeoutSec: '', staticDir: '' }] }))
   const removeService = (index: number) => setDraft((d) => ({ ...d, services: d.services.filter((_, i) => i !== index) }))
 
   const openAdvanced = () => {
@@ -551,6 +559,9 @@ export function EnvTemplatePanel(props: { projectId: string; template?: EnvTempl
                       </Field>
                       <Field label="健康超时（秒）" style={{ flex: '1 1 140px' }}>
                         <input value={service.healthTimeoutSec} onChange={(e) => patchService(index, { healthTimeoutSec: e.target.value })} style={{ ...inputStyle, ...mono }} placeholder="90" />
+                      </Field>
+                      <Field label="静态产物目录（可选）" style={{ flex: '1 1 140px' }}>
+                        <input value={service.staticDir} onChange={(e) => patchService(index, { staticDir: e.target.value })} style={{ ...inputStyle, ...mono }} placeholder="site/out" />
                       </Field>
                     </div>
                   </details>
@@ -717,8 +728,15 @@ export function EnvTemplatePanel(props: { projectId: string; template?: EnvTempl
   )
 }
 
-export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onChanged: () => Promise<void>; activities?: Activity[] }) {
-  const { ticket, project, onChanged, activities } = props
+export function TicketEnvSection(props: {
+  ticket: Ticket
+  project?: Project
+  onChanged: () => Promise<void>
+  activities?: Activity[]
+  /** #150：unpaired「登录后可用」→ 切到既有「多设备共享」页签。 */
+  onOpenSharing?: () => void
+}) {
+  const { ticket, project, onChanged, activities, onOpenSharing } = props
   const lease = ticket.env
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<EnvStatusView | null>(null)
@@ -732,6 +750,13 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
   const noPreview = envTemplateIsNoPreview(
     configured ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) } : undefined,
   )
+  // #150 S2：只有模板里第一个声明 staticDir 的 service 做远程预览（PM 默认 P-8）；无 staticDir → 完全不渲染控件。
+  const mergedTemplate = configured ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) } : undefined
+  const staticService = remotePreviewStaticService(mergedTemplate)
+  const staticLease = staticService ? lease?.services?.find((s) => s.name === staticService.name) : undefined
+  const localPreviewUrl = staticLease
+    ? staticLease.url ?? `http://127.0.0.1:${staticLease.port}/`
+    : undefined
   const previewCommits = previewCommitView(ticket.env?.preview, project?.repositories, status?.preview?.staleRepositories ?? [])
   // #42 D2：优先用详情已加载的活动流派生（与 alflow_env_status 同一口径），否则回落到环境状态里的计数。
   const overrideCount = activities ? previewOverrideSummary(activities, ticket.id).count : (status?.previewOverrideCount ?? 0)
@@ -742,10 +767,11 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
   }
   useEffect(() => {
     // 排队中要刷新状态；有活跃预览时也要读一次，才能标出「预览滞后」。
-    if (lease?.status === 'waiting' || lease?.status === 'active') void load()
+    // #150：声明了 staticDir 的票也要读一次 env.status 才能知道产物是否存在 / 账号是否已配对。
+    if (lease?.status === 'waiting' || lease?.status === 'active' || staticService) void load()
     else setStatus(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ticket.id, lease?.status, ticket.updatedAt])
+  }, [ticket.id, lease?.status, ticket.updatedAt, staticService?.name])
 
   useEffect(() => {
     setTemplateText(JSON.stringify(ticket.envOverride ?? {}, null, 2))
@@ -853,6 +879,17 @@ export function TicketEnvSection(props: { ticket: Ticket; project?: Project; onC
           )}
         </div>
       </details>
+
+      {staticService && status?.remotePreview?.eligible && (
+        <RemotePreviewControl
+          ticket={ticket}
+          paired={status.remotePreview.paired}
+          envStatus={lease?.status}
+          localUrl={localPreviewUrl}
+          onChanged={onChanged}
+          onOpenSharing={onOpenSharing}
+        />
+      )}
 
       {lease && !noPreview && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>

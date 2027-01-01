@@ -213,7 +213,7 @@ describe('迁移', () => {
   it('进 blocked 记 blockedFrom，只能回原节点或取消', async () => {
     const ticket = await newTicket()
     await service.moveTicket({ ticketId: ticket.id, to: 'review', actor: 'user' })
-    const blocked = await service.moveTicket({ ticketId: ticket.id, to: 'blocked', actor: 'user', reason: '缺信息' })
+    const blocked = await service.moveTicket({ ticketId: ticket.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'user', reason: '缺信息' })
     expect(blocked.ticket.blockedFrom).toBe('review')
     expect(await service.legalTargets(ticket.id)).toEqual(['review', 'cancelled'])
     await expect(service.moveTicket({ ticketId: ticket.id, to: 'spec', actor: 'user' })).rejects.toMatchObject({

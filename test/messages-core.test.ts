@@ -266,7 +266,6 @@ describe('#130 审查 F1：main 在用户 gate 上留言并入 host 权威事实
       templateId: 't-msg-release-gate',
       name: 'release-gate',
       version: '1',
-      kind: 'release',
       steps: [
         { id: 'spec', title: '需求' },
         { id: 'release-approval', title: '发布审批', approvalBy: 'user', approvalKind: 'release' },
@@ -352,7 +351,6 @@ describe('#130 审查 r2 F4/F5：gate 可操作性与合并 detail 上限', () =
       templateId: 't-msg-release-gate-r2',
       name: 'release-gate-r2',
       version: '1',
-      kind: 'release',
       steps: [
         { id: 'spec', title: '需求' },
         { id: 'release-approval', title: '发布审批', approvalBy: 'user', approvalKind: 'release' },

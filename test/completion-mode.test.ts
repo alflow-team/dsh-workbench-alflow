@@ -14,7 +14,6 @@ const releaseFlow: WorkflowDef = {
   templateId: 't-release',
   name: '发版流程',
   version: '1',
-  kind: 'release',
   steps: [
     { id: 'dev', title: '开发' },
     { id: 'release-wait', title: '待发版', awaitingRelease: true },
@@ -25,6 +24,9 @@ const releaseFlow: WorkflowDef = {
     { id: 'unreleased', name: '未发布' },
   ],
 }
+
+/** 真正的发版票流程（#158：kind='release' 才产生发版票，建票要 releaseVersion 且占项目级发版锁）。 */
+const ticketFlow: WorkflowDef = { ...releaseFlow, templateId: 't-release-ticket', name: '发版票流程', kind: 'release' }
 
 /** 没声明完成方式的流程（等同 software-dev-standard 这类老模板）。 */
 const plainFlow: WorkflowDef = {
@@ -47,9 +49,10 @@ beforeEach(async () => {
   store = createStore(root)
   service = new WorkbenchService(store, () => clock++)
   await service.importWorkflow(releaseFlow)
+  await service.importWorkflow(ticketFlow)
   await service.importWorkflow(plainFlow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-release' })).id
-  await service.setProjectWorkflows({ projectId, workflowIds: ['t-release', 't-plain'] })
+  await service.setProjectWorkflows({ projectId, workflowIds: ['t-release', 't-plain', 't-release-ticket'] })
 })
 
 afterEach(async () => {
@@ -313,7 +316,7 @@ describe('待发版判定', () => {
 
 describe('发版回写', () => {
   const setup = async () => {
-    const releaseTicket = await service.createTicket({ projectId, title: '发版票', workflowId: 't-release' })
+    const releaseTicket = await service.createTicket({ projectId, title: '发版票', workflowId: 't-release-ticket', releaseVersion: '1.36.30' })
     const waiting = await service.createTicket({ projectId, title: '待发版成员', workflowId: 't-release' })
     await service.moveTicket({ ticketId: waiting.id, to: 'release-wait', actor: 'main' })
     return { releaseTicket, waiting }
@@ -581,7 +584,7 @@ describe('版本号校验（安全审查 L-S7）', () => {
   })
 
   it('发版回写：带换行的版本号整体拒绝，发版票与成员票都不写；正常版本号照常回写', async () => {
-    const releaseTicket = await service.createTicket({ projectId, title: '发版票', workflowId: 't-release' })
+    const releaseTicket = await service.createTicket({ projectId, title: '发版票', workflowId: 't-release-ticket', releaseVersion: '1.36.30' })
     const waiting = await service.createTicket({ projectId, title: '待发版成员', workflowId: 't-release' })
     await service.moveTicket({ ticketId: waiting.id, to: 'release-wait', actor: 'main' })
 

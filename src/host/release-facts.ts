@@ -7,7 +7,7 @@
 import type { WorkbenchService } from '../domain/service'
 import type { Project, Store, Ticket, TicketReleaseVerification } from '../domain/types'
 import { expectedReleaseVersion, isDocsOnlyReleaseTicket, versionsMatch } from '../domain/release-verification'
-import { isAwaitingRelease } from '../domain/completion'
+import { isAwaitingRelease, isReleaseTicket } from '../domain/completion'
 import { DEFAULT_WORKBENCH_UPDATE_FEED } from '../runtime/auto-update'
 
 const PROBE_TIMEOUT_MS = 8000
@@ -189,9 +189,10 @@ function releaseFactsSettled(ticket: Ticket): boolean {
   return verification.autoRecordedAt !== undefined
 }
 
-function candidateReleaseTickets(state: Pick<Store, 'tickets'>, ticketId?: string): Ticket[] {
+function candidateReleaseTickets(state: Pick<Store, 'tickets' | 'workflows'>, ticketId?: string): Ticket[] {
   return state.tickets.filter((ticket) =>
-    ticket.workflowId === 'release-flow'
+    // #161：发版身份按模板 kind==='release' 派生（迁移副本 / 任意新 id 的发版模板同样对账），不再看固定 templateId。
+    isReleaseTicket(ticket, state.workflows)
     && !ticket.archived
     // #114 B1：只对在途发版票（stocking / pending-release / production-deploy / production-smoke 等）
     // 对账。done / cancelled 是终态：历史发版票不再复核（否则 mismatch 永远 true → 每轮重写票面

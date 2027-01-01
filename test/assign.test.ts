@@ -26,12 +26,14 @@ const flow: WorkflowDef = {
 let root: string
 let clock: number
 let service: WorkbenchService
+let store: ReturnType<typeof createStore>
 let projectId: string
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'alflow-assign-'))
   clock = 1_000_000
-  service = new WorkbenchService(createStore(root), () => clock)
+  store = createStore(root)
+  service = new WorkbenchService(store, () => clock)
   await service.importWorkflow(flow)
   projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-assign' })).id
 })
@@ -73,7 +75,7 @@ describe('自动分配', () => {
 
   it('blocked 保持角色；撤销迁移时角色跟着回到原节点', async () => {
     const t = await service.createTicket({ projectId, title: 'x' })
-    const blocked = await service.moveTicket({ ticketId: t.id, to: 'blocked', actor: 'u' })
+    const blocked = await service.moveTicket({ ticketId: t.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'u' })
     expect(blocked.ticket.assigneeRole).toBe('product_manager')
     await service.moveTicket({ ticketId: t.id, to: 'spec', actor: 'u' })
     await service.moveTicket({ ticketId: t.id, to: 'impl', actor: 'u' })
@@ -88,11 +90,17 @@ describe('自动分配', () => {
       { op: 'add_step', id: 'review', name: '评审', after: 'spec', assigneeRole: 'code_reviewer' },
       { op: 'add_edge', from: 'spec', to: 'review' },
     ] as never)
+    // #56 H4：clearNeedsMapping(to) 只对 needsMapping 的票生效；SEC-3：还要求当前节点确实不在现行模板里。
+    await store.update((state) => {
+      const current = state.tickets.find((item) => item.id === t.id)!
+      current.needsMapping = true
+      current.status = 'ghost-node'
+    })
     const mapped = await service.remapTicket(t.id, 'review')
     expect(mapped.assigneeRole).toBe('code_reviewer')
   })
 
-  it('RPC ticket.create 不传角色时返回入口节点角色', async () => {
+  it('#161 RPC ticket.create 不传角色时返回入口节点角色（面板导入带作用域 + validator）', async () => {
     const routes = new Map<string, { path: string; fetch(request: Request): Promise<Response> }>()
     apply(
       {
@@ -105,12 +113,29 @@ describe('自动分配', () => {
       route
         .fetch(new Request('http://localhost/api/alflow/command', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }))
         .then((r) => r.json() as Promise<{ ok: boolean; result: { id: string; assigneeRole?: string } }>)
-    // 宿主命令 workflow.import 不传 overwrite：新 id 成功，撞 id 直接 workflow_exists。
-    const imported = await call({ op: 'workflow.import', input: { ...flow, templateId: 't-assign-rpc' } })
+    // #161：面板导入必须带作用域（项目）并强制跑 validator；先建项目再导入一套合法的 RPC 流程。
+    const p = await call({ op: 'project.create', input: { name: 'RPC' } })
+    const rpcFlow = {
+      templateId: 't-assign-rpc',
+      name: 'RPC 分配流程',
+      version: '1',
+      steps: [
+        { id: 'spec', title: '需求', isStart: true, assigneeRole: 'product_manager' },
+        { id: 'impl', title: '实现', assigneeRole: 'developer' },
+      ],
+      edges: [{ from: 'spec', to: 'impl' }, { from: 'impl', to: 'done' }],
+      completionModes: [{ id: 'done', name: '已完成' }],
+    }
+    const imported = await call({ op: 'workflow.import', input: { ...rpcFlow, projectId: p.result.id } })
     expect(imported.ok).toBe(true)
-    const again = await call({ op: 'workflow.import', input: { ...flow, templateId: 't-assign-rpc' } })
+    // 不传 overwrite：撞 id 直接 workflow_exists。
+    const again = await call({ op: 'workflow.import', input: { ...rpcFlow, projectId: p.result.id } })
     expect(again).toMatchObject({ ok: false, error: { code: 'workflow_exists' } })
-    const p = await call({ op: 'project.create', input: { name: 'RPC', defaultWorkflowId: 't-assign-rpc' } })
+    const registered = await call({
+      op: 'project.workflows',
+      input: { projectId: p.result.id, workflowIds: ['t-assign-rpc'], defaultWorkflowId: 't-assign-rpc' },
+    })
+    expect(registered.ok).toBe(true)
     const t = await call({ op: 'ticket.create', input: { projectId: p.result.id, title: 'rpc' } })
     expect(t.ok).toBe(true)
     expect(t.result.assigneeRole).toBe('product_manager')

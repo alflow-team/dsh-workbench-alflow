@@ -13,11 +13,11 @@ import {
 } from '../src/domain/messages'
 
 describe('#130 注册表完整性', () => {
-  it('#142 注册表去掉 main_changed / lease 条目后的条目数（user 10、main 9 含 dsh 2、log 10、local 1；R-8 新增 user.owner_rebound）', () => {
+  it('#142 注册表条目数（user 11、main 10 含 dsh 2、log 10、local 1；R-8 新增 user.owner_rebound；#56 新增 main.needs_mapping；#150 新增 user.preview_cleaned）', () => {
     const counts = { user: 0, main: 0, log: 0, local: 0, dsh: 0 }
     for (const e of MESSAGE_REGISTRY_LIST) counts[e.recipient] += 1
-    expect(counts).toEqual({ user: 10, main: 9, log: 10, local: 1, dsh: 2 })
-    expect(MESSAGE_TYPES).toHaveLength(32)
+    expect(counts).toEqual({ user: 11, main: 10, log: 10, local: 1, dsh: 2 })
+    expect(MESSAGE_TYPES).toHaveLength(34)
     expect(registryIntegrityErrors()).toEqual([])
   })
 

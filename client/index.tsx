@@ -16,6 +16,8 @@ import {
   type WorkspaceMenuTarget,
 } from './workspace-menu'
 import { registerDomWorkspaceMenuFallback } from './dom-workspace-menu'
+import { registerDshChatRefs, setChatArchivedSessionIds, setChatSessionOpener } from './dsh-chat-refs'
+import { ensureTicketDirectory, setChatWorkspaceId } from './ticket-directory'
 import {
   createCommandNavigationSource,
   createNavigationRuntime,
@@ -437,6 +439,60 @@ export function apply(ctx: WorkbenchContext) {
     registerWorkspaceMenu(ctx)
     return
   }
+
+  // #164：DSH 聊天区任务引用（P2 卡片 / P3-P4 原生链接 / P5 用户文本）。
+  // 只用公开扩展点，缺 uiConversation 的旧壳自动跳过；与工作台面板是否打开无关。
+  let chatRefsInstalled = false
+  ctx.inject(['slots', 'uiConversation', 'uiWorkspace', 'uiSession'], (chatCtx) => {
+    if (chatRefsInstalled) return
+    chatRefsInstalled = true
+    const scoped = chatCtx as unknown as {
+      slots: WorkbenchContext['slots']
+      uiConversation?: unknown
+      get?: (name: string) => unknown
+      uiWorkspace?: {
+        openSession?(sessionId: string): unknown
+        workspaces?: { list?: { getSnapshot?(): { items: Array<{ workspaceId: string; sessionIds?: readonly string[] }>; archivedSessionIds?: string[] }; subscribe?(fn: () => void): (() => void) | undefined } }
+      }
+      uiSession?: { current?: { getSnapshot?(): { key?: string }; subscribe?(fn: () => void): (() => void) | undefined } }
+      effect: (fn: () => unknown) => unknown
+    }
+    setChatSessionOpener((sessionId) => scoped.uiWorkspace?.openSession?.(sessionId))
+    setChatArchivedSessionIds(() => {
+      try {
+        const fromModel = (scoped.get?.('workspaces') as { list?: { getSnapshot?(): { archivedSessionIds?: string[] } } } | undefined)?.list?.getSnapshot?.().archivedSessionIds
+        if (fromModel) return fromModel
+      } catch {
+        // 旧装配没有 workspaces.list 时退回 uiWorkspace 快照。
+      }
+      try {
+        return scoped.uiWorkspace?.workspaces?.list?.getSnapshot?.().archivedSessionIds
+      } catch {
+        return undefined
+      }
+    })
+    registerDshChatRefs({
+      slots: scoped.slots,
+      uiConversation: scoped.uiConversation as { userText?: { register(rule: unknown): () => void | void } } | undefined,
+      effect: (fn) => scoped.effect(fn),
+    })
+    scoped.effect(() => {
+      const syncScope = () => {
+        const sessionId = scoped.uiSession?.current?.getSnapshot?.().key
+        const rows = scoped.uiWorkspace?.workspaces?.list?.getSnapshot?.().items ?? []
+        const row = rows.find((item) => item.sessionIds?.includes(sessionId ?? ''))
+        setChatWorkspaceId(row?.workspaceId)
+        if (row) void ensureTicketDirectory()
+      }
+      const stopSession = scoped.uiSession?.current?.subscribe?.(syncScope)
+      const stopWorkspace = scoped.uiWorkspace?.workspaces?.list?.subscribe?.(syncScope)
+      syncScope()
+      return () => {
+        stopSession?.()
+        stopWorkspace?.()
+      }
+    })
+  })
 
   // Mac 0.14 / Windows 2.x 共用：会话主区域不切换，任务看板进入右侧边栏。
   ctx.inject(

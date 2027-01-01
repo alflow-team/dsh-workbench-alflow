@@ -414,8 +414,12 @@ export async function hrefExistsLocally(ctx: Pick<LocalContext, 'refs' | 'existe
   const cached = ctx.existence.get(href)
   if (cached !== undefined) return cached
   let exists = false
-  if (isAbsolute(href)) {
-    exists = (await pathExists(href)) !== false
+  // #96 O4：`~/…` 与 resolveLocalOnce 同一展开规则（产物类引用本机确有才保留）。
+  let expanded = href
+  if (expanded === '~') expanded = homedir()
+  else if (expanded.startsWith('~/')) expanded = join(homedir(), expanded.slice(2))
+  if (isAbsolute(expanded)) {
+    exists = (await pathExists(expanded)) !== false
   } else {
     for (const ref of ctx.refs) {
       if (!ref.worktreePath || !(await worktreeAlive(ref.worktreePath))) continue
@@ -460,6 +464,30 @@ export async function resolveBareName(ctx: LocalContext, name: string, scope: Lo
     if (scope.allowCache) {
       const hit = await lookupCache(ctx, name)
       if (hit) return hit
+    }
+    // #96 B3（O5 + O8）：省略前缀 / 裸文件名仅在 mention 层回退项目登记的仓库检出。
+    // 全项目（跨仓合计）唯一命中才采用；多命中不选、零命中仍 missing；沿用 changed / 密钥 / .git / 作用域既有约束。
+    if (scope.allowProjectCheckout) {
+      const checkoutMatches: Array<{ path: string; rel: string; ref: RepoRef }> = []
+      for (const ref of ctx.refs) {
+        if (!ref.repoPath) continue
+        const listed = await listedFilesOf(ctx, ref.repoPath)
+        if (!listed) continue
+        for (const rel of listed.slice(0, BARE_NAME_SEARCH_LIMIT)) {
+          if (baseNameOfPath(rel) !== name) continue
+          const path = ref.prefix ? `${ref.prefix}/${rel}` : rel
+          // 任务分支里 changed 的文件不从检出复活（与路径形 E 同一守卫）。
+          if (isChangedPath(ctx, scope.changedPaths, path)) continue
+          checkoutMatches.push({ path, rel, ref })
+        }
+      }
+      if (checkoutMatches.length === 1) {
+        const picked = checkoutMatches[0]!
+        const hit = await found(join(picked.ref.repoPath!, picked.rel), picked.path, 'project-checkout', picked.ref.id)
+        if (hit.status === 'denied' || hit.status === 'invalid') return hit
+        return hit.status === 'found' ? hit : { status: 'missing' }
+      }
+      if (checkoutMatches.length > 1) return { status: 'missing', reason: '多个同名文件（项目检出），未自动选择' }
     }
     return { status: 'missing' }
   }
@@ -546,4 +574,3 @@ export async function resolveLocalDocForTicket(
   const resolved = await resolveLocal(ctx, rel, undefined, { allowWorkspace: false, allowMergedMain: merged, allowCache: true })
   return resolved.status === 'found' ? resolved.absolutePath : undefined
 }
-

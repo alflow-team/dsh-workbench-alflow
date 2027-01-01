@@ -98,3 +98,17 @@ export function sessionWorkspacePathFromRegistry(
   }
   return undefined
 }
+
+/** #161：按会话 id 反查所属工作区 id（模板作用域解析；优先 workspaceId，其次 registry 行 id）。 */
+export function sessionWorkspaceIdFromRegistry(
+  registry: WorkspaceRegistryLike | undefined,
+  sessionId: string | undefined,
+): string | undefined {
+  if (!registry || !sessionId) return undefined
+  for (const row of listWorkspaceRows(registry)) {
+    if (!row.sessionIds?.includes(sessionId)) continue
+    const id = workspaceIdOf(row)
+    if (id) return id
+  }
+  return undefined
+}

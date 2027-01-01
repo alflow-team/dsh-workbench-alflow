@@ -76,6 +76,7 @@ async function newStockingTicket(): Promise<Ticket> {
     projectId,
     title: '发版 1.0.0：release-flow 自锁回归',
     workflowId: 'release-flow',
+    releaseVersion: '1.0.0',
     autoDispatch: false,
   })
 }
@@ -301,11 +302,15 @@ describe('#146 T9：模板编辑门禁（C2 isReleaseShipmentNode 对齐）', ()
 describe('#146 T12（code-review r1）：requiresReleasePlan 早返回受拓扑约束', () => {
   it('T12：病态模板（production-deploy 也带 requiresReleasePlan:true）下，stocking → production-deploy 仍 release_plan_missing；有 plan 未审批仍 release_approval_required', async () => {
     // 前提：在途未批准发版票下「给部署节点加 requiresReleasePlan」被模板编辑门禁视为加固而放行。
-    await newStockingTicket()
+    const guardTicket = await newStockingTicket()
     const edited = await service.editWorkflow('release-flow', [
       { op: 'update_step', step_id: 'production-deploy', fields: { requiresReleasePlan: true } },
     ], { actorSessionId: 'main-A' })
     expect(edited.workflow.steps.find((s) => s.id === 'production-deploy')?.requiresReleasePlan).toBe(true)
+    // #158：同项目同时只能有一张在途发版票；守卫票已完成编辑门槛验证，先收口。
+    await store.update((state) => {
+      state.tickets.find((ticket) => ticket.id === guardTicket.id)!.status = 'done'
+    })
 
     // 负向 1：无 plan 从 stocking 直跳 production-deploy（override 也不能放）→ 仍 release_plan_missing。
     const ticket = await newStockingTicket()
@@ -318,6 +323,10 @@ describe('#146 T12（code-review r1）：requiresReleasePlan 早返回受拓扑�
     expect(after.status).toBe('stocking')
     expect(after.version).toBe(before.version)
 
+    // #158：先收口上一张在途发版票，再建下一张。
+    await store.update((state) => {
+      state.tickets.find((item) => item.id === ticket.id)!.status = 'done'
+    })
     // 负向 2：已有 plan 但未审批 → production-deploy 仍 release_approval_required。
     const plannedTicket = await newStockingTicket()
     await seedPrepareInputs(plannedTicket.id)
@@ -351,11 +360,15 @@ describe('#146 T10：判定不依赖 evidence（有 / 无 evidence 两套模板�
         targets: [{ id: 'prod-web', kind: 'web', environment: 'production' }],
       })
 
-      const ok = await svc.createTicket({ creatorSessionId: 'main-A', projectId: p.id, title: 'T1', workflowId: 'release-flow', autoDispatch: false })
+      const ok = await svc.createTicket({ creatorSessionId: 'main-A', projectId: p.id, title: 'T1', workflowId: 'release-flow', releaseVersion: '1.0.0', autoDispatch: false })
       const moved = await svc.moveTicket({ ticketId: ok.id, to: 'release-plan', actor: 'main' })
       expect(moved.ticket.status).toBe('release-plan')
+      // #158：同项目同时在途发版票只能一张；T1 断言完毕先收口，再建 T4。
+      await st.update((state) => {
+        state.tickets.find((ticket) => ticket.id === ok.id)!.status = 'done'
+      })
 
-      const blocked = await svc.createTicket({ creatorSessionId: 'main-A', projectId: p.id, title: 'T4', workflowId: 'release-flow', autoDispatch: false })
+      const blocked = await svc.createTicket({ creatorSessionId: 'main-A', projectId: p.id, title: 'T4', workflowId: 'release-flow', releaseVersion: '1.0.1', autoDispatch: false })
       await expect(svc.moveTicket({
         ticketId: blocked.id, to: 'production-deploy', actor: 'main', verdict: 'pass',
         mainOverrideReason: '用户已同意本次发版', userQuote: '同意发布 1.0.0', actorSessionId: 'main-A',

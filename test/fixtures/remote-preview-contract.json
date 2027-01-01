@@ -1,0 +1,84 @@
+{
+  "$comment": "#150 S2 · 按 PRD v1.5 §4.6 的 JSON 夹具（S1 的 sync/docs/preview-api.md 截稿未落）。",
+  "uploadOk": {
+    "status": 200,
+    "body": {
+      "runId": "fixture-run-1",
+      "url": "https://alflow.cn/sync/preview/acc-1/ticket-153/site/",
+      "expiresAt": 1800000000000
+    }
+  },
+  "uploadCleaned": {
+    "status": 200,
+    "body": {
+      "runId": "fixture-run-2",
+      "url": "https://alflow.cn/sync/preview/acc-1/ticket-153/site/",
+      "expiresAt": 1800000000000,
+      "cleaned": {
+        "count": 2,
+        "tickets": [
+          {
+            "ticketId": "other-1",
+            "number": 12
+          },
+          {
+            "ticketId": "other-2",
+            "number": 15
+          }
+        ]
+      }
+    }
+  },
+  "degradeStorage": {
+    "status": 200,
+    "body": {
+      "degrade": true,
+      "reason": "storage",
+      "used": 200,
+      "quota": 200
+    }
+  },
+  "degradeActive": {
+    "status": 200,
+    "body": {
+      "degrade": true,
+      "reason": "active",
+      "used": 20,
+      "quota": 20
+    }
+  },
+  "invalidQuery": {
+    "status": 400,
+    "body": {
+      "error": "invalid_query"
+    }
+  },
+  "unauthorized": {
+    "status": 401,
+    "body": {
+      "error": "invalid_token"
+    }
+  },
+  "tooLarge": {
+    "status": 413,
+    "body": {
+      "error": "too_large",
+      "max": 10485760
+    }
+  },
+  "tooLargeHtml": {
+    "status": 413,
+    "bodyHtml": "<html><body>413 Request Entity Too Large</body></html>"
+  },
+  "limited": {
+    "status": 429,
+    "body": {
+      "error": "limited",
+      "retryAfterSeconds": 120
+    }
+  },
+  "serverError": {
+    "status": 503,
+    "bodyHtml": "<html>Service Unavailable</html>"
+  }
+}

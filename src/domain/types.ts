@@ -1,6 +1,7 @@
 // AlFlow 个人版领域类型。
 // 任务状态 = workflow 节点 id（或系统态），不硬编码状态名。
 import { cleanDocPath } from './doc-links'
+import type { AiDecisionRecord, AiIntervention, BlockedReport } from './ai-intervention'
 
 export type Priority = 'urgent' | 'high' | 'medium' | 'low' | 'none'
 export type Status = string
@@ -13,10 +14,27 @@ export const MIN_DISK_WARN_BYTES = 100 * 1024 ** 2
 export const CLEANUP_IDLE_MS = 7 * 24 * 60 * 60_000
 export const MIN_CLEANUP_DAYS = 1
 export const MAX_CLEANUP_DAYS = 365
+/** #59：项目级 worktree 保留天数（缺省继承 settings.cleanupAfterDays / 7 天）。 */
+export const MIN_WORKTREE_RETENTION_DAYS = 1
+export const MAX_WORKTREE_RETENTION_DAYS = 365
+export const DEFAULT_WORKTREE_RETENTION_DAYS = 7
+/** `disk_usage.payload` 最多带 20 个可清理候选、10 个不受票管理的孤儿目录。 */
+export const MAX_DISK_CANDIDATES = 20
+export const MAX_DISK_ORPHANS = 10
 
 /** 收敛磁盘阈值：必须是 ≥ 100 MiB 的整数字节，否则视为非法。 */
 export function normalizeDiskWarnBytes(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= MIN_DISK_WARN_BYTES ? value : undefined
+}
+
+/** #59：项目级 worktree 保留天数只接受 1–365 的整数。 */
+export function normalizeWorktreeRetentionDays(value: unknown): number | undefined {
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= MIN_WORKTREE_RETENTION_DAYS
+    && value <= MAX_WORKTREE_RETENTION_DAYS
+    ? value
+    : undefined
 }
 
 /** #9 D3：P0-1 未绑定超时的合法区间（5 秒 ～ 24 小时）；越界 / 非整数视为未设置。 */
@@ -266,6 +284,11 @@ export interface CompletionModeDef {
 
 export interface WorkflowDef {
   templateId: string
+  /**
+   * #161 模板的唯一工作区归属：真实 workspaceId；无 workspaceId 的项目使用 `project:<projectId>`。
+   * 旧存档可能暂时缺省（启动迁移补齐）；新建 / 导入必须由宿主按调用方作用域写入，不能由调用方指定。
+   */
+  workspaceId?: string
   name: string
   description?: string
   version: string
@@ -296,6 +319,10 @@ export interface Project {
   name: string
   description?: string
   workspaceId?: string
+  /** #161 创建项目的会话（首会话 / 无流程项目的 builder 引导判定）。 */
+  creatorSessionId?: string
+  /** #161 首会话完整 builder 引导只注入一次；之后项目无可用流程期间仍会自动带 skill。 */
+  builderOnboarding?: { sessionId?: string; deliveredAt: number }
   repoPath?: string
   /** Git 远程地址；跨设备代码交接唯一依靠它，不保存本机凭证。 */
   gitRemoteUrl?: string
@@ -325,6 +352,10 @@ export interface Project {
   delivery?: ProjectDeliveryConfig
   /** #55 R2-1：项目级替代证据策略；缺省 = ask（保持既有行为）。 */
   evidencePolicy?: ProjectEvidencePolicy
+  /** #59：终态 / 归档票的 worktree 保留天数；缺省继承 settings.cleanupAfterDays，再缺省 7 天。 */
+  worktreeRetentionDays?: number
+  /** #59：项目级 worktree 磁盘告警阈值（字节）；缺省继承 settings.diskWarnBytes，再缺省 5 GiB。 */
+  diskThresholdBytes?: number
   createdAt: number
   archived: boolean
 }
@@ -418,6 +449,15 @@ export interface ProjectDeliveryConfig {
   }
   /** 多环境 App 构建：测试包与正式包必须分开配置，禁止用 debug 包正式发版。 */
   buildProfiles?: Record<string, ProjectDeliveryConfig['build']>
+  /**
+   * #158：建发版票版本硬检查的来源配置（共享字段，面板用户确认）。
+   * 缺省：第一个关联仓 / 主仓 repoPath；versionPath='package.json'；updateFeedUrl=默认更新源。
+   */
+  releaseCheck?: {
+    repositoryId?: string
+    versionPath?: string
+    updateFeedUrl?: string
+  }
 }
 
 export interface ReleaseTargetPlan {
@@ -741,6 +781,8 @@ export interface EnvServiceDef {
   name: string
   /** 启动命令（shell），可用 ${PORT} ${DB_NAME} ${WORKTREE} ${TICKET_NUMBER} ${DEVICE_SERIAL}。 */
   start: string
+  /** #150 S2：静态产物目录（相对 worktree，不能以 / 开头、不能含 ..）；声明了这个服务的产物可做远程预览。 */
+  staticDir?: string
   /** 健康检查 URL 模板（如 http://127.0.0.1:${PORT}/health）；不填则等端口可连。 */
   health?: string
   /** 固定端口；不填从端口池分配。 */
@@ -756,6 +798,8 @@ export interface EnvDbDef {
   namePattern?: string
   /** kind=command：建库命令（必填）。 */
   create?: string
+  /** kind=command：可选探库命令；返回 0 表示库已存在（#58：存在则跳过 create，直接复用）。 */
+  exists?: string
   /** kind=command：删库命令；不填则释放时不删库。 */
   drop?: string
   /** 建库后执行的初始化命令（迁移 / 种子），可用 ${DB_NAME}。 */
@@ -839,6 +883,10 @@ export interface EnvDbLease {
   name: string
   dsn?: string
   path?: string
+  /** #58：释放 / 回滚时删库失败，库仍在，下次开通会先尝试清理。 */
+  orphaned?: boolean
+  /** #58 B1 复审：本次开通没有新建库（db.exists 命中 / create 报 already exists），是复用既有库。 */
+  reused?: boolean
 }
 
 export interface EnvDeviceLease {
@@ -871,6 +919,36 @@ export interface EnvStep {
   detail?: string
 }
 
+/** #58：开通失败分类（模板命令 / 服务健康检查 / 资源 / 超时）。 */
+export type EnvFailureCategory = 'template_command' | 'service_health' | 'resource' | 'timeout'
+
+/** #58：一次开通失败的结构化诊断；step / category 用于 env_failed 文案，logTail 已脱敏。 */
+export interface EnvFailureInfo {
+  category: EnvFailureCategory
+  step: string
+  /** 最后 ≤20 行、每行 ≤300 字、总长 ≤2000 字的脱敏日志尾部。 */
+  logTail?: string
+  /** 原始错误摘要（不含日志尾部），供 1000 字 env_failed 文案优先保留。 */
+  summary?: string
+}
+
+/** #58：租约上的有界重试 / 熔断状态。 */
+export interface EnvRetryState {
+  /** 已自动重试次数（首次开通失败 = 0；第 4 次失败时到 3 并熔断）。 */
+  attempts: number
+  /** 下次允许自动重试的时间；undefined = 不再自动重试。 */
+  nextRetryAt?: number
+  /** 熔断时间；存在即熔断，只有显式 acquire 才能重置。 */
+  brokeAt?: number
+  /** 最后一次错误（≤1000 字）。 */
+  lastError?: string
+}
+
+/** #58：自动重试退避（分钟）：首次失败后 1 → 2 → 4；最多 3 次自动重试。 */
+export const ENV_RETRY_BACKOFF_MINUTES = [1, 2, 4] as const
+/** #58：最多自动重试 3 次；第 3 次重试仍失败即熔断。 */
+export const ENV_RETRY_MAX_ATTEMPTS = 3
+
 /** 任务级租约：这张票当前占着哪些端口 / 库 / 设备 / 线上。 */
 export interface EnvLease {
   status: EnvLeaseStatus
@@ -889,6 +967,12 @@ export interface EnvLease {
   queue?: EnvQueueEntry[]
   steps?: EnvStep[]
   error?: string
+  /** #58：结构化失败诊断（分类 / step / 脱敏日志尾部）。 */
+  failure?: EnvFailureInfo
+  /** #58：退避 + 熔断状态；成功 / 显式重试失败都会重置 / 清空。 */
+  retry?: EnvRetryState
+  /** #58 B1 复审：本次 provisioning 的发起方（host = 自动路径，其余 = 显式 acquire）；超时路径据此决定是否计入自动退避。 */
+  requestedBy?: string
   /** 已停掉的历史服务进程（按 pid）；供审计与 LISTEN ↔ 租约对账使用，不随失败路径丢失。 */
   stoppedServices?: EnvServiceLease[]
   /** 本次租约实际启动的分支 / commit；用户确认和合并门禁以它为准。 */
@@ -899,6 +983,8 @@ export interface EnvLease {
     /** #42 C1：按仓库的 commit 快照（repositoryId → HEAD）；`commit` 仍是主仓 HEAD（兼容旧记录）。 */
     commits?: Record<string, string>
     artifactHash?: string
+    /** #150 D13：构建本次 run 时注入的 base path；与 PreviewRun.basePath 同值。 */
+    basePath?: string
     startedAt: number
     readyAt?: number
   }
@@ -912,6 +998,8 @@ export interface PreviewRun {
   /** #42 C1：按仓库的 commit 快照（repositoryId → HEAD）；`commit` 仍是主仓 HEAD。 */
   commits?: Record<string, string>
   artifactHash?: string
+  /** #150 D13：构建这次 run 时注入的预览 base path；未配对 / 无账号时缺省。 */
+  basePath?: string
   status: 'waiting' | 'provisioning' | 'ready' | 'failed' | 'released'
   services?: EnvServiceLease[]
   db?: EnvDbLease
@@ -920,6 +1008,80 @@ export interface PreviewRun {
   readyAt?: number
   releasedAt?: number
   error?: string
+}
+
+/**
+ * #150 S2：远程预览控件态（PRD §5.2 v1.5）。
+ * 8 个流程态 + 一个前置态 unpaired（另含 limited 这一等待态）。
+ */
+export type RemotePreviewState =
+  | 'unpaired'
+  | 'idle'
+  | 'building'
+  | 'uploading'
+  | 'deploying'
+  | 'waiting'
+  | 'ready'
+  | 'expired'
+  | 'limited'
+  | 'failed'
+
+export interface RemotePreviewCleanedTicket {
+  ticketId: string
+  number?: number
+}
+
+/**
+ * #150 远程预览工作台控件：持久化在 ticket.remotePreview（顶层字段，跨设备同步）。
+ * 远程 URL 与 env 租约相互独立：租约释放 / 重建不影响这里的状态（PM 默认 P-1）。
+ */
+export interface RemotePreviewRecord {
+  state: RemotePreviewState
+  /** 仅 ready：手机可看（remote）或仅本机（local）。 */
+  readyMode?: 'remote' | 'local'
+  /** 仅 ready(local)：为什么只在本机可见。 */
+  readyReason?: 'storage' | 'active' | 'incompatible' | 'too_large'
+  /** 本地过期时刻（ms）；ready 的本地计时与 expired 判定都用它。 */
+  expiresAt?: number
+  /** 固定预览链接（成功上传后由服务端返回）。 */
+  url?: string
+  /** 最近一次成功上传的 run id（hover 详情用）。 */
+  runId?: string
+  /** 构建本次 run 时注入的 base path；未配对 / 账号为空时缺省。 */
+  basePath?: string
+  /** 自动重试已实际发起的次数（0–3；只在实际发起上传时 +1）。 */
+  retryCount?: number
+  /** 下一次自动重试时刻（ms），到期后自动重传；面板不可见时暂停。 */
+  retryAt?: number
+  /** 上传成功并清理了别的票时的告知（10s 后 UI 淡出）。 */
+  notice?: { count: number; tickets: RemotePreviewCleanedTicket[] }
+  /** failed 的原因分类。 */
+  failedReason?: 'build' | 'network' | 'server' | 'invalid_query'
+  /** failed(build) 的本地错误首行（≤200 字）。 */
+  error?: string
+  /** too_large 的单次上限（字节）。 */
+  max?: number
+  /** 本次上传的产物大小（字节）。 */
+  sizeBytes?: number
+  /** uploading 的已传字节与总量（近似文件字节之和）。 */
+  sent?: number
+  total?: number
+  /** uploading 最近一次有字节进展的时刻（判断「比平时慢」）。 */
+  progressAt?: number
+  /** building 的当前子阶段及其起点。 */
+  phase?: 'build' | 'serve' | 'queue'
+  /** 当前状态 / 子阶段的起点（ms），用于秒数计时。 */
+  since?: number
+  /** waiting：排到后要做的事（env 恢复 active 时自动继续）。 */
+  waitingFor?: 'upload' | 'incompatible' | 'storage' | 'active' | 'too_large'
+  /** waiting：端口池排队位次（可选）。 */
+  queuePosition?: number
+  /** 最近一次状态变化的时刻（tips 高亮 10s 用）。 */
+  changedAt?: number
+  /** hover 详情里的配额用量（服务端返回时）。 */
+  quota?: { used?: number; quota?: number; max?: number; active?: number; maxActive?: number }
+  /** 生成 base path 时用的站点标识（= 声明 staticDir 的服务名）。 */
+  siteKey?: string
 }
 
 /** 功能测试结果；默认只在被测 commit 与当前预览一致时有效，evidenceKind=alternative 表示 QA 用替代证据自结算。 */
@@ -1066,6 +1228,8 @@ export interface TaskEnvelope {
     upstreamSessions?: Array<{ nodeId: string; round: number; sessionId: string }>
     /** 上下文不够时该查什么工具。 */
     toolHints?: string
+    /** #155：全局「AI 介入频率」当前档位（派发时快照；保存即对之后的请求生效）。 */
+    aiIntervention?: AiIntervention
     /** 父子任务链接；只带摘要，不带完整上下文。 */
     relatedTasks?: Array<{ id: string; number: number; title: string; status: string; relation: 'parent' | 'child' }>
     /** 重派/复用时的本轮变化说明；main 也可以把它发给上一轮子代理。 */
@@ -1128,6 +1292,10 @@ export interface ResultEnvelope {
   outputs?: string[]
   verdict?: 'pass' | 'fail'
   questions?: string[]
+  /** #155：节点 questions 的档位判定（缺省 = 拿不准 → 按关键决策问用户）；被档位拦下时写自决审计。 */
+  questionIntervention?: { keyDecision?: boolean; keyCategory?: string; decision?: string; rationale?: string }
+  /** #155：status='blocked' 必须带的结构化四要素报告（缺字段 / tried 为空 → 422，不写结果）。 */
+  blockedReport?: BlockedReport
   /**
    * QA 替代证据（P0-2）：kind=alternative 时允许绑定 QA 会话在预览不可用的情况下结算；
    * 缺省 preview（必须针对当前 HEAD 的已就绪预览）。
@@ -1237,6 +1405,18 @@ export interface Ticket {
   workflowId: string
   /** 创建 / 最近一次迁移时采用的模板版本；用于区分旧流程与新验收门禁。 */
   workflowVersion?: string
+  /**
+   * 快照取自模板的第几版（模板 WorkflowDef.revision）。#56：
+   * 票快照只前进 —— 同步 / 刷新 / 迁移都不得把它写小。老票没有该字段 = 未知，不拦。
+   */
+  workflowRevision?: number
+  /**
+   * #56：最近一次显式换流程迁移（migrateTicketWorkflow）的时间与来源流程。
+   * 同步合并时 workflowId 不同不能按 workflowRevision 比较（每个模板各自计数）：
+   * 有更晚显式迁移标记的一侧胜出，否则保留本机已显式迁移的快照。
+   */
+  workflowMigratedAt?: number
+  workflowMigratedFrom?: string
   /** 创建时的模板快照，模板改版不影响旧票。 */
   workflowSteps: WorkflowStepDef[]
   workflowEdges: WorkflowEdge[]
@@ -1253,6 +1433,11 @@ export interface Ticket {
    * 只有它为 true 的票才能当 alflow_record_release 的发版票（老票不回迁）。
    */
   releaseTicket?: boolean
+  /**
+   * #158：建发版票时通过版本硬检查的目标版本（x.y.z），共享字段（不走本地剥离表）。
+   * 发版票迁出到普通流程后保留作历史；发版票身份仍只按流程 kind 读时派生。
+   */
+  releaseVersion?: string
   /** 发布记录历史（#24 FR-10.1）：最新在前，最多 20 条；releaseRecord 仍是最新一条。 */
   releaseRecords?: TicketReleaseRecord[]
   /** #102：发版事实对账结果（宿主演生，只读校验）。 */
@@ -1292,6 +1477,8 @@ export interface Ticket {
   /** 关联仓库的合并记录（P1-7）；主仓库继续用 mergedRev / mergedAt。key 对应 ProjectRepositoryBinding.id。 */
   /** backupRef 仅 alflow_merge 产生；手工补录（alflow_record_merge）没有备份 ref，不写该字段。 */
   repositoryMerges?: Record<string, { mergedRev: string; mergedAt: number; pushed: boolean; backupRef?: string }>
+  /** #53：任务分支早已在主干（#30 形态）时记录带入它的提交；此时 revert_merge 返回 nothing_to_revert。 */
+  mergeAlreadyContained?: { containedBy: string; at: number }
   /** M13：测试环境租约。 */
   env?: EnvLease
   /**
@@ -1305,6 +1492,8 @@ export interface Ticket {
   envOverride?: EnvTemplate
   /** 按时间保留的分支预览运行；最多 20 条。 */
   previewRuns?: PreviewRun[]
+  /** #150 S2：远程预览控件状态（顶层字段；URL 比 env 租约活得久）。 */
+  remotePreview?: RemotePreviewRecord
   /** 最近一次功能测试；QA 通过必须针对当前预览 commit。 */
   functionalTest?: FunctionalTestRecord
   /** 最近一次用户验收决定。 */
@@ -1380,6 +1569,13 @@ export interface Ticket {
   delivery?: TicketDeliveryState
   /** 进入 blocked 时的来源节点，解除时回到这里。 */
   blockedFrom?: string
+  /** #155：blocked 四要素报告（写入侧校验非空；旧 blocked 票可缺）。 */
+  blockedReport?: BlockedReport
+  /**
+   * #58 B1 复审：这次 blocked 是环境开通熔断造成的（只有这种阻塞会在显式 acquireEnv 成功后自动回到 blockedFrom）。
+   * 人工阻塞 / 其它原因阻塞没有这个标记，环境就绪也不会替用户解除。
+   */
+  blockedBy?: 'env-circuit-break'
   /** M28：任务在等什么（看板 / 详情显示），有进展（回写 / 迁移 / 派发）时清空。 */
   waitReason?: WaitReason
   /**
@@ -1508,6 +1704,8 @@ export type ActivityType =
   | 'side_effect_blocked'
   | 'side_effect_reconciled'
   | 'error'
+  /** #155：AI 自主决策（原本会问用户、按 AI 介入频率档位改由 AI 自决的审计记录）。 */
+  | 'ai_decision'
   /** #77：历史活动类型（旧 main 会话归属变更）；新记录用 owner_rebound。 */
   | 'main'
   /** 票 owner 改绑（面板 / 宿主改写会话身份）。 */
@@ -1518,6 +1716,8 @@ export interface Activity {
   /** 任务级活动必填；项目级活动（如 secret 审计）用 projectId。二者至少一个。 */
   ticketId?: string
   projectId?: string
+  /** #161：工作区级活动（模板导入 / 编辑 / 删除审计；作用域里还没有项目时用），按 workspaceId 归属。 */
+  workspaceId?: string
   type: ActivityType
   from?: string
   to?: string
@@ -1537,6 +1737,8 @@ export interface Activity {
   nodeId?: string
   /** 跨设备回复命令 id；用于宿主重试投递时幂等去重。 */
   replyCommandId?: string
+  /** #155：type='ai_decision' 的结构化审计载荷（缺失时前端降级用 text）。 */
+  aiDecision?: AiDecisionRecord
   /** 回复实际采用的投递方式（steer 当前 turn / queue 下一 turn）。 */
   deliveryMethod?: 'steer' | 'queue'
   /** result 活动的来源：缺省 = 编排会话（main）显式回写；fallback = host 兜底从子代理输出解析（D3）。 */
@@ -1551,6 +1753,16 @@ export interface Activity {
    * 是文档清单 output 层跨设备可见的主载体。
    */
   outputs?: string[]
+  /** #53：同一副作用的语义去重键（活动按 ticketId + effectId + type 去重）。 */
+  effectId?: string
+  /** #53：宿主自动流转的语义幂等键（仅 actor=host 的自动流转带）。 */
+  transitionKey?: string
+  /**
+   * #53 审查 S-1：仅本机宿主写入的审计活动带这个本机密封（自动核实 / 未决留痕 / 流转修回 / 宿主自动流转）。
+   * 远端同步的活动**不会**带（engine 的 activity 白名单不映射它）——保留 effectId / transitionKey 只允许
+   * 宿主对带密封的活动去重，恶意远端同键活动（即使自称 actor=host）吞不掉宿主审计。
+   */
+  hostAudit?: true
 }
 
 /** 节点声明产出的收敛规则：最多 50 条、每条 ≤1024 字，去空去重；路径先过 #73 C 清洗（去说明文字 / 引号 / 分支前缀）。 */
@@ -1692,6 +1904,11 @@ export interface WorkbenchSettings {
   maxConcurrentDispatches?: number
   /** #112 R2：`autoDispatch=false` 的 held 工作项多久后自动放行并派发（毫秒）；缺省 10 分钟。 */
   heldReleaseMs?: number
+  /** #155：AI 介入频率（全局，本机）。缺省 / 非法 → 有疑必问（= 现状）。 */
+  aiIntervention?: AiIntervention
+  /** #161 流程模板按作用域迁移的版本化幂等标记与最近一次报告。 */
+  workflowWorkspaceMigrationVersion?: number
+  workflowWorkspaceMigrationReport?: import('./workspace-scope').WorkflowWorkspaceMigrationReport
 }
 
 export type InboxType =
@@ -1811,6 +2028,21 @@ export interface InboxEvent {
   migratedFrom?: string
   /** #130：canonical messageType 未知/非法时 fail-closed 为 log.unknown_legacy 时保留的原取值（审计用）。 */
   degradedMessageType?: string
+  /** #53：按 effectId 自动核实 notify 结果。 */
+  effectId?: string
+  /**
+   * #53 审查 B-2：notify 自动核实按内容判定——本条留言每条被写入 / 合并的消息摘要
+   * sha256(kind + '\n' + title + '\n' + message)。只在本机账本内使用，不同步到别的设备。
+   */
+  messageHashes?: string[]
+  /** #53 审查 B-2：写入该留言的会话 id（与 effect.sessionId 比对，只认可信本机写入）。 */
+  actorSessionId?: string
+  /** #58：env_failed / env_ready 同 dedupeKey 合并计数；缺省 1。 */
+  count?: number
+  /** #58：env_failed / env_ready 最后一次合并时间。 */
+  lastAt?: number
+  /** #59：仅 disk_usage 携带的可清理清单；其它类型在 sanitize 时被剔除。 */
+  payload?: DiskUsagePayload
 }
 
 /** #130 迁移报告（migrateInbox 返回并持久化；不向用户展示横幅）。 */
@@ -1825,6 +2057,110 @@ export interface InboxMigrationReport {
   unknown: number
   keptRead: number
   reasons: Record<string, number>
+}
+
+
+/** #59：一条可清理的终态票 worktree（主仓 + 关联仓合计）。 */
+export interface DiskUsageCandidate {
+  ticketId: string
+  number: number
+  status: string
+  archived: boolean
+  /** 主 worktree 路径；只有关联仓记录时可能为空串。 */
+  path: string
+  sizeBytes: number
+  idleDays: number
+  dirty: boolean
+  /** 是否含被 git 忽略的文件（.env / node_modules / 构建产物等）；有它默认同样不清理，需 force。 */
+  ignored: boolean
+  merged: 'merged' | 'unmerged' | 'unknown'
+  pastRetention: boolean
+  repositories: {
+    id: string
+    path: string
+    sizeBytes: number
+    dirty: boolean
+    ignored: boolean
+    merged: 'merged' | 'unmerged' | 'unknown'
+  }[]
+}
+
+/** #59：disk_usage 收件箱事件自带的结构化清单（detail 仍只放一句摘要）。 */
+export interface DiskUsagePayload {
+  scannedAt: number
+  /** 所有项目 + orphans 的字节数。 */
+  totalBytes: number
+  /** 本次触发所用的阈值：rule=total 时是全局阈值，rule=project 时是项目阈值。 */
+  thresholdBytes: number
+  rule: 'total' | 'project'
+  projectBytes: number
+  retentionDays: number
+  candidates: DiskUsageCandidate[]
+  totalCandidates: number
+  candidatesBytes: number
+  orphans: { path: string; bytes: number }[]
+}
+
+/** #59：gcWorktrees 的 skip 原因（与 PRD §3.3 枚举一致）。 */
+export type WorktreeGcSkipReason =
+  | 'not_found'
+  | 'no_worktree'
+  | 'not_final'
+  | 'parent_in_flight'
+  | 'not_retention'
+  | 'running'
+  | 'env_active'
+  | 'locked'
+  | 'dirty'
+  /** 只有被 git 忽略的文件（.env / node_modules 等）→ 默认保留，force 才删。 */
+  | 'ignored_files'
+  /** 该路径同时属于其它票（跨项目同票号复用目录 / 嵌套在其它票 worktree 内）→ 一律不动。 */
+  | 'shared_with_ticket'
+  /** 定向 ticketIds 里有别的项目的票（projectId 过滤，与 dryRun 同一口径）。 */
+  | 'project_mismatch'
+  /** 删除前重新读快照复核失败（评估后票迁回在途 / 状态或路径变了）。 */
+  | 'state_changed'
+  /** HEAD 处于 detached 状态：删目录会让提交不可达。 */
+  | 'detached_head'
+  | 'repo_not_set'
+  | 'related_repo_unbound'
+  | 'git_failed'
+  | 'limit'
+
+export interface WorktreeGcCleaned {
+  ticketId: string
+  number: number
+  projectId: string
+  freedBytes: number
+  /** 被删除的关联仓库 id（按 key，不含 primary）；主 worktree 总会被删。 */
+  repositories: string[]
+  droppedChanges: boolean
+  /** 本次 force 放弃的改动里包含被 git 忽略的文件（.env / node_modules 等）。 */
+  droppedIgnored?: boolean
+}
+
+export interface WorktreeGcSkipped {
+  ticketId: string
+  number?: number
+  reason: WorktreeGcSkipReason
+  /** git_failed 等可读原因（≤ 300 字）。 */
+  detail?: string
+}
+
+export interface WorktreeGcResult {
+  mode: 'policy' | 'targeted'
+  dryRun: boolean
+  cleaned: WorktreeGcCleaned[]
+  skipped: WorktreeGcSkipped[]
+  freedBytes: number
+  remaining: number
+  /** 仅 dryRun：按 §3.2 形状给出的候选（策略模式为全量终态票；定向模式为所给票）。 */
+  candidates?: DiskUsageCandidate[]
+  /** 仅 dryRun：受管根下不受任何票记录管理的票级目录（全量，最多 100 条）。 */
+  orphans?: { path: string; bytes: number }[]
+  /** 仅 dryRun 策略模式：candidates 截断前的总数与总字节（不丢数据）。 */
+  totalCandidates?: number
+  candidatesBytes?: number
 }
 
 /** P0-1：未绑定占位轮次的默认失效阈值（10 分钟）。 */

@@ -20,7 +20,9 @@ import type {
   TicketExecutionKind,
   WaitReason,
 } from '../domain/types'
-import { collectDocLinks, type DocLink } from '../domain/doc-links'
+import { cleanDocLinks, collectDocLinks, docHrefDropReason, type DocLink } from '../domain/doc-links'
+import { hrefExistsLocally, isUrlHref, repoRefs } from './local-docs'
+import { isOpenableDocEntry, isOpenableDocHref } from './doc-openable'
 import { stepIdOf } from '../domain/workflow'
 import {
   deriveExecutionStatus,
@@ -297,6 +299,13 @@ export interface AlflowWorkbenchDeps {
   now?: () => number
   /** 被选客户端超时未 ack 的改投窗口，默认 1500ms；测试可调小。 */
   offerTimeoutMs?: number
+  /**
+   * #159：该票「相关文档」清单（面板清单与 open_document 白名单同源，由宿主注入同一份清单结果）。
+   * 未注入或调用抛错时 open_document 回退旧 TicketStatus.documents 白名单（不放行任意路径）。
+   */
+  docEntriesForTicket?: (ticketId: string) => Promise<{
+    items: Array<{ href: string; title?: string; tier?: string; availability: string; change?: string }>
+  }>
 }
 
 export interface ResolveSuccess {
@@ -1205,6 +1214,7 @@ export class AlflowWorkbenchService {
         eventsBySession,
         unreadInbox,
         children,
+        obligations: state.obligations,
       })
     }
     const executionView = execution
@@ -1277,7 +1287,7 @@ export class AlflowWorkbenchService {
     const subtasksDone = allChildren.filter((child) => child.status === 'done').length
 
     const needsYou = buildNeedsYou(ticket, unreadInbox, currentStep, executionView.kind)
-    const documents = this.documentsFor(ticket, state, rounds)
+    const documents = await this.documentsFor(ticket, state, rounds)
     const deliveryTargets = this.deliveryTargetsFor(ticket, state)
     const lastActivity = [...activities].sort((left, right) => right.at - left.at)[0]
     const waitReason = waitReasonOfTicket(ticket, rounds)
@@ -1336,7 +1346,7 @@ export class AlflowWorkbenchService {
     })
   }
 
-  private documentsFor(ticket: Ticket, state: Store, rounds: NodeRoundView[]): TicketStatusDocument[] {
+  private async documentsFor(ticket: Ticket, state: Store, rounds: NodeRoundView[]): Promise<TicketStatusDocument[]> {
     const parts: Array<{ text?: string; source: DocLink['source'] }> = [
       { text: ticket.description, source: 'description' },
     ]
@@ -1348,9 +1358,65 @@ export class AlflowWorkbenchService {
     for (const round of rounds) {
       if (round.summary) parts.push({ text: round.summary, source: 'round' })
     }
-    return collectDocLinks(parts)
+    // #96 B5（O6）：Agent 侧 documents 与页面文档清单共用同一套清洗与可打开性过滤，再截断 20 条。
+    // #157 N-3 取舍：agent 在本机受信（安全审查 r2），hrefExistsLocally 对绝对路径 / ~/ 只做存在性布尔探测
+    // （pathExists，不读内容）；本票不收紧到项目登记根，以免丢掉合法的 /tmp、~/.dsh 等产物引用。
+    // 触发条件：代理权限模型收紧（agent 不再视为受信本机执行体 / 沙箱与宿主分离）时另开票收紧。
+    // #157 第 4 项：数据源集合沿用既有设计（agent = description + agent_message inbox + round summary），
+    // 与 UI 清单只统一清洗 / 可打开性规则；若要求两者清单完全一致，另开票评估。
+    const project = state.projects.find((item) => item.id === ticket.projectId)
+    const ctx = { refs: project ? repoRefs(ticket, project) : [], existence: new Map<string, boolean>() }
+    const openable: DocLink[] = []
+    for (const link of cleanDocLinks(collectDocLinks(parts))) {
+      const href = link.href.trim()
+      if (!href) continue
+      if (isUrlHref(href) || !(await docHrefDropReason(href, (candidate) => hrefExistsLocally(ctx, candidate)))) openable.push(link)
+    }
+    return openable
       .slice(0, MAX_DOCUMENTS)
       .map((link, index) => ({ index, href: link.href, title: link.title, source: link.source }))
+  }
+
+  /**
+   * #159：open_document 白名单 = 旧 TicketStatus.documents（≤20，保持原样）+ 本票「相关文档」清单里可打开的条目。
+   * 同源由宿主注入的清单回调保证（dsh/server.ts 注入的就是面板用的同一清单实现）；未注入 / 清单计算失败时
+   * 只回退旧白名单（fail-closed，绝不放行任意路径）。
+   */
+  private async openableDocumentsFor(
+    ticket: Ticket,
+    documents: TicketStatusDocument[],
+  ): Promise<Array<{ href: string; title: string; source: string }>> {
+    const legacy: Array<{ href: string; title: string; source: string }> = documents
+      .filter((doc) => isOpenableDocHref(doc.href))
+      .map((doc) => ({ href: doc.href, title: doc.title, source: doc.source }))
+    if (!this.deps.docEntriesForTicket) return legacy
+    let items: Array<{ href: string; title?: string; tier?: string; availability: string; change?: string }>
+    try {
+      const listed = await this.deps.docEntriesForTicket(ticket.id)
+      items = listed.items
+    } catch (error) {
+      console.warn(`[alflow-workbench] open_document 读取本票文档清单失败，回退 TicketStatus.documents 白名单：${error instanceof Error ? error.message : String(error)}`)
+      return legacy
+    }
+    // 清单明确判定不可打开（denied / missing / deleted / 不安全路径）的 href 不再经旧 documents 兼容放行（AC-02）；
+    // 同一 href 只要清单里有一条可打开条目（例如另一个仓库的同名文件）仍放行，最终读取由宿主拉取命令的门禁负责。
+    const openable = new Map<string, { href: string; title: string; source: string }>()
+    const blocked = new Set<string>()
+    for (const item of items) {
+      const href = item.href.trim()
+      if (!href) continue
+      if (!isOpenableDocEntry(item)) {
+        blocked.add(href)
+        continue
+      }
+      if (!openable.has(href)) openable.set(href, { href, title: item.title?.trim() || href, source: item.tier ?? 'mention' })
+    }
+    const out = legacy.filter((doc) => !blocked.has(doc.href) || openable.has(doc.href))
+    for (const [href, doc] of openable) {
+      if (out.some((candidate) => candidate.href === href)) continue
+      out.push(doc)
+    }
+    return out
   }
 
   private deliveryTargetsFor(ticket: Ticket, state: Store): TicketStatusDeliveryTarget[] {
@@ -1585,9 +1651,15 @@ export class AlflowWorkbenchService {
     if (!resolved.ok) return { ok: false, error: resolved.error }
     const ticket = state.tickets.find((item) => item.id === resolved.ticket.id)!
     const rounds = this.ticketRounds(ticket, state, localDeviceId)
-    const documents = this.documentsFor(ticket, state, rounds)
+    const documents = await this.documentsFor(ticket, state, rounds)
+    // #159：白名单与本票「相关文档」清单同源（含交付产出 / 本任务改动 / 其它引用）；
+    // 数字 index 仍只在旧 TicketStatus.documents 里解释（不把清单排序当 index 语义）。
+    const openable = await this.openableDocumentsFor(ticket, documents)
     const byIndex = /^\d+$/.test(documentRaw) ? documents.find((doc) => doc.index === Number(documentRaw)) : undefined
-    const matchedDoc = documents.find((doc) => doc.href === documentRaw) ?? byIndex
+    // #159 返修（code-review r2）：index 映射到的 href 必须仍在白名单内。清单判 blocked（denied / missing / deleted / 不安全路径）
+    // 的旧条目即使有旧 documents index 也必须拒，不能再经 byIndex 绕开 openableDocumentsFor 的 blocked 过滤（AC-02）。
+    const matchedDoc = openable.find((doc) => doc.href === documentRaw)
+      ?? (byIndex ? openable.find((doc) => doc.href === byIndex.href) : undefined)
     let href: string
     let title: string
     let source: string
@@ -1602,8 +1674,8 @@ export class AlflowWorkbenchService {
           ok: false,
           error: errorOf(
             'document_not_found',
-            '「' + clip(documentRaw, 120) + '」不在该任务的可打开文档里；只能打开该票的 documents 或交付目标 URL。',
-            '先调用 alflow_ticket_status 取 documents，再传 href 或 index。',
+            '「' + clip(documentRaw, 120) + '」不在该任务的可打开文档里；只能打开该票的可打开文档或交付目标 URL。',
+            '先调用 alflow_ticket_status 取 documents，或从该票「相关文档」清单取可打开条目，再传 href 或 index。',
           ),
         }
       }

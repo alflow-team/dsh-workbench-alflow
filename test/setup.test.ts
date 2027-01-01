@@ -119,10 +119,13 @@ describe('SecretStore', () => {
 })
 
 describe('service.prepareWorktree + dispatch', () => {
-  it('有 setupCommands 未确认 → 428 setup_confirmation_required，且没有副作用', async () => {
+  it('#161 D6：有 setupCommands 不再要求 confirmSetup 用户确认——直接执行 setup、记 setup 活动（无 428 setup_confirmation_required）', async () => {
     await service.updateProject({ id: projectId, setupCommands: ['echo hi > .setup-ran'] })
-    await expect(service.prepareWorktree(ticketId, wtRoot)).rejects.toMatchObject({ code: 'setup_confirmation_required', status: 428 })
-    expect((await service.read()).state.tickets[0]?.worktree).toBeUndefined()
+    const r = await service.prepareWorktree(ticketId, wtRoot)
+    expect(r.setup?.ok).toBe(true)
+    const wt = r.ticket.worktree!
+    expect(await readFile(join(wt.path, '.setup-ran'), 'utf8')).toContain('hi')
+    expect((await service.read()).state.activities.some((a) => a.type === 'setup')).toBe(true)
   })
 
   it('确认后：写 .env、跑 setup、记活动；重跑跳过；上下文只带 key', async () => {
@@ -183,7 +186,7 @@ describe('service.prepareWorktree + dispatch', () => {
     expect(dispatched.task.context.envKeys).toEqual(['ALFLOW_AGENT_SAFE_DEV'])
   })
 
-  it('alflow_prepare_worktree 工具：confirmSetup 透传（main 问过用户后能直接放行，不用改项目配置绕）', async () => {
+  it('#161 alflow_prepare_worktree 工具：不再有 confirmSetup 用户确认，同一个会话直接执行 setup 并成功', async () => {
     await service.updateProject({ id: projectId, setupCommands: ['echo hi > .setup-ran'] })
     // #105：prepare_worktree 工具按票所属项目校验调用方。
     class FakeTools implements ToolRuntimeLike {
@@ -200,11 +203,11 @@ describe('service.prepareWorktree + dispatch', () => {
     registerAlflowTools(tools, service, new Set(['main-1']), undefined, { worktreesRoot: wtRoot })
     const tool = tools.registered.get('alflow_prepare_worktree')!
     const exec = { agent: { sessionId: 'main-1' }, signal: new AbortController().signal }
-    const denied = await tool.execute({ ticketId }, exec)
-    expect(denied.ok).toBe(false)
-    expect(denied.error?.code).toBe('setup_confirmation_required')
-    const ok = await tool.execute({ ticketId, confirmSetup: true }, exec)
+    // 不传 confirmSetup（参数已移除）：直接成功，不再返回 setup_confirmation_required。
+    const ok = await tool.execute({ ticketId }, exec)
     expect(ok.ok).toBe(true)
-    expect((await service.read()).state.tickets.find((t) => t.id === ticketId)?.worktree?.setupFailed).toBe(false)
+    const ticket = (await service.read()).state.tickets.find((t) => t.id === ticketId)!
+    expect(ticket.worktree?.setupFailed).toBe(false)
+    expect(await readFile(join(ticket.worktree!.path, '.setup-ran'), 'utf8')).toContain('hi')
   })
 })

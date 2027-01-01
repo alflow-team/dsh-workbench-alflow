@@ -431,7 +431,7 @@ describe('回放与中断', () => {
 })
 
 describe('可见性', () => {
-  it('M4 的四个工具是 main 专属；上下文读取对节点子代理开放', () => {
+  it('M4 的四个工具对任意已识别会话开放（#142 无项目 main）；上下文读取对节点子代理开放', () => {
     for (const name of ['alflow_dispatch', 'alflow_bind_node_child', 'alflow_record_result', 'alflow_interrupt_node']) {
       expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toBeUndefined()
       expect(tools.guardFn!({ name, agent: { sessionId: 'main-1' } })).toBeUndefined()

@@ -103,12 +103,14 @@ describe('env 工具', () => {
     }
   })
 
-  it('set_env_template：项目级模板会话调用 host_confirmation_required（宿主 project.setEnvTemplate 走 service）；非法 invalid_env_template；任务级 owner 可设', async () => {
-    const denied = await tool('alflow_set_env_template').execute(
+  it('#161 set_env_template：项目级模板会话直写（不再 host_confirmation_required）并留 actorSessionId；非法 invalid_env_template；任务级 owner 可设', async () => {
+    const allowed = await tool('alflow_set_env_template').execute(
       { projectId, template: { portPool: { from: 8700, count: 4 } } },
       exec(),
     )
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    expect(allowed).toMatchObject({ ok: true })
+    const audit = (await service.read()).state.activities.filter((a) => a.projectId === projectId && a.type === 'env')
+    expect(audit.some((a) => a.actorSessionId === 'main-1' && a.text.includes('测试环境模板'))).toBe(true)
 
     await expect(service.setProjectEnvTemplate(projectId, { portPool: { from: 1, count: 1 } }))
       .rejects.toMatchObject({ code: 'invalid_env_template' })
@@ -230,6 +232,25 @@ describe('env RPC（host）', () => {
     await new Promise((r) => setTimeout(r, 50))
     const project = await post({ op: 'project.create', input: { name: 'RPC 项目' } })
     projectId = (project.body.result as { id: string }).id
+    // #161：新工作区零模板；先在本项目作用域建一套流程并登记默认，再建票。
+    const imported = await post({
+      op: 'workflow.import',
+      input: {
+        templateId: 't-env-rpc',
+        name: 'RPC 流程',
+        version: '1',
+        steps: [{ id: 'a', title: '开发', isStart: true, assigneeRole: 'developer' }],
+        edges: [{ from: 'a', to: 'done' }],
+        completionModes: [{ id: 'done', name: '已完成' }],
+        projectId,
+      },
+    })
+    expect(imported.body.ok).toBe(true)
+    const registered = await post({
+      op: 'project.workflows',
+      input: { projectId, workflowIds: ['t-env-rpc'], defaultWorkflowId: 't-env-rpc' },
+    })
+    expect(registered.body.ok).toBe(true)
     const ticket = await post({ op: 'ticket.create', input: { projectId, title: 'RPC 票', actor: 'user' } })
     ticketId = (ticket.body.result as { id: string }).id
   })

@@ -33,6 +33,17 @@ export function inboxSourceLabel(actor: string): string {
   return `来自 ${actor || 'agent'}`
 }
 
+/** #58：同 dedupeKey 合并次数徽标（count ≥ 2 才显示）。 */
+export function inboxCountLabel(event: Pick<InboxEvent, 'count'>): string | undefined {
+  return typeof event.count === 'number' && event.count >= 2 ? `×${event.count}` : undefined
+}
+
+/** #58：最后一次合并时间比首次发生晚超过 60 秒才显示「最近 …」。 */
+export function inboxRecentLabel(event: Pick<InboxEvent, 'createdAt' | 'lastAt'>): string | undefined {
+  if (typeof event.lastAt !== 'number' || event.lastAt - event.createdAt <= 60_000) return undefined
+  return `最近 ${new Date(event.lastAt).toLocaleString()}`
+}
+
 /** 详情横幅标题：agent_message 显示「Agent 留言 · 请评价 · <title>」，其它类型用类型标签。 */
 export function inboxBannerHeadline(event: InboxEvent): string {
   if (event.type !== 'agent_message') return inboxTypeLabel(event)

@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { InboxEvent, LiveNode, Project, RuntimeView, Ticket, TicketExecutionStatus, WorkflowDef } from './api'
 import type { ProjectTypeDef, RoleDef } from '../src/roles/registry'
-import { columnLabel, command, fetchRuntime, fetchState, hasRunningNode, hostFailureInfo, projectWorkflowIds, readJsonResponse, remainingSteps, resolveFlowTemplateId, searchTickets, type HostFailureInfo, type StateResponse } from './api'
+import { columnLabel, command, fetchRuntime, fetchState, hasRunningNode, hostFailureInfo, readJsonResponse, remainingSteps, resolveFlowTemplateId, searchTickets, type HostFailureInfo, type StateResponse } from './api'
 import { loadFailureCopy, workbenchLoadPhase } from './load-state'
 import { SkipRemainingDialog } from './skip-dialog'
 import { Kanban } from './kanban'
@@ -22,10 +22,18 @@ import { DeliveryConfigPanel } from './delivery'
 import {
   startTaskSession as startTask,
   shortSessionIdForUi,
+  workflowAiSeedTextForProject,
   type WorkbenchService,
   type WorkspaceInfo,
+  type WorkflowAiMode,
 } from './platform'
+import { SparkIcon } from './workflow-empty'
+import { availableWorkflowIds, ticketBarCopy, workflowReady } from './workflow-scope'
 import { openHref } from './open'
+import { TicketRefHandlersContext, type TicketRefHandlers } from './ticket-ref-context'
+import { clearWorkbenchPanelDirectory, getTicketDirectorySnapshot, publishWorkbenchState } from './ticket-directory'
+import { openInboxReference, openProjectReference, openTicketReference } from './ticket-actions'
+import { resolveTicketRefCandidates } from './ticket-refs'
 import { WORKBENCH_VARIANT } from '../src/variant'
 import {
   NAVIGATION_HIGHLIGHT_MS,
@@ -148,9 +156,45 @@ function initialBindingModeFor(action: WorkspacePanelAction | undefined): boolea
 const btn: React.CSSProperties = { padding: '5px 10px', fontSize: 13, lineHeight: '20px', borderRadius: 8, whiteSpace: 'nowrap', cursor: 'pointer' }
 const ghostBtn: React.CSSProperties = { ...btn, background: 'transparent', border: '1px solid var(--af-border-soft)' }
 const primaryBtn: React.CSSProperties = { ...btn, background: 'var(--af-accent)', color: '#fff', border: '1px solid var(--af-accent)', fontWeight: 600 }
+/** #161：AI 设计流程的主 CTA（新增组件走 accent-strong / on-accent，保证对比度）。 */
+const aiCta: React.CSSProperties = { ...btn, background: 'var(--af-accent-strong)', color: 'var(--af-on-accent)', border: '1px solid var(--af-accent-strong)', fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: 6 }
 const input: React.CSSProperties = { padding: '5px 10px', fontSize: 13, lineHeight: '20px', borderRadius: 8, boxSizing: 'border-box' }
 const select: React.CSSProperties = { padding: '5px 8px', fontSize: 13, lineHeight: '20px', borderRadius: 8 }
 const mono = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }
+
+/** #161：零流程建票的设计会话状态（不持久化草稿；只在当前页面生命周期内保存，供失败重试）。 */
+interface TicketDesignRun {
+  phase: 'designing' | 'failed'
+  title: string
+  role: string
+  startedAt: number
+  /** 发起设计前的任务 id 快照：新建任务出现即视为成功（避免把旧票当新票）。 */
+  baselineIds: string[]
+  sessionId?: string
+  error?: string
+}
+
+/** `ticket.create` 在项目还没有可用流程时的非错误指引（#161 F6.1）；面板据此进入设计会话。 */
+type CreateTicketResult = Ticket & {
+  created?: boolean
+  status?: string
+  nextAction?: { instruction?: string }
+}
+
+/** #161 零流程建票的进行中 / 失败态样式（主行只留状态与动作；技术细节在 hover / 会话里）。 */
+const DESIGN_CSS = `
+.af-design-spinner{flex:none;width:16px;height:16px;border:2px solid var(--af-accent-soft);border-top-color:var(--af-accent-strong);border-radius:50%;animation:afDesignSpin 1s linear infinite}
+.af-design-progress{height:2px;border-radius:99px;background:var(--af-border-soft);overflow:hidden;position:relative}
+.af-design-progress::after{content:"";position:absolute;top:0;bottom:0;left:0;width:38%;border-radius:99px;background:var(--af-accent);animation:afDesignLine 1.45s ease-in-out infinite}
+.af-design-skeleton{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;flex:1;min-height:230px;align-content:start}
+.af-design-skel-col{border:1px solid var(--af-border-soft);border-radius:10px;background:var(--af-canvas);padding:10px;display:flex;flex-direction:column;gap:10px;min-height:150px}
+.af-design-skel-title{display:block;width:52%;height:10px;border-radius:6px;background:var(--af-border-soft);animation:afDesignPulse 1.5s ease-in-out infinite}
+.af-design-skel-card{display:block;height:68px;border:1px solid var(--af-border-soft);border-radius:8px;background:var(--af-surface);animation:afDesignPulse 1.5s ease-in-out infinite}
+@keyframes afDesignSpin{to{transform:rotate(360deg)}}
+@keyframes afDesignLine{0%{left:-38%}100%{left:100%}}
+@keyframes afDesignPulse{0%,100%{opacity:.72}50%{opacity:.38}}
+@media (prefers-reduced-motion: reduce){.af-design-spinner,.af-design-progress::after,.af-design-skel-title,.af-design-skel-card{animation:none}.af-design-progress::after{left:30%;width:45%}}
+`
 
 function displayGitRemote(remote: string | undefined): string {
   const value = remote?.trim()
@@ -246,6 +290,20 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   const [creatingWorkspace, setCreatingWorkspace] = useState(false)
   const [sessionPickerOpen, setSessionPickerOpen] = useState(false)
   const [draft, setDraft] = useState('')
+  // #161：零可用流程时，看板「让 AI 帮我设计流程并创建任务」的进度 / 失败 / 草稿态。
+  const [design, setDesign] = useState<TicketDesignRun | null>(null)
+  const [designSlow, setDesignSlow] = useState(false)
+  const [ticketHint, setTicketHint] = useState('')
+  // #161：切换工作区 / 项目后、state 回来之前的读取态（流程页不闪空态 / 不拿其它作用域模板填充）。
+  const [scopeSwitching, setScopeSwitching] = useState(false)
+  // #161：流程页 AI 入口真实失败（没有可用工作区 / 会话建不出来 / 初始说明没发出去）时的内联可重试提示。
+  const [flowAiError, setFlowAiError] = useState<{
+    message: string
+    mode: Exclude<WorkflowAiMode, 'create'>
+    ctx: { templateName?: string; templateId?: string; revision?: number }
+  } | null>(null)
+  const ticketInputRef = useRef<HTMLInputElement>(null)
+  const prevScopeKeyRef = useRef('')
   const [newProject, setNewProject] = useState('')
   const [newProjectOpen, setNewProjectOpen] = useState(false)
   const [bindProjectId, setBindProjectId] = useState('')
@@ -397,10 +455,69 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   const allTickets = useMemo(() => (state?.tickets ?? []).filter((t) => !project || t.projectId === project.id), [state, project])
   const visibleTickets = useMemo(() => allTickets.filter((t) => showArchived || !t.archived), [allTickets, showArchived])
   const roleLabel = useMemo(() => Object.fromEntries(roles.map((r) => [r.role, r.label])), [roles])
-  const ticketWorkflowOptions = useMemo(() => projectWorkflowIds(project, workflows), [project, workflows])
+  // #164：任务引用渲染需要的索引与导航回调。索引推进 ticket-directory（当前项目实时、其它项目一次批量）。
+  const ticketRefHandlers = useMemo<TicketRefHandlers>(() => ({
+    openTicket: (ticketId, round) => {
+      void openTicketReference(ticketId, round, (text) => setNotice(text))
+    },
+    openSession: (sessionId) => {
+      if (!service) {
+        setNotice('无法打开该会话：当前宿主未提供会话切换能力')
+        return
+      }
+      let archived = false
+      try {
+        archived = service.archivedSessionIds?.().includes(sessionId) === true
+      } catch {
+        archived = false
+      }
+      if (archived) {
+        setNotice('无法打开该会话：已归档或不存在')
+        return
+      }
+      try {
+        const pending = service.showSession(sessionId) as unknown
+        if (pending && typeof (pending as Promise<unknown>).then === 'function') {
+          void (pending as Promise<unknown>).catch(() => setNotice('无法打开该会话：已归档或不存在'))
+        }
+      } catch {
+        setNotice('无法打开该会话：已归档或不存在')
+      }
+    },
+    openInbox: (eventId) => {
+      const exists = !!eventId && (state?.inbox ?? []).some((event) => event.id === eventId)
+      if (eventId && !exists) setNotice('未找到该收件箱事件，已打开收件箱')
+      void openInboxReference(exists ? eventId : undefined)
+    },
+    openDocument: (ticketNumber, projectId, href) => {
+      const candidates = resolveTicketRefCandidates(getTicketDirectorySnapshot().index, ticketNumber, projectId)
+      const ticket = candidates[0]?.ticket
+      void openHref(href, ticket?.id)
+    },
+    openProject: (projectId) => {
+      const target = state?.projects.find((item) => item.id === projectId)
+      if (!target || target.archived) {
+        setNotice('项目不存在或已归档，未切换')
+        return
+      }
+      void openProjectReference(projectId)
+    },
+    notify: (text) => setNotice(text),
+  }), [state, service])
+  useEffect(() => {
+    if (!state) return
+    publishWorkbenchState(state, project?.id, roleLabel, data?.revision)
+  }, [state, project?.id, roleLabel, data?.revision])
+  useEffect(() => () => clearWorkbenchPanelDirectory(), [])
+  // #161：建票只认「已登记且本作用域存在」的流程；不再回退到未登记模板。
+  const projectWorkflowReady = useMemo(() => workflowReady(project, workflows), [project, workflows])
+  const ticketCopy = ticketBarCopy(projectWorkflowReady)
+  const ticketWorkflowOptions = useMemo(() => availableWorkflowIds(project, workflows), [project, workflows])
   const ticketWorkflowId = ticketWorkflowOptions.includes(ticketWorkflowPick)
     ? ticketWorkflowPick
-    : project?.defaultWorkflowId ?? ''
+    : (project?.defaultWorkflowId && ticketWorkflowOptions.includes(project.defaultWorkflowId)
+      ? project.defaultWorkflowId
+      : ticketWorkflowOptions[0] ?? '')
   const tickets = useMemo(() => searchTickets(visibleTickets, query), [visibleTickets, query])
   const selected = allTickets.find((t) => t.id === openTicket)
   const activities = useMemo(
@@ -596,12 +713,43 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
-    void reload()
+    // #161：切工作区 / 项目时先标记读取态；等本次 state 回来再落到页面，避免先闪旧作用域的空态或模板。
+    const scopeKey = `${workspaceId ?? ''}|${project?.id ?? ''}`
+    const changed = prevScopeKeyRef.current !== '' && prevScopeKeyRef.current !== scopeKey
+    prevScopeKeyRef.current = scopeKey
+    if (changed) setScopeSwitching(true)
+    void reload().finally(() => setScopeSwitching(false))
     void reloadRuntime()
     void command({ op: 'workbench.checkUpdate', input: {} })
       .then(() => reloadRuntime())
       .catch(() => undefined)
   }, [workspaceId, project?.id])
+  // #161：切项目后清掉上一个项目的设计进度 / 提示，避免设计态跟到别的项目。
+  useEffect(() => {
+    setDesign(null)
+    setDesignSlow(false)
+    setTicketHint('')
+    setFlowAiError(null)
+  }, [project?.id])
+  // #161：设计超过 20 秒只改第二行提示，不报错、不自动重试。
+  useEffect(() => {
+    if (design?.phase !== 'designing') {
+      setDesignSlow(false)
+      return
+    }
+    const timer = setTimeout(() => setDesignSlow(true), 20_000)
+    return () => clearTimeout(timer)
+  }, [design?.phase, design?.startedAt])
+  // #161：设计成功的唯一事实是「出现新任务」（state 轮询 / 用户回来都会刷新）；成功后恢复工具栏与默认流程。
+  useEffect(() => {
+    if (design?.phase !== 'designing' || !project || !state) return
+    const baseline = new Set(design.baselineIds)
+    const created = state.tickets.some((ticket) => ticket.projectId === project.id && !baseline.has(ticket.id))
+    if (!created) return
+    setDesign(null)
+    setDesignSlow(false)
+    setDraft((value) => (value.trim() === design.title.trim() ? '' : value))
+  }, [state, design, project])
   // 面板没有推送：每 5s 刷一次状态，让 main 在会话里建的票 / 派发的子代理 / 状态迁移能出现在看板上（页面不可见时不刷）。
   useEffect(() => {
     const timer = setInterval(() => {
@@ -956,10 +1104,9 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     if (!wsId) return setError('没有可用的工作区：先点「新建工作区…」选一个项目文件夹。')
     setCreatingSession(true)
     try {
-      const r = await startTask(service, wsId, project, model, sessionTitle)
+      const r = await startTask(service, wsId, model, sessionTitle)
       if (r.titleResult && !r.titleResult.ok) setNotice(`会话已创建，但标题设置失败：${r.titleResult.error ?? '未知原因'}`)
       if (r.modelResult && !r.modelResult.ok) setNotice(`会话已创建，但模型应用失败：${r.modelResult.error ?? '未知原因'}`)
-      if (r.seedResult && !r.seedResult.ok) setNotice(`会话已创建，但初始任务说明发送失败：${r.seedResult.error ?? '未知原因'}`)
     } catch (e) {
       setError(`新建会话失败：${(e as Error).message}`)
     } finally {
@@ -986,7 +1133,7 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
 
   const createTicket = async () => {
     if (!draft.trim() || !project) return
-    const r = await command<Ticket>({
+    const r = await command<CreateTicketResult>({
       op: 'ticket.create',
       input: {
         projectId: project.id,
@@ -997,11 +1144,140 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
         ...(ticketWorkflowOptions.length > 1 && ticketWorkflowId ? { workflowId: ticketWorkflowId } : {}),
       },
     })
-    if (!r.ok) return setError(r.error?.message ?? '新建任务失败')
+    if (!r.ok) return setError(r.error?.message ?? '新建任务没有成功，请再试一次')
+    // #161 F6：后端仍判定没有可用流程时，不报错——转入 AI 设计路径，用宿主给的 instruction 初始化会话。
+    if (r.result && r.result.created === false && r.result.status === 'needs_workflow_design') {
+      void startTicketDesign({ title: draft.trim(), role: ticketRole, instruction: r.result.nextAction?.instruction })
+      return
+    }
+    setTicketHint('')
     setDraft('')
     await reload()
   }
-  const newTicketEnter = useEnterSubmit(() => void createTicket())
+
+  /**
+   * #161：零可用流程时，看板主操作 = 新建 / 复用 AI 设计会话，把用户任务文本原样带过去。
+   * 不先调 ticket.create（避免旧后端在无流程时落到未登记模板）；设计好的流程由宿主自动带 builder 完成。
+   */
+  const startTicketDesign = async (opts: { title?: string; role?: string; sessionId?: string; instruction?: string } = {}) => {
+    if (!project) return
+    const title = (opts.title ?? design?.title ?? draft).trim()
+    const role = opts.role ?? design?.role ?? ticketRole
+    if (!title) {
+      setTicketHint(ticketCopy.emptyHint)
+      requestAnimationFrame(() => ticketInputRef.current?.focus())
+      return
+    }
+    if (design?.phase === 'designing' && !opts.sessionId) return
+    const baselineIds = (state?.tickets ?? []).filter((ticket) => ticket.projectId === project.id).map((ticket) => ticket.id)
+    const reuseSession = opts.sessionId ?? (design?.phase === 'failed' ? design.sessionId : undefined)
+    setTicketHint('')
+    setDesignSlow(false)
+    setDesign({ phase: 'designing', title, role, startedAt: Date.now(), baselineIds, ...(reuseSession ? { sessionId: reuseSession } : {}) })
+    const seedText = workflowAiSeedTextForProject('create', project, {
+      taskTitle: title,
+      assigneeRole: role || undefined,
+      ...(opts.instruction ? { instruction: opts.instruction } : {}),
+    })
+    try {
+      if (reuseSession) {
+        const seeded = await command<{ ok: boolean }>({ op: 'platform.promptSession', input: { sessionId: reuseSession, text: seedText } })
+        if (!seeded.ok || !seeded.result?.ok) throw new Error(seeded.error?.message ?? '设计会话没能启动')
+        return
+      }
+      if (service?.newSession) {
+        const workspaceForSession = project.workspaceId ?? workspaceId ?? service.defaultWorkspace?.()?.workspaceId
+        if (!workspaceForSession) throw new Error('没有可用的工作区')
+        const r = await startTask(service, workspaceForSession, undefined, `设计流程 · ${title}`, { seedText })
+        if (r.seedResult && r.seedResult.ok === false) {
+          setDesign((run) => (run ? { ...run, phase: 'failed', sessionId: r.sessionId, error: r.seedResult?.error } : run))
+          return
+        }
+        setDesign((run) => (run ? { ...run, sessionId: r.sessionId } : run))
+        return
+      }
+      // 平台不提供新建会话时，复用当前会话（同一项目 / 工作区上下文）。
+      if (currentSessionId) {
+        const seeded = await command<{ ok: boolean }>({ op: 'platform.promptSession', input: { sessionId: currentSessionId, text: seedText } })
+        if (!seeded.ok || !seeded.result?.ok) throw new Error(seeded.error?.message ?? '设计会话没能启动')
+        setDesign((run) => (run ? { ...run, sessionId: currentSessionId } : run))
+        return
+      }
+      throw new Error('当前工作台不能新建会话')
+    } catch (error) {
+      setDesign((run) => (run ? { ...run, phase: 'failed', error: (error as Error).message || '设计会话没能启动' } : run))
+    }
+  }
+
+  /** #161：流程页 AI 入口（设计 / 选流程 / 运行中调整），统一新开带 builder 的项目会话。 */
+  const askAiForFlow = async (
+    mode: Exclude<WorkflowAiMode, 'create'>,
+    ctx: { templateName?: string; templateId?: string; revision?: number } = {},
+  ) => {
+    const workspaceForSession = project?.workspaceId ?? workspaceId ?? service?.defaultWorkspace?.()?.workspaceId
+    if (!workspaceForSession) {
+      setFlowAiError({ message: '没有可用的工作区，无法打开设计会话。', mode, ctx })
+      return
+    }
+    setFlowAiError(null)
+    const seedText = workflowAiSeedTextForProject(mode, project, {
+      workspaceTitle: workspace?.title,
+      candidateCount: workflows.length,
+      ...(ctx.templateName ? { templateName: ctx.templateName } : {}),
+      ...(ctx.templateId ? { templateId: ctx.templateId } : {}),
+      ...(ctx.revision !== undefined ? { revision: ctx.revision } : {}),
+    })
+    const sessionTitle = mode === 'adjust'
+      ? `调整流程 · ${ctx.templateName ?? project?.name ?? workspace?.title ?? ''}`
+      : mode === 'choose'
+        ? `选择流程 · ${project?.name ?? workspace?.title ?? ''}`
+        : `设计流程 · ${project?.name ?? workspace?.title ?? '本工作区'}`
+    try {
+      if (service?.newSession) {
+        const r = await startTask(service, workspaceForSession, undefined, sessionTitle, { seedText })
+        if (r.seedResult && r.seedResult.ok === false) {
+          setFlowAiError({
+            message: `会话已经建好，但初始说明没有发出去：${r.seedResult.error ?? '请打开会话后告诉我你的调整'}`,
+            mode,
+            ctx,
+          })
+        }
+        return
+      }
+      if (currentSessionId) {
+        const seeded = await command<{ ok: boolean }>({ op: 'platform.promptSession', input: { sessionId: currentSessionId, text: seedText } })
+        if (!seeded.ok || !seeded.result?.ok) throw new Error(seeded.error?.message ?? '初始说明没有发出去')
+        service?.showSession?.(currentSessionId)
+        return
+      }
+      setFlowAiError({ message: '当前工作台不能新建会话；打开一个会话后再试。', mode, ctx })
+    } catch (error) {
+      setFlowAiError({ message: (error as Error).message || '设计会话没能启动', mode, ctx })
+    }
+  }
+
+  const submitTicketBar = () => {
+    if (!project) return
+    if (!draft.trim()) {
+      if (!projectWorkflowReady) setTicketHint(ticketCopy.emptyHint)
+      ticketInputRef.current?.focus()
+      return
+    }
+    if (projectWorkflowReady) void createTicket()
+    else void startTicketDesign()
+  }
+  const newTicketEnter = useEnterSubmit(() => submitTicketBar())
+  const retryTicketDesign = () => {
+    if (!design) return
+    void startTicketDesign({ title: design.title, role: design.role, ...(design.sessionId ? { sessionId: design.sessionId } : {}) })
+  }
+  const modifyDesignDescription = () => {
+    setDraft(design?.title ?? draft)
+    setDesign(null)
+    setDesignSlow(false)
+    setTicketHint('')
+    requestAnimationFrame(() => ticketInputRef.current?.focus())
+  }
 
   const move = async (ticket: Ticket, to: string, skip?: { reason: string }) => {
     const r = await command<{ activity: { text: string } }>({
@@ -1129,6 +1405,14 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
     setNotice(`已保存：${r.result.file}`)
   }
 
+  // #161：空态 / 零可用流程项目导入模板时默认「设为默认」，导入完即可建票；仍是可取消的默认勾选。
+  const openImportTemplate = () => {
+    setDataText('')
+    setImportedTemplateId('')
+    setImportChoice({ register: true, setDefault: !projectWorkflowReady })
+    setDataModal('importTemplate')
+  }
+
   const submitImport = async () => {
     const raw = dataText.trim()
     if (!raw) return
@@ -1144,7 +1428,16 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
       // 登记失败：弹窗保持打开、提示可去项目设置手动登记；已生成的 templateId 记下来，重试时不再重复导入。
       let templateId = importedTemplateId
       if (!templateId) {
-        const r = await command<{ templateId?: string }>({ op: 'workflow.import', input: parsed })
+        const r = await command<{ templateId?: string }>({
+          op: 'workflow.import',
+          input: {
+            ...(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}),
+            ...(project?.id ? { projectId: project.id } : {}),
+            ...(!project?.id && (workspaceId ?? service?.defaultWorkspace?.()?.workspaceId)
+              ? { workspaceId: workspaceId ?? service?.defaultWorkspace?.()?.workspaceId }
+              : {}),
+          },
+        })
         if (!r.ok) return setError(r.error?.message ?? '导入失败')
         templateId = r.result?.templateId ?? ''
         setImportedTemplateId(templateId)
@@ -1354,12 +1647,13 @@ export function WorkbenchPanel({ service, active, workspaceOverride, initialWork
   }, [])
 
   return (
+    <TicketRefHandlersContext.Provider value={ticketRefHandlers}>
     <div ref={rootRef} className="af" style={{ display: 'flex', flexDirection: 'column', height: '100%', boxSizing: 'border-box', padding: 14, gap: 10, overflow: 'hidden', fontSize: 'var(--dsh-content-font-size, 14px)', fontFamily: 'var(--dsw-font-family, inherit)', position: 'relative' }}>
       {/* 主题层：全部取平台设计 token（跟随 Desktop 浅色 / 深色），token 不在时按系统深浅色兜底。
           DSH 深色由 body[data-ds-dark-theme] 驱动，同时保留 prefers-color-scheme 兜底；基础控件用 :where 零优先级对齐 DSH 圆角和配色，不干扰流程编辑器自定义样式。 */}
-      <style>{`.af{--af-text:var(--dsw-alias-label-primary,#0f1115);--af-text-2:var(--dsw-alias-label-secondary,#61666b);--af-border:var(--dsw-alias-border-l3,rgba(127,127,127,.35));--af-border-soft:var(--dsw-alias-border-l2,rgba(127,127,127,.18));--af-surface:var(--dsw-alias-bg-layer-1,#fff);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#fff));--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));--af-accent:var(--dsw-alias-link,#4176e6);--af-accent-soft:rgba(65,118,230,.12);--af-danger:var(--dsw-alias-state-error-primary,#c0392b);--af-danger-soft:rgba(236,19,19,.1);--af-warn:var(--dsw-alias-state-warn-label,#d35400);--af-warn-soft:rgba(221,134,41,.14);--af-ok:var(--dsw-alias-state-success-primary,#1f9d55);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.2));--af-shadow-soft:var(--dsw-elevation-soft,0 2px 10px rgba(0,0,0,.06));--af-radius-sm:var(--dsw-radius-sm,8px);--af-radius-md:var(--dsw-radius-md,12px);--af-radius-panel:var(--dsw-radius-panel,28px);color:var(--af-text)}
-body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--af-text-2:var(--dsw-alias-label-secondary,#cfd3d6);--af-border:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--af-border-soft:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--af-surface:var(--dsw-alias-bg-layer-1,#232324);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#2c2c2e));--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--af-accent:var(--dsw-alias-link,#7aaaff);--af-accent-soft:rgba(122,170,255,.16);--af-danger:var(--dsw-alias-state-error-primary,#f25a5a);--af-danger-soft:rgba(242,90,90,.16);--af-warn:var(--dsw-alias-state-warn-label,#dd8629);--af-warn-soft:rgba(221,134,41,.18);--af-ok:var(--dsw-alias-state-success-primary,#4ed17e);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.6))}
-@media(prefers-color-scheme:dark){.af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--af-text-2:var(--dsw-alias-label-secondary,#cfd3d6);--af-border:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--af-border-soft:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--af-surface:var(--dsw-alias-bg-layer-1,#232324);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#2c2c2e));--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--af-accent:var(--dsw-alias-link,#7aaaff);--af-accent-soft:rgba(122,170,255,.16);--af-danger:var(--dsw-alias-state-error-primary,#f25a5a);--af-danger-soft:rgba(242,90,90,.16);--af-warn:var(--dsw-alias-state-warn-label,#dd8629);--af-warn-soft:rgba(221,134,41,.18);--af-ok:var(--dsw-alias-state-success-primary,#4ed17e);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.6))}}
+      <style>{`.af{--af-text:var(--dsw-alias-label-primary,#0f1115);--af-text-2:var(--dsw-alias-label-secondary,#61666b);--af-border:var(--dsw-alias-border-l3,rgba(127,127,127,.35));--af-border-soft:var(--dsw-alias-border-l2,rgba(127,127,127,.18));--af-surface:var(--dsw-alias-bg-layer-1,#fff);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#fff));--af-canvas:#f3f5f8;--af-accent-strong:#2f5fcc;--af-on-accent:#fff;--af-ok-soft:rgba(31,157,85,.11);--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));--af-accent:var(--dsw-alias-link,#4176e6);--af-accent-soft:rgba(65,118,230,.12);--af-danger:var(--dsw-alias-state-error-primary,#c0392b);--af-danger-soft:rgba(236,19,19,.1);--af-warn:var(--dsw-alias-state-warn-label,#d35400);--af-warn-soft:rgba(221,134,41,.14);--af-ok:var(--dsw-alias-state-success-primary,#1f9d55);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.2));--af-shadow-soft:var(--dsw-elevation-soft,0 2px 10px rgba(0,0,0,.06));--af-radius-sm:var(--dsw-radius-sm,8px);--af-radius-md:var(--dsw-radius-md,12px);--af-radius-panel:var(--dsw-radius-panel,28px);color:var(--af-text)}
+body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--af-text-2:var(--dsw-alias-label-secondary,#cfd3d6);--af-border:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--af-border-soft:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--af-surface:var(--dsw-alias-bg-layer-1,#232324);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#2c2c2e));--af-canvas:#1b1c1f;--af-accent-strong:#7aaaff;--af-on-accent:#111722;--af-ok-soft:rgba(78,209,126,.14);--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--af-accent:var(--dsw-alias-link,#7aaaff);--af-accent-soft:rgba(122,170,255,.16);--af-danger:var(--dsw-alias-state-error-primary,#f25a5a);--af-danger-soft:rgba(242,90,90,.16);--af-warn:var(--dsw-alias-state-warn-label,#dd8629);--af-warn-soft:rgba(221,134,41,.18);--af-ok:var(--dsw-alias-state-success-primary,#4ed17e);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.6))}
+@media(prefers-color-scheme:dark){.af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--af-text-2:var(--dsw-alias-label-secondary,#cfd3d6);--af-border:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--af-border-soft:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--af-surface:var(--dsw-alias-bg-layer-1,#232324);--af-surface-2:var(--dsw-specific-input-major,var(--dsw-alias-bg-layer-2,#2c2c2e));--af-canvas:#1b1c1f;--af-accent-strong:#7aaaff;--af-on-accent:#111722;--af-ok-soft:rgba(78,209,126,.14);--af-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--af-accent:var(--dsw-alias-link,#7aaaff);--af-accent-soft:rgba(122,170,255,.16);--af-danger:var(--dsw-alias-state-error-primary,#f25a5a);--af-danger-soft:rgba(242,90,90,.16);--af-warn:var(--dsw-alias-state-warn-label,#dd8629);--af-warn-soft:rgba(221,134,41,.18);--af-ok:var(--dsw-alias-state-success-primary,#4ed17e);--af-mask:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.6))}}
 .af button,.af input,.af select,.af textarea{color:inherit}
 :where(.af) :where(input:not([type=checkbox]):not([type=radio]):not([type=color]):not([type=file]),select){background:var(--af-surface-2);border:1px solid var(--af-border-soft);border-radius:var(--af-radius-sm);font-family:inherit;outline:none;transition:border-color .15s,background-color .15s}
 :where(.af) :where(input:not([type=checkbox]):not([type=radio]):not([type=color]):not([type=file]):focus,select:focus){border-color:var(--af-accent)}
@@ -1370,7 +1664,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
 :where(.af) :where(button){background:var(--af-surface-2);border:1px solid var(--af-border-soft);border-radius:var(--af-radius-sm);font-family:inherit;transition:background-color .15s,border-color .15s,opacity .15s}
 :where(.af) :where(button:hover:not(:disabled)){background:var(--af-hover);border-color:var(--af-border)}
 .af button:disabled{opacity:.5;cursor:not-allowed}
-.af-hover:hover{background:var(--af-hover)}.af-tab:hover{background:var(--af-hover)}.af-split:hover{background:rgba(65,118,230,.18)}[data-focus-highlight]{outline:2px solid var(--af-accent)!important;outline-offset:2px;border-radius:8px}@media(prefers-reduced-motion:reduce){[data-focus-highlight]{outline-offset:0}}`}</style>
+.af-hover:hover{background:var(--af-hover)}.af-tab:hover{background:var(--af-hover)}.af-split:hover{background:rgba(65,118,230,.18)}[data-focus-highlight]{outline:2px solid var(--af-accent)!important;outline-offset:2px;border-radius:8px}.af button:focus-visible,.af summary:focus-visible,.af a:focus-visible{outline:2px solid var(--af-accent);outline-offset:2px}@media(prefers-reduced-motion:reduce){[data-focus-highlight]{outline-offset:0}}`}</style>
 
       {/* ① 头部：项目上下文 + 搜索；低频操作收进「更多」。窄面板放不下时整体换行，「+ 新会话」和「⋯」不会被挤出去。 */}
       <header style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 34, flexShrink: 0, flexWrap: 'wrap', rowGap: 6 }}>
@@ -1462,7 +1756,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               )}
               <div style={{ borderTop: '1px solid rgba(127,127,127,0.2)', margin: '4px 0' }} />
               <div style={{ fontSize: 10, opacity: 0.5, padding: '4px 8px 2px' }}>数据</div>
-              <MenuItem onClick={fromMenu(() => { setDataText(''); setImportedTemplateId(''); setImportChoice({ register: true, setDefault: false }); setDataModal('importTemplate') })}>导入 workflow 模板…</MenuItem>
+              <MenuItem onClick={fromMenu(openImportTemplate)}>导入 workflow 模板…</MenuItem>
               <MenuItem onClick={fromMenu(openExport)}>导出 JSON</MenuItem>
               <MenuItem onClick={fromMenu(() => { setDataText(''); setDataModal('importJson') })}>导入 JSON…</MenuItem>
               <MenuItem onClick={fromMenu(takeSnapshot)}>快照备份</MenuItem>
@@ -1507,7 +1801,8 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
             {...newProjectEnter}
             style={{ ...input, width: 180 }}
           />
-          <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} style={select} aria-label="流程模板">
+          <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} style={select} aria-label="流程模板" title="可以先不选：建好项目后按你的任务让 AI 设计流程">
+            <option value="">先不选流程（稍后让 AI 按任务设计）</option>
             {workflows.map((w) => (
               <option key={w.templateId} value={w.templateId}>
                 {w.name || w.templateId}
@@ -1530,43 +1825,119 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
         </div>
       )}
 
-      {/* ② 工具栏：建票（主操作）。只在看板页出现。 */}
+      {/* ② 工具栏：建票（主操作）。只在看板页出现。#161：无可用流程时按钮仍可用，走 AI 设计流程。 */}
       {project && tab === 'board' && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
-          <input
-            value={draft}
-            placeholder="新任务标题，回车创建"
-            disabled={!project}
-            onChange={(e) => setDraft(e.target.value)}
-            {...newTicketEnter}
-            style={{ ...input, flex: '1 1 180px', minWidth: 140, borderRadius: 10, padding: '6px 12px' }}
-          />
-          <select value={ticketRole} onChange={(e) => setTicketRole(e.target.value)} style={select} title="新任务的负责角色；留空按流程入口节点自动分配" aria-label="新任务角色">
-            <option value="">角色：自动</option>
-            {roles.map((r) => (
-              <option key={r.role} value={r.role}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-          {ticketWorkflowOptions.length > 1 && (
-            <select
-              value={ticketWorkflowId}
-              onChange={(e) => setTicketWorkflowPick(e.target.value)}
-              style={select}
-              title="新任务用哪套流程；缺省用项目默认流程"
-              aria-label="新任务流程"
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+          <style>{DESIGN_CSS}</style>
+          {design?.phase === 'designing' ? (
+            <>
+              <div
+                role="status"
+                aria-live="polite"
+                aria-busy="true"
+                style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap', padding: '10px 12px', border: '1px solid var(--af-border-soft)', borderRadius: 10, background: 'var(--af-accent-soft)' }}
+              >
+                <span className="af-design-spinner" aria-hidden="true" />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 220px' }}>
+                  <strong style={{ fontSize: 13 }}>AI 正在设计流程并创建任务…</strong>
+                  <span style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--af-text-2)', overflowWrap: 'anywhere' }} title={design.title}>
+                    {designSlow
+                      ? '仍在设计，可以打开会话查看进度'
+                      : `按「${design.title.length > 80 ? `${design.title.slice(0, 80)}…` : design.title}」设计 · 你可以先做别的，完成后任务会自动出现。`}
+                  </span>
+                </div>
+                {design.sessionId && service?.showSession && (
+                  <button type="button" style={{ ...ghostBtn, fontSize: 12 }} onClick={() => service.showSession?.(design.sessionId!)}>
+                    查看设计会话
+                  </button>
+                )}
+              </div>
+              <div className="af-design-progress" aria-hidden="true" />
+            </>
+          ) : design?.phase === 'failed' ? (
+            <div
+              role="alert"
+              style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap', padding: '10px 12px', border: '1px solid var(--af-border-soft)', borderRadius: 10, background: 'var(--af-danger-soft)' }}
             >
-              {ticketWorkflowOptions.map((id) => (
-                <option key={id} value={id}>
-                  {workflows.find((w) => w.templateId === id)?.name || id}{id === project.defaultWorkflowId ? '（默认）' : ''}
-                </option>
-              ))}
-            </select>
+              <span aria-hidden="true" style={{ flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 17, height: 17, borderRadius: '50%', background: 'var(--af-danger)', color: 'var(--af-surface)', fontSize: 12, fontWeight: 700 }}>
+                !
+              </span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 220px' }}>
+                <strong style={{ fontSize: 13 }}>这次没建成，你的任务描述还在。</strong>
+                <span style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--af-text-2)', overflowWrap: 'anywhere' }} title={design.error}>
+                  任务：「{design.title}」。设计会话没能启动。按原描述再试一次，不会重复创建任务。
+                </span>
+              </div>
+              <button type="button" style={{ ...aiCta, fontSize: 12 }} onClick={retryTicketDesign}>
+                重试
+              </button>
+              <button type="button" style={{ ...ghostBtn, fontSize: 12 }} onClick={modifyDesignDescription}>
+                修改描述
+              </button>
+            </div>
+          ) : (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <input
+                  ref={ticketInputRef}
+                  value={draft}
+                  placeholder={ticketCopy.placeholder}
+                  disabled={!project}
+                  aria-label={projectWorkflowReady ? '新任务标题' : '任务描述'}
+                  aria-invalid={ticketHint ? true : undefined}
+                  aria-describedby={projectWorkflowReady ? undefined : 'af-ticket-help af-ticket-hint'}
+                  onChange={(e) => {
+                    setDraft(e.target.value)
+                    if (ticketHint) setTicketHint('')
+                  }}
+                  {...newTicketEnter}
+                  style={{ ...input, flex: '1 1 180px', minWidth: 140, borderRadius: 10, padding: '6px 12px' }}
+                />
+                <select value={ticketRole} onChange={(e) => setTicketRole(e.target.value)} style={select} title="新任务的负责角色；留空按流程入口节点自动分配" aria-label="新任务角色">
+                  <option value="">角色：自动</option>
+                  {roles.map((r) => (
+                    <option key={r.role} value={r.role}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+                {projectWorkflowReady && ticketWorkflowOptions.length > 1 && (
+                  <select
+                    value={ticketWorkflowId}
+                    onChange={(e) => setTicketWorkflowPick(e.target.value)}
+                    style={select}
+                    title="新任务用哪套流程；缺省用项目默认流程"
+                    aria-label="新任务流程"
+                  >
+                    {ticketWorkflowOptions.map((id) => (
+                      <option key={id} value={id}>
+                        {workflows.find((w) => w.templateId === id)?.name || id}{id === project.defaultWorkflowId ? '（默认）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button type="button" style={projectWorkflowReady ? primaryBtn : aiCta} onClick={submitTicketBar}>
+                  {!projectWorkflowReady && <SparkIcon size={14} />}
+                  {ticketCopy.cta}
+                </button>
+              </div>
+              {!projectWorkflowReady && (
+                <>
+                  <p id="af-ticket-help" style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: 'var(--af-text-2)' }}>
+                    {ticketCopy.helper}
+                  </p>
+                  <p
+                    id="af-ticket-hint"
+                    role="status"
+                    hidden={!ticketHint}
+                    style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: 'var(--af-text-2)' }}
+                  >
+                    {ticketHint || ticketCopy.emptyHint}
+                  </p>
+                </>
+              )}
+            </>
           )}
-          <button type="button" style={primaryBtn} disabled={!project || !draft.trim()} onClick={() => void createTicket()}>
-            新建任务
-          </button>
         </div>
       )}
 
@@ -1626,10 +1997,21 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
           workflows={workflows}
           roles={roles}
           project={project}
+          workspaceId={workspaceId ?? service?.defaultWorkspace?.()?.workspaceId}
           workflowId={resolveFlowTemplateId(project, workflows)}
           actorSessionId={currentSessionId || service?.currentSession() || undefined}
+          aiIntervention={state?.settings?.aiIntervention}
+          tickets={allTickets}
+          loading={scopeSwitching}
           onChanged={reload}
           onError={setError}
+          onAskAi={(mode, ctx) => void askAiForFlow(mode, ctx)}
+          aiError={flowAiError?.message}
+          onRetryAi={() => {
+            if (flowAiError) void askAiForFlow(flowAiError.mode, flowAiError.ctx)
+          }}
+          onImportTemplate={openImportTemplate}
+          onOpenTicket={openTicketFromUi}
         />
       ) : tab === 'inbox' ? (
         <InboxPanel
@@ -1697,7 +2079,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
                 </div>
               </Section>
 
-              <Section title="环境初始化命令" hint="每行一条，在任务工作区里依次执行；准备环境时会再确认" style={{ flex: '1 1 260px' }}>
+              <Section title="环境初始化命令" hint="每行一条，在任务工作区里依次执行并留痕；会话和面板都会按这个顺序准备环境" style={{ flex: '1 1 260px' }}>
                 <textarea
                   value={setupDraft}
                   onChange={(e) => setSetupDraft(e.target.value)}
@@ -1804,6 +2186,16 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
         />
       ) : (
         <div style={{ flex: 1, minHeight: 0 }}>
+          {tab === 'board' && project && design?.phase === 'designing' ? (
+            <div className="af-design-skeleton" aria-hidden="true">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="af-design-skel-col">
+                  <span className="af-design-skel-title" />
+                  <span className="af-design-skel-card" />
+                </div>
+              ))}
+            </div>
+          ) : (
           <div style={{ height: '100%', minHeight: 0, overflow: 'auto' }}>
             <Kanban
               tickets={tickets}
@@ -1817,6 +2209,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               viewRequest={boardViewRequest}
               showSubtasks={showSubtasks}
               revealSubtasks={query.trim() !== ''}
+              designFailed={design?.phase === 'failed'}
               onMove={moveWithSkipCheck}
               unreadByTicket={unreadByTicket}
               unreadInbox={[]}
@@ -1827,6 +2220,7 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
               onOpenSession={undefined}
             />
           </div>
+          )}
         </div>
       )}
 
@@ -1967,5 +2361,6 @@ body[data-ds-dark-theme] .af{--af-text:var(--dsw-alias-label-primary,#f9fafb);--
         busy={creatingSession}
       />
     </div>
+    </TicketRefHandlersContext.Provider>
   )
 }

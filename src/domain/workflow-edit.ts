@@ -41,13 +41,15 @@ export type WorkflowOperation =
     }
   | { op: 'rename_step'; step_id: string; name: string }
   | { op: 'update_step'; step_id: string; fields: Partial<Omit<WorkflowStepDef, 'id'>> }
-  | { op: 'remove_step'; step_id: string }
+  | { op: 'remove_step'; step_id: string; migrateTo?: string }
   | { op: 'add_edge'; from: string; to: string; rules?: string; label?: string; kind?: WorkflowEdge['kind'] }
   | { op: 'update_edge'; from: string; to: string; rules?: string; label?: string; kind?: WorkflowEdge['kind'] }
   | { op: 'remove_edge'; from: string; to: string }
   | { op: 'rename_workflow'; name: string }
   /** 整体替换完成方式声明；传空数组 = 不接受完成方式。 */
   | { op: 'set_completion_modes'; modes: CompletionModeDef[] }
+  /** #158：设置 / 取消流程级类型（仅支持 'release'；null = 普通流程）。改 kind 的在途票守卫在 service.editWorkflow。 */
+  | { op: 'set_kind'; kind: 'release' | null }
   /** #24 FR-3.3：一次性解除内置保护（只接受 false；本次运行内允许 import(overwrite) 覆盖）。 */
   | { op: 'set_builtin'; builtin: false }
 
@@ -275,6 +277,12 @@ export function applyWorkflowOperations(def: WorkflowDef, ops: WorkflowOperation
         else delete next.completionModes
         break
       }
+      case 'set_kind': {
+        if (op.kind === null) delete next.kind
+        else if (op.kind === 'release') next.kind = 'release'
+        else throw new WorkflowEditError("set_kind 只接受 'release' 或 null。")
+        break
+      }
       case 'set_builtin': {
         // #24 FR-3.3：只清不设；真正的 builtin 清除与活动在 service.editWorkflow 里做。
         if ((op as { builtin?: unknown }).builtin !== false) {
@@ -314,6 +322,9 @@ export function diffToOperations(original: WorkflowDef, draft: WorkflowDef): Wor
   if (draft.name.trim() && draft.name !== original.name) ops.push({ op: 'rename_workflow', name: draft.name })
   if (JSON.stringify(normalizeCompletionModes(draft.completionModes)) !== JSON.stringify(normalizeCompletionModes(original.completionModes))) {
     ops.push({ op: 'set_completion_modes', modes: normalizeCompletionModes(draft.completionModes) })
+  }
+  if ((draft.kind === 'release') !== (original.kind === 'release')) {
+    ops.push({ op: 'set_kind', kind: draft.kind === 'release' ? 'release' : null })
   }
 
   const origById = new Map(original.steps.map((s) => [stepIdOf(s), s]))

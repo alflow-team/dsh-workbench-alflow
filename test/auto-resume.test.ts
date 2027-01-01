@@ -873,7 +873,7 @@ describe('M32 启动恢复清单（启动扫描第二通道）', () => {
     const waiting = await stalledAt('dev-backend', { title: '等用户决定' })
     await service.askUser(waiting.id, '请决定 A 还是 B')
     const blocked = await stalledAt('dev-backend', { title: '被阻塞' })
-    await service.moveTicket({ ticketId: blocked.id, to: 'blocked', actor: 'u', reason: '等外部条件' })
+    await service.moveTicket({ ticketId: blocked.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'u', reason: '等外部条件' })
     const mapping = await stalledAt('dev-backend', { title: '节点已删除' })
     await store.update((state: any) => {
       state.tickets.find((t: any) => t.id === mapping.id)!.needsMapping = true

@@ -24,6 +24,7 @@ export const RESOLVE_CONDITIONS = [
   'disk.cleared',
   'status.stable',
   'env_template.updated',
+  'needs_mapping.cleared',
   'log.recorded',
 ] as const
 export type ResolveCondition = (typeof RESOLVE_CONDITIONS)[number]
@@ -42,6 +43,7 @@ export const MESSAGE_ACTION_LABELS = [
   '去确认',
   '查看交付物',
   '查看并处理',
+  '查看阻塞原因',
 ] as const
 export type MessageActionLabel = (typeof MESSAGE_ACTION_LABELS)[number]
 
@@ -146,10 +148,12 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
     channels: ['local'], description: '本地更新提示（UpdateStatusBar），不进收件箱/同步。',
   }),
   entry({
-    messageType: 'user.blocking_failure', recipient: 'user', legacyType: null,
+    messageType: 'user.blocking_failure', recipient: 'user', legacyType: 'user_action_required', legacyReason: 'blocking_failure',
     resolveCondition: 'blocking_failure.resolved',
-    actionPolicy: { mode: 'reserved', allowed: [{ label: '查看并处理', focus: 'reply' }], default: { label: '查看并处理', focus: 'reply' } },
-    channels: ['inbox'], description: '未来阻断性故障（预留，无生产者）。',
+    // #155：blocked 四要素上报的用户收件箱行。主操作「查看阻塞原因」→ 详情 blocked 卡（focus=deliverable）；
+    // 兼容旧白名单动作「回复」。
+    actionPolicy: { mode: 'whitelist', allowed: [{ label: '查看阻塞原因', focus: 'deliverable' }, { label: '回复', focus: 'reply' }] },
+    channels: ['inbox'], description: 'blocked 四要素上报（where/tried/why/whatYouMustDo）：用户处理阻塞原因。',
   }),
   entry({
     messageType: 'user.account_action', recipient: 'user', legacyType: null,
@@ -163,6 +167,12 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
     resolveCondition: 'user.replied',
     actionPolicy: { mode: 'fixed', allowed: [{ label: '查看并处理', focus: 'reply' }], default: { label: '查看并处理', focus: 'reply' } },
     channels: ['inbox'], description: '票 owner 改绑通知（原 owner 会话失去写权限，只能读取与发消息）。',
+  }),
+  entry({
+    // #152 远程预览 cron ③ 软水位清理通知（info，无主操作；sync 直接写 canonical user 事件，展示豁免归 S2）。
+    messageType: 'user.preview_cleaned', recipient: 'user', legacyType: null,
+    resolveCondition: 'user.replied', actionPolicy: { mode: 'reserved' }, channels: ['inbox'],
+    description: '远程预览空间自动清理 N 个预览的通知（每天最多一条，info）。',
   }),
   // ── main ──
   entry({
@@ -209,6 +219,11 @@ export const MESSAGE_REGISTRY_LIST: readonly MessageRegistryEntry[] = [
     messageType: 'main.env_template_hint', recipient: 'main', legacyType: 'agent_message', legacyKind: 'info',
     resolveCondition: 'env_template.updated', actionPolicy: { mode: 'none' },
     channels: ['main-queue'], description: '环境模板可能配置错误（maybeHintEnvTemplateMisconfigured）。',
+  }),
+  entry({
+    messageType: 'main.needs_mapping', recipient: 'main', legacyType: 'user_action_required',
+    resolveCondition: 'needs_mapping.cleared', actionPolicy: { mode: 'none' },
+    channels: ['main-queue'], description: '流程快照刷新后当前节点不存在，需 main 清除 / 指定映射（#56）。',
   }),
   entry({
     messageType: 'main.subagent_settled', recipient: 'dsh', legacyType: null,

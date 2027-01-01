@@ -46,9 +46,10 @@ afterEach(async () => {
 })
 
 describe('项目多流程与启动对齐', () => {
-  it('建项目时不传模板就用第一个内置模板；显式传的 id 原样存（模板可能还没灌入）', async () => {
+  it('#161 建项目不传模板 → 默认零模板（不再自动取第一个模板 / 内置模板）；显式传的 id 原样存（模板可能晚于项目导入）', async () => {
     const p = await service.createProject({ name: 'P' })
-    expect(p.defaultWorkflowId).toBe('t-a')
+    expect(p.defaultWorkflowId).toBeUndefined()
+    expect(p.workflowIds).toBeUndefined()
     const p2 = await service.createProject({ name: 'P2', defaultWorkflowId: 'no-such-yet' })
     expect(p2.defaultWorkflowId).toBe('no-such-yet')
   })
@@ -82,14 +83,15 @@ describe('项目多流程与启动对齐', () => {
     expect(state.projects.find((x) => x.id === p.id)!.defaultWorkflowId).toBe('t-a')
   })
 
-  it('alignAllProjects：没有 defaultWorkflowId 的老项目补第一个模板', async () => {
+  it('#161 alignAllProjects：没有 defaultWorkflowId 且没有登记流程的项目保持待初始化（不再补第一个模板）', async () => {
     const p = await service.createProject({ name: 'P' })
     await store.update((state) => {
       state.projects.find((x) => x.id === p.id)!.defaultWorkflowId = undefined
     })
     await service.alignAllProjects()
     const { state } = await service.read()
-    expect(state.projects.find((x) => x.id === p.id)!.defaultWorkflowId).toBe('t-a')
+    expect(state.projects.find((x) => x.id === p.id)!.defaultWorkflowId).toBeUndefined()
+    expect(state.projects.find((x) => x.id === p.id)!.workflowIds).toBeUndefined()
   })
 
   it('内置模板升级：未改过的模板覆盖并刷新活跃票快照；用户改过的不覆盖', async () => {
@@ -350,7 +352,7 @@ describe('项目多流程与启动对齐', () => {
       current.mergedRev = 'abc123'
     })
 
-    const blocked = await service.moveTicket({ ticketId: ticket.id, to: 'blocked', actor: 'main', reason: '等待恢复判定' })
+    const blocked = await service.moveTicket({ ticketId: ticket.id, to: 'blocked', actor: 'main', reason: '等待恢复判定', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' } })
     expect(blocked.ticket.blockedFrom).toBe('merge-revert')
     const recovered = await service.moveTicket({ ticketId: ticket.id, to: 'merge-revert', actor: 'main' })
     expect(recovered.ticket.blockedFrom).toBeUndefined()
@@ -567,8 +569,8 @@ describe('项目多流程与启动对齐', () => {
     expect(text).not.toContain('已不存在')
   })
 
-  it('alignAllProjects：单个项目 no_workflow 不中断其它项目（失败项带 error）', async () => {
-    const bad = await service.createProject({ name: '坏项目', defaultWorkflowId: 't-gone' })
+  it('#161 alignAllProjects：没有可用流程的项目保持待初始化（不报错、不自动写 default）；其它项目照常对齐', async () => {
+    const bad = await service.createProject({ name: '未初始化项目', defaultWorkflowId: 't-gone' })
     const good = await service.createProject({ name: '好项目', defaultWorkflowId: 't-a' })
     const t = await service.createTicket({ projectId: good.id, title: 'x' })
     await store.update((state) => {
@@ -578,12 +580,18 @@ describe('项目多流程与启动对齐', () => {
     const r = await service.alignAllProjects()
     const badResult = r.find((x) => x.projectId === bad.id)!
     const goodResult = r.find((x) => x.projectId === good.id)!
+    // 没有可用流程的项目：跳过（不抛 no_workflow、不写跨作用域 default），保持待初始化。
     expect(badResult).toMatchObject({ aligned: 0, needsMapping: [] })
-    expect(badResult.error).toContain('流程模板')
+    expect(badResult.error).toBeUndefined()
     expect(goodResult).toMatchObject({ aligned: 0, needsMapping: [t.id] })
     expect(goodResult.error).toBeUndefined()
     // 好项目的票指向暂时找不到的模板：#61 起只标待映射，不改写。
     expect((await service.read()).state.tickets.find((x) => x.id === t.id)).toMatchObject({ workflowId: 't-gone', needsMapping: true })
+    // 未初始化项目不会被自动塞进任何模板（包括其它项目的 t-a）。
+    const projects = (await service.read()).state.projects
+    expect(projects.find((p) => p.id === bad.id)?.defaultWorkflowId).toBe('t-gone')
+    expect(projects.find((p) => p.id === bad.id)?.workflowIds).toBeUndefined()
+    expect(projects.find((p) => p.id === good.id)?.defaultWorkflowId).toBe('t-a')
   })
 
   it('流程 v7.x 迁移：系统态（阻塞 / 完成 / 取消）的票不标待映射、不改写快照；节点真不存在的票照常标待映射', async () => {

@@ -262,27 +262,32 @@ describe('service.editWorkflow', () => {
     expect(state.workflows[0]?.revision).toBe(2)
   })
 
-  it('引用保护：票停在 d，删 d 返回 409 step_in_use；force 后放行并标待映射', async () => {
+  it('#161 运行中删除普通节点：票停在 d 自动映射到前驱 c、快照刷新、不需要 force（不再 step_in_use / needsMapping）', async () => {
     await service.moveTicket({ ticketId, to: 'b', actor: 'u' })
     await service.moveTicket({ ticketId, to: 'c', actor: 'u', verdict: 'pass' })
     await service.moveTicket({ ticketId, to: 'd', actor: 'u', verdict: 'pass' })
-    await expect(service.editWorkflow('t-edit', [{ op: 'remove_step', step_id: 'd' }])).rejects.toMatchObject({ code: 'step_in_use', status: 409 })
-    const { state } = await service.read()
-    expect(state.workflows[0]?.steps.some((s) => s.id === 'd')).toBe(true)
-    expect(state.tickets[0]?.needsMapping).not.toBe(true)
-
-    const r = await service.editWorkflow('t-edit', [{ op: 'remove_step', step_id: 'd' }], { force: true })
-    expect(r.needsMapping).toEqual([ticketId])
+    const r = await service.editWorkflow('t-edit', [{ op: 'remove_step', step_id: 'd' }])
+    expect(r.needsMapping).toEqual([])
     const after = await service.read()
-    expect(after.state.tickets[0]?.needsMapping).toBe(true)
-    expect(after.state.activities.at(-1)?.text).toMatch(/待映射|等待映射/)
+    expect(after.state.workflows[0]?.steps.some((s) => s.id === 'd')).toBe(false)
+    const ticket = after.state.tickets[0]!
+    expect(ticket.status).toBe('c')
+    expect(ticket.needsMapping).toBe(false)
+    expect(ticket.workflowSteps.some((s) => s.id === 'd')).toBe(false)
+    expect(after.state.activities.some((a) => a.ticketId === ticketId && a.text.includes('自动映射'))).toBe(true)
   })
 
-  it('remap：采用新模板快照、清标记、version+1、记活动', async () => {
+  it('#161 remap：把旧数据 / 同步留下的待映射票手动映射到新模板节点（新快照、清标记、version+1、记活动）', async () => {
     await service.moveTicket({ ticketId, to: 'b', actor: 'u' })
     await service.moveTicket({ ticketId, to: 'c', actor: 'u', verdict: 'pass' })
     await service.moveTicket({ ticketId, to: 'd', actor: 'u', verdict: 'pass' })
-    await service.editWorkflow('t-edit', [{ op: 'remove_step', step_id: 'd' }], { force: true })
+    // 运行中删除普通节点会自动映射；这里模拟旧数据 / 同步留下的待映射状态（票仍停在已删除节点 d）。
+    await service.editWorkflow('t-edit', [{ op: 'remove_step', step_id: 'd' }])
+    await (service as unknown as { store: { update: (fn: (state: { tickets: Array<Record<string, unknown>> }) => void) => Promise<unknown> } }).store.update((state) => {
+      const t = state.tickets[0]!
+      t.status = 'd'
+      t.needsMapping = true
+    })
     const before = (await service.read()).state.tickets[0]!
     expect(before.status).toBe('d')
     const mapped = await service.remapTicket(ticketId, 'c')
@@ -322,28 +327,34 @@ describe('工具层', () => {
     }
   }
 
-  it('get_workflow 列表与详情；edit_workflow 会话调用一律 host_confirmation_required（面板 workflow.edit 宿主命令走 service）', async () => {
+  it('#161 get_workflow 列表与详情按调用会话作用域；edit_workflow 会话直写本工作区模板（不再 host_confirmation_required）并留 actorSessionId', async () => {
     const tools = new FakeTools()
-    // #142：流程模板编辑属于项目配置，只走面板确认后的宿主命令；main-1 仍需是项目某张票的 owner 才能经宿主命令编辑。
-    await seedOwnerTicket(service, (await service.read()).state.projects[0]!.id, 'main-1')
+    const project = (await service.read()).state.projects[0]!
+    // main-1 拥有该项目一张票 → 关联本项目作用域（project:<projectId>）。
+    await seedOwnerTicket(service, project.id, 'main-1')
+    // 本工作区（本项目兜底作用域）里的一套模板：会话工具可读写。
+    await service.importWorkflow({ ...flow, templateId: 't-edit-owned', name: '工具流程' }, { workspaceId: `project:${project.id}` })
     registerAlflowTools(tools, service, new Set(['main-1']))
     expect(tools.guardFn!({ name: 'alflow_get_workflow' })).toBeUndefined()
     expect(tools.guardFn!({ name: 'alflow_edit_workflow', agent: { sessionId: 'x' } })).toBeUndefined()
     const exec = { agent: { sessionId: 'main-1' }, signal: new AbortController().signal }
     const list = await tools.registered.get('alflow_get_workflow')!.execute({}, exec)
     expect(list.ok).toBe(true)
-    expect(list.workflows[0]).toMatchObject({ templateId: 't-edit', revision: 1 })
-    const one = await tools.registered.get('alflow_get_workflow')!.execute({ workflowId: 't-edit' }, exec)
+    expect(list.workflows.find((w: { templateId: string }) => w.templateId === 't-edit-owned')).toMatchObject({ templateId: 't-edit-owned', revision: 1 })
+    const one = await tools.registered.get('alflow_get_workflow')!.execute({ workflowId: 't-edit-owned' }, exec)
     expect(one.workflow.steps).toHaveLength(4)
+    // 会话直写本工作区模板：成功、revision+1，审计带 actorSessionId（不再用户面板确认）。
     const toolEdit = await tools.registered.get('alflow_edit_workflow')!.execute(
-      { workflowId: 't-edit', operations: [{ op: 'rename_workflow', name: '工具改的' }] },
+      { workflowId: 't-edit-owned', operations: [{ op: 'rename_workflow', name: '工具改的' }] },
       exec,
     )
-    expect(toolEdit).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
-    // 宿主命令（面板 workflow.edit）直接调 service：编辑生效并记来源。
-    const edited = await service.editWorkflow('t-edit', [{ op: 'rename_workflow', name: '工具改的' }], { actorSessionId: 'main-1' })
-    expect(edited.workflow.name).toBe('工具改的')
-    const empty = await tools.registered.get('alflow_edit_workflow')!.execute({ workflowId: 't-edit', operations: [] }, exec)
-    expect(empty).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    expect(toolEdit).toMatchObject({ ok: true })
+    const after = (await service.read()).state
+    expect(after.workflows.find((w) => w.templateId === 't-edit-owned')!.name).toBe('工具改的')
+    const audit = after.activities.find((a) => a.type === 'workflow' && a.text.includes('编辑流程模板「工具改的」'))
+    expect(audit?.actorSessionId).toBe('main-1')
+    // 空操作是参数错误（不是 host_confirmation_required）。
+    const empty = await tools.registered.get('alflow_edit_workflow')!.execute({ workflowId: 't-edit-owned', operations: [] }, exec)
+    expect(empty).toMatchObject({ ok: false, error: { code: 'empty_operations' } })
   })
 })

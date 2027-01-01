@@ -3,7 +3,7 @@
 // 锁文件记录 owner/pid，pid 不活就视为陈旧锁可接管。
 
 import { execFile } from 'node:child_process'
-import { chmod, cp, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -56,6 +56,25 @@ export interface EnsureResult extends WorktreeRef {
 }
 
 const LOCK_FILE = '.alflow-lock'
+
+/**
+ * #59 审查 r2（B3）：同一个进程里的 prepare / 复用也属于「正在使用这个 worktree」，
+ * 不能因为 pid === process.pid 就当没锁。这里登记进程内正在使用的 worktree 路径（canonical）。
+ */
+const activeWorktrees = new Map<string, number>()
+/**
+ * 宿主 prepare 时写进 worktree 的锁 pid 就是自己；只有「刚写入」的锁才代表还在使用。
+ * 陈旧的同进程锁（正常终态票）不能永远挡住 GC，否则删过一次之后再也清不掉。
+ */
+const LOCK_FRESH_MS = 10 * 60_000
+
+async function worktreeCanonicalKey(path: string): Promise<string> {
+  try {
+    return await realpath(path)
+  } catch {
+    return resolve(path)
+  }
+}
 
 async function git(cwd: string, args: string[], timeoutMs?: number): Promise<string> {
   try {
@@ -324,6 +343,26 @@ export async function moveWorktree(
  * 锁：同票复用不受锁影响；不同 owner 且 pid 存活时拒绝（同票串行，跨票并行）。
  */
 export async function ensureWorktree(opts: EnsureOptions): Promise<EnsureResult> {
+  const taken: string[] = []
+  const mark = async (path: string): Promise<void> => {
+    const key = await worktreeCanonicalKey(path)
+    if (taken.includes(key)) return
+    taken.push(key)
+    activeWorktrees.set(key, (activeWorktrees.get(key) ?? 0) + 1)
+  }
+  await mark(opts.path ?? join(opts.worktreesRoot, opts.projectId, `t-${opts.ticketNumber}`))
+  try {
+    return await ensureWorktreeInner(opts, mark)
+  } finally {
+    for (const key of taken) {
+      const next = (activeWorktrees.get(key) ?? 1) - 1
+      if (next <= 0) activeWorktrees.delete(key)
+      else activeWorktrees.set(key, next)
+    }
+  }
+}
+
+async function ensureWorktreeInner(opts: EnsureOptions, markActive: (path: string) => Promise<void>): Promise<EnsureResult> {
   const { repoPath, projectId, ticketNumber } = opts
   const branch = `alflow/t-${ticketNumber}`
   const path = opts.path ? resolve(opts.path) : join(opts.worktreesRoot, projectId, `t-${ticketNumber}`)
@@ -392,6 +431,7 @@ export async function ensureWorktree(opts: EnsureOptions): Promise<EnsureResult>
         )
       }
     }
+    await markActive(existingByBranch)
     await writeFile(join(existingByBranch, LOCK_FILE), JSON.stringify({ owner: `t-${ticketNumber}`, pid: process.pid, at: Date.now() }))
     await configureRepositoryPolicy(existingByBranch, opts.repositoryMode ?? 'local')
     return { path: existingByBranch, branch, base, reused: true }
@@ -460,19 +500,107 @@ export async function pruneWorktree(repoPath: string, branch: string): Promise<v
   await git(repoPath, ['branch', '-D', branch])
 }
 
-/** 清理前检查：目录不存在 → missing；`git status --porcelain` 有输出 → dirty（含未跟踪文件；被 exclude 的锁文件不算）。 */
-export async function worktreeStatus(path: string): Promise<{ missing: boolean; dirty: boolean }> {
+/**
+ * #59：只删除 worktree 目录，**不动分支**（不执行 git branch -D）。
+ * 缺省不带 --force：git 自身会拒绝删除含已修改 / 未跟踪文件的工作区，是 worktreeStatus 之外的第二道防线。
+ * 只有调用方明确 force（main 已让用户确认放弃未提交改动）时才传 force=true。
+ */
+export async function removeWorktreeDir(repoPath: string, path: string, options: { force?: boolean } = {}): Promise<void> {
+  await git(repoPath, ['worktree', 'remove', ...(options.force ? ['--force'] : []), path])
+}
+
+/** #59：只 prune 悬空 worktree 登记（目录已被手工删 / 已经不存在的场景），不删任何分支。 */
+export async function pruneWorktreeRegistrations(repoPath: string): Promise<void> {
+  await git(repoPath, ['worktree', 'prune'])
+}
+
+/**
+ * #59：worktree 是否正被占用（GC 保护态）。
+ * - 本进程正在 prepare / 复用它 → 占用（activeWorktrees 登记，与 pid 无关）；
+ * - 其它进程写的锁：pid 活着 → 占用；
+ * - 同进程写的锁：宿主 prepare 时写的就是自己的 pid，只有「刚写入」的锁才代表仍在使用；
+ *   陈旧的同进程锁（终态票）不能永远挡住 GC。
+ * 读不到锁 / JSON 不合法 → 不算被占用。
+ */
+export async function worktreeLockHeld(
+  path: string,
+  options: { now?: number; freshMs?: number } = {},
+): Promise<boolean> {
+  if (activeWorktrees.has(await worktreeCanonicalKey(path))) return true
+  try {
+    const raw = await readFile(join(path, LOCK_FILE), 'utf8')
+    const lock = JSON.parse(raw) as { pid?: unknown; at?: unknown }
+    const pid = lock?.pid
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false
+    if (pid !== process.pid) return pidAlive(pid)
+    const now = options.now ?? Date.now()
+    const freshMs = options.freshMs ?? LOCK_FRESH_MS
+    let at = typeof lock.at === 'number' && Number.isFinite(lock.at) ? lock.at : undefined
+    if (at === undefined) at = (await stat(join(path, LOCK_FILE))).mtimeMs
+    return at <= now && now - at < freshMs
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 清理前检查：目录不存在 → missing；`git status --porcelain` 有输出 → dirty（含未跟踪文件；被 exclude 的锁文件不算）。
+ * #59 审查 r2（B1）：「被忽略文件」也算需要保留的内容（.env / node_modules / 构建产物 / 本地笔记）。
+ * `ignored` 是未提交改动之外的被忽略文件数（不含 .alflow-lock / .alflow-policy.json / .alflow-hooks，
+ * 也不含 ignorePaths 传入的路径——例如嵌在主 worktree 里的关联仓 worktree，由它自己的记录单独评估）。
+ */
+export async function worktreeStatus(
+  path: string,
+  options: { ignorePaths?: string[] } = {},
+): Promise<{ missing: boolean; dirty: boolean; ignored: number }> {
   try {
     await realpath(path)
   } catch {
-    return { missing: true, dirty: false }
+    return { missing: true, dirty: false, ignored: 0 }
   }
   try {
-    const { stdout } = await run('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd: path, maxBuffer: 8 * 1024 * 1024 })
-    return { missing: false, dirty: stdout.trim().length > 0 }
+    const { stdout } = await run(
+      'git',
+      ['status', '--porcelain', '--untracked-files=normal', '--ignored=matching'],
+      { cwd: path, maxBuffer: 8 * 1024 * 1024 },
+    )
+    const excluded = new Set<string>()
+    for (const p of options.ignorePaths ?? []) {
+      const rel = relative(path, p).replace(/\\/g, '/').replace(/\/+$/, '')
+      if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) excluded.add(rel)
+    }
+    let dirty = false
+    let ignored = 0
+    for (const rawLine of String(stdout).split('\n')) {
+      const line = rawLine.trimEnd()
+      if (!line) continue
+      if (!line.startsWith('!! ')) {
+        dirty = true
+        continue
+      }
+      const rel = line.slice(3).replace(/^"|"$/g, '').replace(/\/+$/, '')
+      const top = rel.split('/')[0]
+      if (top === LOCK_FILE || top === '.alflow-policy.json' || top === '.alflow-hooks') continue
+      if ([...excluded].some((x) => rel === x || rel.startsWith(`${x}/`))) continue
+      ignored += 1
+    }
+    return { missing: false, dirty, ignored }
   } catch {
     // 目录在但已不是 worktree（.git 文件损坏 / 被手工删掉）：按 missing 处理，允许清掉记录。
-    return { missing: true, dirty: false }
+    return { missing: true, dirty: false, ignored: 0 }
+  }
+}
+
+/**
+ * #59 审查 r2（S8）：worktree 是否处于 detached HEAD（分支提交不在 refs/heads 上）。
+ * 删除这种 worktree 会让只被它引用的提交不可达，GC 前必须跳过。git 其它错误按「不阻塞」处理。
+ */
+export async function worktreeHeadDetached(path: string): Promise<boolean> {
+  try {
+    const { stdout } = await run('git', ['symbolic-ref', '--quiet', 'HEAD'], { cwd: path })
+    return String(stdout).trim().length === 0
+  } catch (error) {
+    return (error as { code?: unknown }).code === 1
   }
 }
 
@@ -498,9 +626,38 @@ export async function worktreeDirtyPaths(path: string, limit = 5): Promise<{ mis
   }
 }
 
-/** 磁盘水位：返回 worktreesRoot 下各项目目录占用（字节）。只统计普通文件，不跟随 symlink 目录；深度上限 12。 */
+/**
+ * #59：一个目录的磁盘占用（字节）。只统计普通文件、不跟随 symlink 目录；深度上限 12。
+ * 目录不存在 / 读不到 → 0（调用方按目录已丢失处理）。
+ */
+export async function dirDiskUsage(dir: string): Promise<number> {
+  let total = 0
+  const walk = async (current: string, depth: number): Promise<void> => {
+    if (depth > 12) return
+    let entries: import('node:fs').Dirent[] = []
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) await walk(full, depth + 1)
+      else if (entry.isFile()) {
+        try {
+          total += (await stat(full)).size
+        } catch {
+          /* 文件消失忽略 */
+        }
+      }
+    }
+  }
+  await walk(dir, 0)
+  return total
+}
+
+/** 磁盘水位（旧口径，保留导出）：返回 worktreesRoot 下各一级目录占用（字节）。 */
 export async function worktreeDiskUsage(worktreesRoot: string): Promise<Record<string, number>> {
-  const { readdir, stat } = await import('node:fs/promises')
   const out: Record<string, number> = {}
   let projects: string[] = []
   try {
@@ -508,30 +665,6 @@ export async function worktreeDiskUsage(worktreesRoot: string): Promise<Record<s
   } catch {
     return out
   }
-  for (const project of projects) {
-    let total = 0
-    const walk = async (dir: string, depth: number): Promise<void> => {
-      if (depth > 12) return
-      let entries: import('node:fs').Dirent[] = []
-      try {
-        entries = await readdir(dir, { withFileTypes: true })
-      } catch {
-        return
-      }
-      for (const entry of entries) {
-        const full = join(dir, entry.name)
-        if (entry.isDirectory()) await walk(full, depth + 1)
-        else {
-          try {
-            total += (await stat(full)).size
-          } catch {
-            /* 文件消失忽略 */
-          }
-        }
-      }
-    }
-    await walk(join(worktreesRoot, project), 0)
-    out[project] = total
-  }
+  for (const project of projects) out[project] = await dirDiskUsage(join(worktreesRoot, project))
   return out
 }

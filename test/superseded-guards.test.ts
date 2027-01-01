@@ -60,7 +60,7 @@ describe('#102 审查 B2 · superseded 轮次不放开关键节点门禁', () =>
     await service.dispatch({ ticketId: t.id, nodeId: 'crit', orchestratorSessionId: 'main-1' })
     await service.bindNodeChild(t.id, 'crit', 'child-crit')
     await service.moveTicket({
-      ticketId: t.id, to: 'blocked', actor: 'main', reason: '先阻塞',
+      ticketId: t.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main', reason: '先阻塞',
       mainOverrideReason: '先阻塞，待环境就绪后重新派发',
     })
     const superseded = (await getTicket(t.id)).nodeSessions!.crit!
@@ -86,7 +86,7 @@ describe('#102 审查 B2 · superseded 轮次不放开关键节点门禁', () =>
     await service.dispatch({ ticketId: t.id, nodeId: 'deploy', orchestratorSessionId: 'main-1' })
     await service.bindNodeChild(t.id, 'deploy', 'child-deploy')
     await service.moveTicket({
-      ticketId: t.id, to: 'blocked', actor: 'main', reason: '等环境',
+      ticketId: t.id, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main', reason: '等环境',
       mainOverrideReason: '先阻塞等环境就绪',
     })
     const superseded = (await getTicket(t.id)).nodeSessions!.deploy!

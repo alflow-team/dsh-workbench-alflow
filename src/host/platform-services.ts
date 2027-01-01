@@ -117,6 +117,11 @@ export interface AgentsLike {
   list?(): AgentLike[]
   /** DSH AsyncLocalStorage 发起方 Agent：PTC（run_code）嵌套工具调用时 exec.agent 为空，靠它拿真实调用方会话 id。 */
   currentInitiator?(): AgentLike | undefined
+  /**
+   * #162：DSH 0.4 的 turn 边界（与 session-controller 的 isBlank 同口径：openTurnStartSeq === null && lastTurn === 0）。
+   * 旧宿主没有这个方法；调用方回退 `session.seq === 0`。
+   */
+  turnBoundaryOf?(session: unknown): { openTurnStartSeq?: number | null; lastTurn?: number | null } | undefined
 }
 
 /**
@@ -267,6 +272,29 @@ export interface AgentDefaultModelLike {
   currentSelection?(): { provider: string; model: string; reasoningEffort?: string } | undefined
 }
 
+/** #66：DSH 0.3+ 新建顶层会话的请求（`SessionCreateRequest` 的最小子集）。 */
+export interface SessionCreateRequestLike {
+  /** 工作区 id；与 cwd 互斥（平台规则）。 */
+  workspaceId?: string
+  /** 没工作区时用目录；优先 ticket.worktree.path，其次 project.repoPath。 */
+  cwd?: string
+  /** 平台语义是「复用这个空白会话」——本票永远不传（不能劫持用户空白草稿会话）。 */
+  sessionId?: string
+  agentPreset?: string
+}
+
+export interface SessionCreateValueLike {
+  sessionId: string
+  agentPreset?: string
+}
+
+/** #66：可恢复判定 / 排除子代理用到的会话摘要字段。 */
+export interface SessionSummaryLike {
+  sessionId: string
+  origin?: string
+  parentSessionId?: string
+}
+
 /** ctx.sessionController：普通会话（含冷恢复）的正式投递通道；子代理会话会被它拒绝。 */
 export interface SessionControllerLike {
   /**
@@ -302,6 +330,19 @@ export interface SessionControllerLike {
   agents?: { disposeOwned?(sessionId: string): Promise<boolean> }
   /** 会话创建 / 创建后设置侧栏显示标题。 */
   rename?(request: { sessionId: string; title: string }): Promise<unknown>
+  /**
+   * #66：DSH 0.3+ 新建一个普通（顶层）会话；旧宿主没有这个方法 → session_create_unavailable。
+   * 永远不要传 sessionId（平台会复用该空白会话）。
+   */
+  create?(request: SessionCreateRequestLike): Promise<SessionCreateValueLike>
+  /**
+   * #66：可选会话摘要列表（DSH `SessionController.list` 返回 `{ items: SessionSummary[] }`）。
+   * 用于排除 origin=subagent / 带 parentSessionId 的子代理会话；拿不到就只靠票面 nodeSessions 排除。
+   */
+  list?(
+    request?: unknown,
+    signal?: AbortSignal,
+  ): Promise<readonly SessionSummaryLike[] | { items?: readonly SessionSummaryLike[] }>
 }
 
 export interface CommandResultLike {

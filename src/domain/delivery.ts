@@ -1,6 +1,7 @@
 // 交付配置（项目类型 / 部署目标 / 构建信息）的解析、收敛与校验。
 // 只处理非敏感配置：secret 只允许写引用名，值永远不进入这份配置。
 import type { DeliverableKind, DeliveryTarget, ProjectDeliveryConfig, ProjectType } from './types'
+import { isReleaseFeedUrlAllowed } from './release-feed-url'
 
 const PROJECT_TYPES: readonly ProjectType[] = ['web', 'app', 'backend', 'library', 'other']
 const DELIVERABLE_KINDS: readonly DeliverableKind[] = ['web', 'android', 'ios', 'backend', 'library', 'other']
@@ -44,6 +45,59 @@ function parseBuild(raw: unknown, label: string, errors: string[]): ProjectDeliv
     ...(manifestPath ? { manifestPath } : {}),
     ...(Object.keys(env).length ? { env } : {}),
   }
+}
+
+const RELEASE_CHECK_KEYS = new Set(['repositoryId', 'versionPath', 'updateFeedUrl'])
+
+/**
+ * #158：建发版票版本硬检查的来源配置。B1：必须在这里解析并放进返回的 config——setProjectDelivery
+ * 用 parse 结果整体替换 project.delivery，漏掉这个分支就等于这个字段永远存不进去。
+ * 只接受对象；三个字段都非空、限长；repositoryId 由 create_ticket 解析不到时 fail-closed；
+ * versionPath 必须是仓库内相对路径；updateFeedUrl 只接受 https: / data:application/json（L2）。
+ */
+function parseReleaseCheck(raw: unknown, errors: string[]): ProjectDeliveryConfig['releaseCheck'] {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    errors.push('releaseCheck 必须是一个对象。')
+    return undefined
+  }
+  const rc = raw as Record<string, unknown>
+  for (const key of Object.keys(rc)) {
+    if (!RELEASE_CHECK_KEYS.has(key)) errors.push(`releaseCheck 含未知字段：${key}（只接受 repositoryId / versionPath / updateFeedUrl）。`)
+  }
+  const parsed: NonNullable<ProjectDeliveryConfig['releaseCheck']> = {}
+  const text = (value: unknown, max: number, label: string): string | undefined => {
+    if (typeof value !== 'string' || !value.trim()) {
+      errors.push(`releaseCheck.${label} 必须是非空字符串。`)
+      return undefined
+    }
+    const trimmed = value.trim()
+    if (trimmed.length > max) {
+      errors.push(`releaseCheck.${label} 过长（≤${max} 字符）。`)
+      return undefined
+    }
+    return trimmed
+  }
+  if (rc.repositoryId !== undefined) {
+    const repositoryId = text(rc.repositoryId, 128, 'repositoryId')
+    if (repositoryId) parsed.repositoryId = repositoryId
+  }
+  if (rc.versionPath !== undefined) {
+    const versionPath = text(rc.versionPath, 500, 'versionPath')
+    if (versionPath) {
+      if (versionPath.startsWith('/') || versionPath.startsWith('\\') || /[\u0000-\u001f\u007f]/.test(versionPath) || versionPath.split(/[\\/]/).includes('..')) {
+        errors.push('releaseCheck.versionPath 必须是仓库内的相对路径（不能以 / 开头、不能含 .. 或控制字符）。')
+      } else parsed.versionPath = versionPath
+    }
+  }
+  if (rc.updateFeedUrl !== undefined) {
+    const updateFeedUrl = text(rc.updateFeedUrl, 500, 'updateFeedUrl')
+    if (updateFeedUrl) {
+      if (!isReleaseFeedUrlAllowed(updateFeedUrl)) errors.push('releaseCheck.updateFeedUrl 只接受 https:// 地址（测试 / 离线可用 data:application/json）。')
+      else parsed.updateFeedUrl = updateFeedUrl
+    }
+  }
+  return Object.keys(parsed).length ? parsed : undefined
 }
 
 /** 旧配置只有 projectType 时，映射成一个交付物；app 先按 android 处理，用户可再补 ios。 */
@@ -191,6 +245,8 @@ export function parseProjectDelivery(raw: unknown): ParsedProjectDelivery {
     }
   }
 
+  const releaseCheck = parseReleaseCheck(o.releaseCheck, errors)
+
   if (errors.length) return { errors }
   return {
     config: {
@@ -199,6 +255,7 @@ export function parseProjectDelivery(raw: unknown): ParsedProjectDelivery {
       targets: targets ?? [],
       ...(build ? { build } : {}),
       ...(buildProfiles && Object.keys(buildProfiles).length ? { buildProfiles } : {}),
+      ...(releaseCheck ? { releaseCheck } : {}),
     },
     errors,
   }

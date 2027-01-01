@@ -17,6 +17,11 @@ export interface TransitionRequest {
   actor: string
   reason?: string
   /**
+   * #53：宿主自动流转的语义幂等键（仅 actor=host 带）。
+   * 同键已结算过 → 不再写第二条 transition 活动 / 不重复建工作项；状态被同步回退回 from 时修回 to。
+   */
+  transitionKey?: string
+  /**
    * 迁 done 时可带的完成方式（done 细分）。必须是本票流程声明的方式；
    * 没声明完成方式的流程不接受；声明 requiresVersion 的方式必须带 version。
    */
@@ -68,7 +73,9 @@ export interface TransitionRequest {
    * #30 宿主自动流转（子任务收口 / 父任务自动推进）显式放行的门禁。只对 actor=host 生效，
    * 放行事实（host:<code>）写进活动；不是 main 的 overrideReason，也不是给人手工跳步用的。
    */
-  hostPolicy?: { kind: 'subtask-close' | 'parent-advance'; bypass: string[] }
+  hostPolicy?: { kind: 'subtask-close' | 'parent-advance' | 'env-circuit-break' | 'blocked-recovery'; bypass: string[] }
+  /** #155：迁 blocked 时必须带的四要素报告（where / tried / why / whatYouMustDo）；缺字段 422。 */
+  blockedReport?: unknown
 }
 
 export type TransitionError =
@@ -256,7 +263,10 @@ export function applyTransition(ticket: Ticket, request: TransitionRequest, now:
     if (skipped.length) next.skippedSteps = [...(ticket.skippedSteps ?? []), ...skipped]
   }
   if (request.to === 'blocked') next.blockedFrom = ticket.status
-  if (ticket.status === 'blocked' && request.to !== 'blocked') delete next.blockedFrom
+  if (ticket.status === 'blocked' && request.to !== 'blocked') {
+    delete next.blockedFrom
+    delete next.blockedBy
+  }
   const role = resolveAssignee(ticket, request.to)
   if (role) next.assigneeRole = role
   else delete next.assigneeRole

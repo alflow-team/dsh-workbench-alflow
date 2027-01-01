@@ -49,9 +49,19 @@ describe('自动化：读取宿主定时任务', () => {
       status: 'active',
       bound: true,
       workflowId: 't-b',
+      // #163：每条带自动化会话登记状态（绑定但未登记会话 → pending）。
+      sessionRegistered: false,
+      sessionPending: true,
       lastDeliveredAt: '2026-12-20T02:00:00.000Z',
     })
-    expect(result.automations[1]).toEqual({ id: 's2', title: 's2', status: 'paused', bound: false })
+    expect(result.automations[1]).toEqual({
+      id: 's2',
+      title: 's2',
+      status: 'paused',
+      bound: false,
+      sessionRegistered: false,
+      sessionPending: false,
+    })
     expect('prompt' in result.automations[0]!).toBe(false)
     expect('prompt' in result.automations[1]!).toBe(false)
     expect('promptPreview' in result.automations[1]!).toBe(false)

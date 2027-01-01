@@ -307,7 +307,7 @@ describe('新建模板弹窗 / 导入弹窗勾选（静态渲染）', () => {
 
 
 describe('项目设置「项目流程」区（#24 FR-14）', () => {
-  it('AC-52：列出全部模板（名称 / id / 节点数 / 内置标记）、默认行禁用、给出设为默认与在途票提示', () => {
+  it('AC-52：列出全部模板（名称 / id / 节点数）、默认行禁用、给出设为默认与在途票提示（#161 去掉内置标记）', () => {
     const tickets = [
       { id: 't1', workflowId: 'req-flow', archived: false, status: 'dev' },
       { id: 't2', workflowId: 'req-flow', archived: false, status: 'done' },
@@ -326,7 +326,8 @@ describe('项目设置「项目流程」区（#24 FR-14）', () => {
     expect(html).toContain('需求交付流程')
     expect(html).toContain('req-flow')
     expect(html).toContain('2 节点')
-    expect(html).toContain('内置')
+    // #161：默认零模板、无内置 seed / 内置保护语义；面板不再显示「内置」。
+    expect(html).not.toContain('内置')
     expect(html).toContain('（默认）')
     expect(html).toContain('设为默认')
     // 默认流程行勾选且禁用（默认流程始终在允许集合里）
@@ -345,6 +346,7 @@ describe('项目设置「项目流程」区（#24 FR-14）', () => {
       onNotice: () => undefined,
       onError: () => undefined,
     }))
-    expect(html).toContain('还没有模板')
+    expect(html).toContain('这个工作区还没有可用模板')
+    expect(html).toContain('让 AI 帮我设计')
   })
 })

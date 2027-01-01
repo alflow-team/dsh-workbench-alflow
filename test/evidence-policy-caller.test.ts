@@ -60,19 +60,32 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-describe('#142 set_project_evidence_policy：会话工具层一律 host_confirmation_required（面板 project.setEvidencePolicy 宿主命令执行）', () => {
-  it('任何会话（别的项目 owner / 本票 owner / 解析不出）调用都返回 host_confirmation_required，且目标项目策略与活动零变化', async () => {
+describe('#161 set_project_evidence_policy：本工作区项目会话直写并留 actorSessionId（不再 host_confirmation_required）；跨项目 / 未识别拒绝', () => {
+  it('#161 本工作区项目会话直写生效并记 actorSessionId；别的项目 owner / 无关 / 未识别拒绝且零变化', async () => {
     const ticketP = await service.createTicket({ creatorSessionId: 'main-p', projectId: projectP, title: 'P 的票' })
     await service.bindSession(ticketP.id, 'bound-p', { hostAuthorized: true })
-    await service.createTicket({ creatorSessionId: 'main-q', projectId: projectQ, title: 'Q 的票' })
+    const ticketQ = await service.createTicket({ creatorSessionId: 'main-q', projectId: projectQ, title: 'Q 的票' })
+    await service.bindSession(ticketQ.id, 'bound-q', { hostAuthorized: true })
     const before = await service.read()
-    for (const caller of ['main-p', 'bound-p', 'main-q', 'stranger', undefined]) {
-      const denied = await policyTool().execute({ projectId: projectQ, alternativeEvidence: 'accept' }, exec(caller))
-      expect(denied, String(caller)).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    // 别的项目会话（main-q / bound-q）、无关会话、未识别会话：拒绝且策略与活动零变化。
+    for (const caller of ['main-q', 'bound-q', 'stranger', undefined]) {
+      const denied = await policyTool().execute({ projectId: projectP, alternativeEvidence: 'accept' }, exec(caller))
+      expect(denied, String(caller)).toMatchObject({ ok: false })
+      expect(denied.error.code, String(caller)).toBe(
+        caller === undefined ? 'workflow_caller_unidentified' : 'workflow_caller_project_mismatch',
+      )
     }
     const after = await service.read()
-    expect(after.state.projects.find((entry) => entry.id === projectQ)?.evidencePolicy).toBeUndefined()
+    expect(after.state.projects.find((entry) => entry.id === projectP)?.evidencePolicy).toBeUndefined()
     expect(after.state.activities.length).toBe(before.state.activities.length)
+
+    // 本工作区项目会话（bound-p 拥有 P 票）直接写：生效并留 actorSessionId。
+    const allowed = await policyTool().execute({ projectId: projectP, alternativeEvidence: 'accept' }, exec('bound-p'))
+    expect(allowed).toMatchObject({ ok: true })
+    const final = await service.read()
+    expect(final.state.projects.find((entry) => entry.id === projectP)?.evidencePolicy).toEqual({ alternativeEvidence: 'accept' })
+    const activity = final.state.activities.find((entry) => entry.projectId === projectP && entry.text.includes('替代证据策略'))
+    expect(activity?.actorSessionId).toBe('bound-p')
   })
 
   it('宿主命令路径（service.setProjectEvidencePolicy，无会话）：策略生效并写项目活动', async () => {

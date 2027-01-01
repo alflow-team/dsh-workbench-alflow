@@ -154,7 +154,7 @@ describe('secrets 工具：#142 读按 owner、写一律宿主确认', () => {
     expect(await sideEffects(projectP)).toEqual(before)
   })
 
-  it('写工具（set / delete / export / import）任何会话一律 host_confirmation_required 且零副作用', async () => {
+  it('#161 写工具会话直写本工作区：本项目会话成功并留 actorSessionId、明文不回显；跨项目 / 身份不明被拒且零副作用', async () => {
     const fileP = (await service.exportSecrets(projectP, PASSPHRASE)).file
     const before = await sideEffects(projectP)
     const writes = [
@@ -163,14 +163,45 @@ describe('secrets 工具：#142 读按 owner、写一律宿主确认', () => {
       { name: 'alflow_export_secrets', args: { projectId: projectP, passphrase: PASSPHRASE } },
       { name: 'alflow_import_secrets', args: { file: fileP, passphrase: PASSPHRASE } },
     ]
-    for (const caller of ['main-p', 'bound-p', 'main-q', 'stranger', undefined]) {
+    // 跨项目 / 未识别：拒绝且零副作用；不再 host_confirmation_required。
+    for (const caller of ['main-q', 'bound-q', 'stranger', undefined]) {
       for (const call of writes) {
         const r = await tool(call.name).execute(call.args, exec(caller))
-        expect(r, `${call.name} by ${String(caller)}`).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+        expect(r, `${call.name} by ${String(caller)}`).toMatchObject({ ok: false })
+        expect(r.error.code, `${call.name} by ${String(caller)}`).toBe(caller === undefined ? 'secret_caller_unidentified' : 'secret_caller_project_mismatch')
         expect(JSON.stringify(r)).not.toContain(VALUE_P)
       }
     }
     expect(await sideEffects(projectP)).toEqual(before)
+
+    // 本项目会话（main-p）直写 set：成功、值不回显、审计带 actorSessionId。
+    const set = await tool('alflow_set_env_secret').execute(
+      { projectId: projectP, key: 'NEW_TOKEN', value: 'fake-workspace-value-000' },
+      exec('bound-p'),
+    )
+    expect(set).toMatchObject({ ok: true })
+    expect(JSON.stringify(set)).not.toContain('fake-workspace-value-000')
+    const afterSet = (await service.read()).state
+    expect(afterSet.activities.some((a) => (
+      a.type === 'secret' && a.projectId === projectP && a.actorSessionId === 'bound-p' && a.text.includes('NEW_TOKEN')
+    ))).toBe(true)
+    expect(JSON.stringify(afterSet)).not.toContain('fake-workspace-value-000')
+
+    // 绑定同项目票的编排会话（bound-p）可直接删除并留痕。
+    const del = await tool('alflow_delete_env_secret').execute({ projectId: projectP, key: 'NEW_TOKEN' }, exec('bound-p'))
+    expect(del).toMatchObject({ ok: true })
+    expect(del.keys).not.toContain('NEW_TOKEN')
+
+    // 导出 / 导入：本项目会话直写；passphrase / 明文不泄露。
+    const exported = await tool('alflow_export_secrets').execute({ projectId: projectP, passphrase: PASSPHRASE }, exec('bound-p'))
+    expect(exported).toMatchObject({ ok: true })
+    expect(JSON.stringify(exported)).not.toContain(PASSPHRASE)
+    const imported = await tool('alflow_import_secrets').execute({ file: exported.file, passphrase: PASSPHRASE }, exec('bound-p'))
+    expect(imported).toMatchObject({ ok: true })
+    expect(JSON.stringify(imported)).not.toContain(VALUE_P)
+    const audit = (await service.read()).state.activities.filter((a) => a.type === 'secret' && a.projectId === projectP)
+    expect(audit.some((a) => a.actorSessionId === 'bound-p')).toBe(true)
+    expect(audit.every((a) => a.actorSessionId !== 'main-q' && a.actorSessionId !== 'stranger')).toBe(true)
   })
 
   it('宿主命令路径（service，面板 secrets.* / 面板确认）保持写入 / 0600 导出 / 删除 / 导入恢复，且不泄露明文', async () => {
@@ -225,16 +256,19 @@ describe('secrets 工具：#142 读按 owner、写一律宿主确认', () => {
     expect(child).toMatchObject({ ok: false, error: { code: 'secret_caller_project_mismatch' } })
   })
 
-  it('工具口径：list 写明 owner 归属与错误码；四个写工具在 HOST_CONFIRM_ONLY_TOOLS（会话调用 host_confirmation_required）', async () => {
+  it('#161 工具口径：read 写明归属与错误码；secrets 四写工具已移出 HOST_CONFIRM_ONLY_TOOLS（本工作区直写并留痕）', async () => {
     const { HOST_CONFIRM_ONLY_TOOLS } = await import('../src/tools')
     const listDesc = tools.registered.get('alflow_list_env_secrets')?.description ?? ''
-    expect(listDesc).toContain('该票的 owner 会话')
+    // S-3（安全审查 r1）：口径改为本工作区（工作区成员资格即 secrets 信任边界），不再写「仅票 owner」。
+    expect(listDesc).toContain('本工作区任意 AlFlow 会话')
+    expect(listDesc).toContain('同一工作区成员资格即 secrets 信任边界')
+    expect(listDesc).not.toContain('该票的 owner 会话')
     expect(listDesc).toContain('secret_caller_project_mismatch')
     expect(listDesc).toContain('secret_caller_unidentified')
     expect(listDesc).toContain('project_archived')
     for (const name of WRITE_TOOLS) {
-      expect(HOST_CONFIRM_ONLY_TOOLS.has(name), name).toBe(true)
-      expect(tools.registered.get(name)?.description ?? '', name).toContain('host_confirmation_required')
+      expect(HOST_CONFIRM_ONLY_TOOLS.has(name), name).toBe(false)
+      expect(tools.registered.get(name)?.description ?? '', name).not.toContain('host_confirmation_required')
     }
     expect(tools.registered.get('alflow_export_secrets')?.description).toContain('导出路径由服务生成')
     expect(tools.registered.get('alflow_import_secrets')?.description).toContain('本机绝对路径')

@@ -104,10 +104,9 @@ function SidebarActions({ wide, children, service, panel }: SlotProps & { servic
     if (!wsId) return setError('没有可用的工作区：先点「添加工作区」选一个项目文件夹。')
     setBusy('session')
     try {
-      const r = await startTaskSession(service, wsId, undefined, model, sessionTitle)
+      const r = await startTaskSession(service, wsId, model, sessionTitle)
       if (r.titleResult && !r.titleResult.ok) setError(`会话已创建，但标题设置失败：${r.titleResult.error ?? '未知原因'}`)
       if (r.modelResult && !r.modelResult.ok) setError(`会话已创建，但模型应用失败：${r.modelResult.error ?? '未知原因'}`)
-      if (r.seedResult && !r.seedResult.ok) setError(`会话已创建，但初始任务说明发送失败：${r.seedResult.error ?? '未知原因'}`)
     } catch (e) {
       setError(`新建会话失败：${(e as Error).message}`)
     } finally {

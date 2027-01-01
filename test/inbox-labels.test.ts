@@ -7,6 +7,8 @@ import {
   agentMessageKindLabel,
   inboxBannerDetail,
   inboxBannerHeadline,
+  inboxCountLabel,
+  inboxRecentLabel,
   inboxSourceLabel,
   inboxTypeLabel,
 } from '../client/inbox-labels'
@@ -62,6 +64,20 @@ describe('意图标签 / 来源', () => {
     expect(inboxSourceLabel('product_manager')).toBe('来自 product_manager')
     expect(inboxSourceLabel('agent')).toBe('来自 agent')
     expect(inboxSourceLabel('')).toBe('来自 agent')
+  })
+})
+
+describe('#58 合并计数徽标 / 最近时间', () => {
+  it('count ≥ 2 才显示 ×N；单条 / 缺省不渲染', () => {
+    expect(inboxCountLabel(event('env_failed', { count: 4 }))).toBe('×4')
+    expect(inboxCountLabel(event('env_failed', { count: 1 }))).toBeUndefined()
+    expect(inboxCountLabel(event('env_failed'))).toBeUndefined()
+  })
+
+  it('lastAt 比 createdAt 晚超过 60s 才显示「最近 …」', () => {
+    expect(inboxRecentLabel(event('env_failed', { createdAt: 1000, lastAt: 1000 + 60_001 }))).toMatch(/^最近 /)
+    expect(inboxRecentLabel(event('env_failed', { createdAt: 1000, lastAt: 1000 + 60_000 }))).toBeUndefined()
+    expect(inboxRecentLabel(event('env_failed', { createdAt: 1000 }))).toBeUndefined()
   })
 })
 

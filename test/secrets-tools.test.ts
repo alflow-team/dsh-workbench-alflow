@@ -65,26 +65,27 @@ afterEach(async () => {
 })
 
 describe('secrets 工具', () => {
-  it('两个工具注册在案；会话调用一律 host_confirmation_required（面板 secrets.* 命令执行）', async () => {
+  it('#161 两个写工具注册在案；会话直写本工作区项目，不再 host_confirmation_required（未识别会话仍是结构化错误）', async () => {
     for (const name of ['alflow_set_env_secret', 'alflow_delete_env_secret'] as const) {
       expect(tools.guardFn!({ name, agent: { sessionId: 'stranger' } })).toBeUndefined()
       expect(tools.guardFn!({ name, agent: { sessionId: 'main-1' } })).toBeUndefined()
-      expect(await tool(name).execute({ projectId, key: 'K', value: 'v' }, exec())).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+      // 未识别会话（无 sessionId）被拒，但错误码是身份类而非 host_confirmation_required。
+      const unidentified = await tool(name).execute({ projectId, key: 'K', value: 'v' }, { agent: undefined, signal: new AbortController().signal })
+      expect(unidentified).toMatchObject({ ok: false, error: { code: 'secret_caller_unidentified' } })
     }
     expect(ALFLOW_TOOLS).toContain('alflow_set_env_secret')
     expect(ALFLOW_TOOLS).toContain('alflow_delete_env_secret')
   })
 
-  it('会话工具层 set 一律 host_confirmation_required；宿主 secrets.set（service）只回 key、审计不记值、dispatch 的 envKeys 带上', async () => {
-    const denied = await tool('alflow_set_env_secret').execute({ projectId, key: 'API_TOKEN', value: 'super-secret-value-123' }, exec())
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
-    const r = await service.setEnvSecrets(projectId, { API_TOKEN: 'super-secret-value-123' }, 'user')
+  it('#161 会话工具层 set 直接写入本工作区：只回 key、审计不记值且带 actorSessionId、dispatch 的 envKeys 带上', async () => {
+    const r = await tool('alflow_set_env_secret').execute({ projectId, key: 'API_TOKEN', value: 'super-secret-value-123' }, exec())
+    expect(r).toMatchObject({ ok: true })
     expect(r.keys).toEqual(['API_TOKEN'])
     expect(JSON.stringify(r)).not.toContain('super-secret-value-123')
     const { state } = await service.read()
     const audit = state.activities.filter((a) => a.type === 'secret')
     expect(audit).toHaveLength(1)
-    expect(audit[0]).toMatchObject({ projectId, actor: 'user' })
+    expect(audit[0]).toMatchObject({ projectId, actor: 'main', actorSessionId: 'main-1' })
     expect(audit[0]?.ticketId).toBeUndefined()
     expect(audit[0]?.text).toContain('API_TOKEN')
     expect(JSON.stringify(state)).not.toContain('super-secret-value-123')
@@ -97,24 +98,24 @@ describe('secrets 工具', () => {
     expect(JSON.stringify(d)).not.toContain('super-secret-value-123')
   })
 
-  it('delete：会话工具层 host_confirmation_required；宿主 secrets.delete 后 key 从列表移除，dispatch 不再带该 key', async () => {
+  it('#161 delete：会话工具层直接删除本工作区 secret；key 从列表移除，dispatch 不再带该 key，审计带 actorSessionId', async () => {
     await service.setEnvSecrets(projectId, { A: '1', B: '2' }, 'user')
-    const denied = await tool('alflow_delete_env_secret').execute({ projectId, key: 'A' }, exec())
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
-    const r = await service.setEnvSecrets(projectId, { A: null }, 'user')
+    const r = await tool('alflow_delete_env_secret').execute({ projectId, key: 'A' }, exec())
+    expect(r).toMatchObject({ ok: true })
     expect(r.keys).toEqual(['B'])
     const { state } = await service.read()
     const audit = state.activities.filter((a) => a.type === 'secret')
     expect(audit.at(-1)?.text).toContain('删除 A')
     expect(audit.at(-1)?.text).not.toContain('删除 B')
+    expect(audit.at(-1)).toMatchObject({ actorSessionId: 'main-1' })
     const d = await tool('alflow_dispatch').execute({ ticketId, nodeId: 'a' }, exec())
     const env = JSON.parse(d.launch.prompt.slice(d.launch.prompt.indexOf('{')))
     expect(env.context.envKeys).toEqual(['B'])
   })
 
-  it('非法 key / 不存在的项目 → 结构化错误（宿主命令）；会话工具层一律 host_confirmation_required；空操作拒绝', async () => {
-    const denied = await tool('alflow_set_env_secret').execute({ projectId, key: '1bad', value: 'x' }, exec())
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+  it('#161 非法 key / 不存在的项目 → 结构化错误（工具层与宿主命令同一口径）；空操作拒绝', async () => {
+    const invalid = await tool('alflow_set_env_secret').execute({ projectId, key: '1bad', value: 'x' }, exec())
+    expect(invalid).toMatchObject({ ok: false, error: { code: 'invalid_secret' } })
     await expect(service.setEnvSecrets(projectId, { '1bad': 'x' }, 'user')).rejects.toMatchObject({ code: 'invalid_secret' })
     await expect(service.setEnvSecrets('nope', { K: 'x' }, 'user')).rejects.toMatchObject({ code: 'project_not_found' })
     await expect(service.setEnvSecrets(projectId, {}, 'user')).rejects.toMatchObject({ code: 'empty_secrets' })

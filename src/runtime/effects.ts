@@ -11,6 +11,7 @@ import type {
 } from './types'
 import { unresolvedEffect } from './types'
 import type { RuntimeStore } from './store'
+import { notifyMessageHash } from '../domain/effect-ids'
 
 const execFileAsync = promisify(execFile)
 
@@ -124,8 +125,9 @@ export function buildEffectConfirmationHint(ticketId: string | undefined, effect
   return [
     `[AlFlow host effect confirmation] 这不是用户发来的新消息。以下外部操作在结果回写前中断，系统不会自动重试：`,
     ...effects.map((effect) => effectLine(effect, EFFECT_VERIFICATION_ADVICE[effect.intent.kind])),
-    `核实后对每一条调用 ${EFFECT_CONFIRMATION_TOOL}(ticketId${ticketId ? `=${ticketId}` : ''}, effectId, outcome: executed | not_executed, evidence)。`,
+    '宿主将自动核实（≤ 2 个心跳周期）；核实不了再按下列保守规则处理：',
     ...CONSERVATIVE_RULE_LINES,
+    `如须人工确认，可对每一条调用 ${EFFECT_CONFIRMATION_TOOL}(ticketId${ticketId ? `=${ticketId}` : ''}, effectId, outcome: executed | not_executed, evidence)。`,
     '确认只解除阻塞；是否回滚、是否重做由你按流程决定。',
   ].join('\n')
 }
@@ -508,6 +510,16 @@ function enrichIntent(
     : undefined
   const target = shellTarget ?? classified.target
   const cwd = gitCwd ?? baseCwd(exec)
+  const mergeMode = classified.kind === 'merge' && exec.name === 'alflow_merge'
+    ? (objectOf(exec.arguments)?.mode === 'squash' ? 'squash' as const : 'no-ff' as const)
+    : undefined
+  // #53 审查 B-2：notify 自动核实按内容摘要（而不是调用前不可知的 effectId）判定。
+  const notifyArgs = classified.kind === 'notify' && exec.name === 'alflow_notify_user'
+    ? objectOf(exec.arguments)
+    : undefined
+  const messageHash = notifyArgs
+    ? notifyMessageHash(notifyArgs.kind, notifyArgs.title, notifyArgs.message)
+    : undefined
   return {
     kind: classified.kind,
     toolName: exec.name,
@@ -517,6 +529,8 @@ function enrichIntent(
     ...(git?.head ? { headBefore: git.head } : {}),
     ...(git?.branch ? { branch: git.branch } : {}),
     ...(target ? { target } : {}),
+    ...(mergeMode ? { mode: mergeMode } : {}),
+    ...(messageHash ? { messageHash } : {}),
   }
 }
 

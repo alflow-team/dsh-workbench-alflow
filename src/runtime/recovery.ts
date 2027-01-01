@@ -71,6 +71,20 @@ export interface RecoveryDependencies {
   ) => Promise<void>
   onRecovered?: (run: RuntimeRun, control: RecoveryControl, method: 'attached' | 'resumed') => Promise<void>
   probe?: EffectProbe
+  /**
+   * #53：宿主按 intent 的只读核实器（merge / push / notify / deploy）。
+   * 能证实 → 宿主自动结算（decidedBy=host）；unknown → 继续走 #35 的 agent 确认路径。
+   */
+  verifyEffect?: (effect: RuntimeEffect) => Promise<{
+    outcome: 'executed' | 'not_executed' | 'unknown'
+    evidence: string
+    verifier?: string
+  }>
+  /** #53：自动核实结算成功后写活动流（actor=host，带证据全文）。 */
+  onAutoVerified?: (
+    effect: RuntimeEffect,
+    verdict: { outcome: 'executed' | 'not_executed'; evidence: string; verifier?: string },
+  ) => Promise<void>
   now?: () => number
   autoRecovery?: boolean
   /** 单波最多加载/恢复多少个 session；其余保持原状态，留给下一波。 */
@@ -377,6 +391,39 @@ export async function recoverRuns(deps: RecoveryDependencies): Promise<RecoveryS
       })
       log(`Run ${run.id} 自动对账：reconciled=${reconciled.reconciled.length}，pending=${reconciled.pending.length}`)
       unresolved = reconciled.pending
+    }
+    // #53：本地证据无法判定（merge / notify / deploy 等）时，用宿主只读核实器再判一次。
+    // 能证实 → 当场自结算（decidedBy=host + verifier），不等 agent 确认；unknown → 保持 #35 委派。
+    if (unresolved.length > 0 && deps.verifyEffect) {
+      const remaining: RuntimeEffect[] = []
+      for (const effect of unresolved) {
+        let verdict: Awaited<ReturnType<NonNullable<typeof deps.verifyEffect>>> | undefined
+        try {
+          verdict = await deps.verifyEffect(effect)
+        } catch (error) {
+          warn(`自动核实 ${effect.id} 失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+        if (!verdict || verdict.outcome === 'unknown') {
+          remaining.push(effect)
+          continue
+        }
+        const settled = await deps.store.settleEffect(effect.id, {
+          outcome: verdict.outcome,
+          evidence: verdict.evidence,
+          decidedBy: 'host',
+          ...(verdict.verifier ? { verifier: verdict.verifier } : {}),
+          now: now(),
+        })
+        if (settled.effect && !settled.alreadySettled) {
+          log(`宿主自动核实 ${effect.intent.kind}：${verdict.outcome}（verifier=${verdict.verifier ?? 'unknown'}）`)
+          await deps.onAutoVerified?.(settled.effect, {
+            outcome: verdict.outcome,
+            evidence: verdict.evidence,
+            ...(verdict.verifier ? { verifier: verdict.verifier } : {}),
+          }).catch((error: unknown) => warn(`自动核实活动写入失败：${error instanceof Error ? error.message : String(error)}`))
+        }
+      }
+      unresolved = remaining
     }
     const live = deps.getAgent?.(run.sessionId)
     // #35：main 会话正在运行时，确认指令已经附在它的工具返回里，不再插入 steer；

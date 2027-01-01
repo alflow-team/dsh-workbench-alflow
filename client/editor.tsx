@@ -4,12 +4,22 @@
 // 草稿只在前端；保存时 diffToOperations 拆成操作序列，走同一条原子编辑管线（workflow.edit）。
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
-import type { WorkflowDef, WorkflowEdge, WorkflowStepDef } from '../src/domain/types'
+import type { Ticket, WorkflowDef, WorkflowEdge, WorkflowStepDef } from '../src/domain/types'
 import type { RoleDef } from '../src/roles/registry'
 import { stepIdOf, validateWorkflow } from '../src/domain/workflow'
-import { diffToOperations } from '../src/domain/workflow-edit'
+import { applyWorkflowOperations, diffToOperations, WorkflowEditError, type WorkflowOperation } from '../src/domain/workflow-edit'
 import { LAYOUT, autoLayout, contentBounds, layoutSteps, type NodePos } from '../src/domain/workflow-layout'
 import { command } from './api'
+import { FlowEmptyIllustration, ScopePill, SparkIcon } from './workflow-empty'
+import {
+  availableWorkflowIds,
+  describeWorkflowOperation,
+  flowPageMode,
+  waitingAtProtectedSteps,
+  workflowAdjustSummary,
+  workflowReady,
+  workflowScopeInfo,
+} from './workflow-scope'
 import {
   FlowTemplateField,
   NewTemplateDialog,
@@ -21,6 +31,7 @@ import {
   type NewTemplateDraft,
   type TemplateRegisterChoice,
 } from './flow-templates'
+import { FlowSettings } from './flow-settings'
 
 type Selection = { kind: 'step'; id: string } | { kind: 'edge'; from: string; to: string } | null
 
@@ -38,6 +49,7 @@ const ICON = {
   userCheck: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0M16 11l2 2 4-4',
   eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z',
   template: 'M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M12 12v6M9 15h6',
+  check: 'M20 6 9 17l-5-5',
 }
 
 function Icon({ d, size = 14 }: { d: string; size?: number }) {
@@ -71,7 +83,7 @@ function AutoTextarea({
 }
 
 const CSS = `
-.af-flow{--aff-fs-title:14px;--aff-fs-body:13px;--aff-fs-meta:12px;--aff-fs-micro:11px;
+.af-flow{container-type:inline-size;--aff-fs-title:14px;--aff-fs-body:13px;--aff-fs-meta:12px;--aff-fs-micro:11px;
   --aff-r-card:12px;--aff-r-ctl:8px;--aff-r-chip:999px;
   --aff-spring:cubic-bezier(.34,1.56,.64,1);--aff-out:cubic-bezier(.22,1,.36,1);
   --aff-canvas:#f5f6f8;
@@ -79,10 +91,10 @@ const CSS = `
   --aff-sh-1:0 1px 2px rgba(16,24,40,.05);
   --aff-sh-2:0 1px 2px rgba(16,24,40,.05),0 10px 24px -10px rgba(16,24,40,.22);
   --aff-sh-3:0 2px 4px rgba(16,24,40,.06),0 20px 48px -16px rgba(16,24,40,.28);
-  display:flex;flex-direction:column;height:100%;min-height:0;position:relative;color:var(--af-text);
+  display:flex;flex-direction:column;height:100%;min-height:0;position:relative;container-type:inline-size;color:var(--af-text);
   background:var(--aff-canvas);transition:background-color .3s var(--aff-out)}
 @media(prefers-color-scheme:dark){.af-flow{--aff-canvas:#141619;--aff-edge:color-mix(in srgb,var(--af-accent) 88%,transparent);--aff-sh-1:0 1px 2px rgba(0,0,0,.4);--aff-sh-2:0 1px 2px rgba(0,0,0,.4),0 12px 26px -12px rgba(0,0,0,.7);--aff-sh-3:0 2px 4px rgba(0,0,0,.45),0 22px 52px -16px rgba(0,0,0,.8)}}
-.af-flow-toolbar{flex:none;display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid var(--af-border);background:var(--af-surface);transition:background-color .3s,border-color .3s}
+.af-flow-toolbar{flex:none;display:flex;align-items:center;gap:6px;padding:7px 10px;flex-wrap:wrap;row-gap:6px;border-bottom:1px solid var(--af-border);background:var(--af-surface);transition:background-color .3s,border-color .3s}
 .af-flow-validation{flex:none;display:flex;align-items:flex-start;gap:8px;padding:7px 10px;border-bottom:1px solid color-mix(in srgb,var(--af-danger) 30%,var(--af-border));background:var(--af-danger-soft);color:var(--af-danger);font-size:var(--aff-fs-meta);line-height:1.45}
 .af-flow-validation strong{flex:none;white-space:nowrap}
 .af-flow-validation span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -97,6 +109,7 @@ const CSS = `
 .af-flow-btn:hover{background:var(--af-hover);border-color:var(--af-border-soft)}
 .af-flow-btn:active{transform:scale(.98)}
 .af-flow-btn:disabled{opacity:.45;cursor:not-allowed}
+.af-flow-btn:focus-visible{outline:2px solid var(--af-accent);outline-offset:2px}
 .af-flow-btn.is-primary{background:var(--af-accent);border-color:var(--af-accent);color:#fff}
 .af-flow-btn.is-primary:hover{background:var(--af-accent);filter:brightness(1.05)}
 .af-flow-btn.is-ghost{background:transparent;border-color:transparent;color:var(--af-text-2)}
@@ -118,6 +131,7 @@ const CSS = `
 .af-flow-node::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;border-radius:0 3px 3px 0;background:color-mix(in srgb,var(--node-color) 82%,var(--af-text));opacity:.95}
 .af-flow-node:hover{transform:translateY(-2px);border-color:var(--af-border-soft);box-shadow:var(--aff-sh-2)}
 .af-flow-node.is-selected{border-color:var(--af-accent);box-shadow:0 0 0 3px var(--af-accent-soft),var(--aff-sh-2)}
+.af-flow-node.is-warn{border-color:var(--af-warn);box-shadow:0 0 0 3px var(--af-warn-soft),var(--aff-sh-2)}
 .af-flow-node.is-anim{transition:box-shadow .18s,border-color .18s,left .55s var(--aff-out),top .55s var(--aff-out)}
 .af-flow-nodehead{display:flex;align-items:center;gap:6px;min-height:18px;padding-right:8px}
 .af-flow-chip{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:var(--aff-r-chip);font-size:10px;font-weight:600;letter-spacing:.02em;
@@ -218,11 +232,85 @@ const CSS = `
 .af-flow-overlay-body{flex:1;min-height:0;display:flex}
 .af-flow-overlay-body>.af-flow{flex:1;min-width:0}
 .af-flow-empty{padding:30px 16px;text-align:center;color:var(--af-text-2);font-size:12px;line-height:1.7}
+/* #161 作用域 pill / 页头 / 空态 / 引导 / 运行中反馈 */
+.af-scope-pill{display:inline-flex;align-items:center;gap:5px;min-height:22px;padding:0 8px;border:1px solid var(--af-border-soft);border-radius:999px;background:var(--af-surface-2);color:var(--af-text-2);font-size:12px;white-space:nowrap;cursor:default}
+.af-scope-pill svg{flex:none}
+.af-flow-head{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;padding:10px 12px 8px;background:var(--af-surface)}
+.af-flow-head h2{margin:0;font-size:16px;font-weight:680;line-height:1.35}
+.af-flow-head-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
+.af-flow-btn.is-ai{border-color:var(--af-accent-strong);background:var(--af-accent-soft);color:var(--af-accent-strong);font-weight:650}
+.af-flow-btn.is-ai:hover{background:var(--af-accent-soft);border-color:var(--af-accent-strong);filter:brightness(1.02)}
+.af-flow-state{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;justify-content:safe center;gap:10px;padding:18px 14px 28px;background:var(--af-canvas)}
+.af-flow-illus{flex:none;max-width:100%;height:auto;color:var(--af-accent)}
+.af-flow-emptycard{display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;width:100%;max-width:720px;padding:38px 28px 30px;border:1px solid var(--af-border-soft);border-radius:16px;background:linear-gradient(180deg,var(--af-accent-soft),transparent 58%),var(--af-surface);box-shadow:var(--af-shadow-soft);box-sizing:border-box}
+.af-flow-emptycard h3{margin:0;font-size:18px;line-height:1.4;font-weight:680;letter-spacing:-.005em}
+.af-flow-emptycard p{margin:0;max-width:520px;color:var(--af-text-2);font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.af-flow-empty-actions{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px}
+.af-flow-empty-actions .af-flow-btn{height:32px;padding:0 11px;font-size:12.5px}
+.af-flow-empty-actions .af-flow-btn.is-primary{border-color:var(--af-accent-strong);background:var(--af-accent-strong);color:var(--af-on-accent)}
+.af-flow-empty-foot{font-size:12px;color:var(--af-text-2);line-height:1.55}
+.af-flow-candidates{display:flex;flex-direction:column;gap:8px;width:100%;max-width:760px}
+.af-flow-candidate{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--af-border-soft);border-radius:10px;background:var(--af-surface);box-sizing:border-box}
+.af-flow-candidate.is-picking{border-color:var(--af-accent);box-shadow:0 0 0 2px var(--af-accent-soft)}
+.af-flow-candidate-copy{flex:1;min-width:140px;display:flex;flex-direction:column;gap:2px}
+.af-flow-candidate-copy strong{font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.af-flow-candidate-copy span{font-size:12px;color:var(--af-text-2);line-height:1.5}
+.af-flow-candidate-tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:999px;background:var(--af-surface-2);color:var(--af-text-2);font-size:12px;white-space:nowrap}
+.af-flow-banner{flex:none;display:flex;align-items:flex-start;gap:9px;flex-wrap:wrap;padding:9px 12px;border-bottom:1px solid var(--af-border-soft);font-size:12.5px;line-height:1.55;background:var(--af-surface)}
+.af-flow-banner.is-warn{background:var(--af-warn-soft)}
+.af-flow-banner.is-success{background:var(--af-ok-soft)}
+.af-flow-banner.is-danger{background:var(--af-danger-soft)}
+.af-flow-banner-icon{flex:none;display:inline-flex;min-width:18px;height:18px;align-items:center;justify-content:center;margin-top:1px;color:var(--af-warn);font-weight:700}
+.af-flow-banner.is-success .af-flow-banner-icon{color:var(--af-ok)}
+.af-flow-banner.is-danger .af-flow-banner-icon{color:var(--af-danger)}
+.af-flow-banner-copy{flex:1;min-width:180px;display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
+.af-flow-banner-copy strong{font-weight:650}
+.af-flow-banner-copy span{color:var(--af-text-2);font-size:12px}
+.af-flow-banner-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.af-flow-banner-detail{flex-basis:100%;font-size:12px;color:var(--af-text-2);border-top:1px solid var(--af-border-soft);padding-top:7px;display:flex;flex-direction:column;gap:4px}
+.af-flow-banner-detail ul{margin:0;padding-left:16px}
+.af-flow-saved{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--af-ok);white-space:nowrap}
+.af-flow-rev-inline{font-size:12px;color:var(--af-text-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.af-flow-loading{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;color:var(--af-text-2);font-size:12px;padding:24px}
+.af-flow-spinner{flex:none;width:16px;height:16px;border:2px solid var(--af-accent-soft);border-top-color:var(--af-accent);border-radius:50%;animation:affSpin 1s linear infinite}
+.af-flow-steplist{display:none;flex:1;min-width:0;overflow:auto;padding:12px;background:var(--aff-canvas)}
+.af-flow-steplist h3{margin:0 0 8px;font-size:13px;font-weight:650;color:var(--af-text-2)}
+.af-flow-steplist ol{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:7px}
+.af-flow-steplist li{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:9px 11px;border:1px solid var(--af-border-soft);border-radius:10px;background:var(--af-surface)}
+.af-flow-steplist .num{flex:none;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;background:var(--af-accent-soft);color:var(--af-accent-strong);font-size:12px;font-weight:650}
+.af-flow-steplist .copy{flex:1;min-width:120px;display:flex;flex-direction:column;gap:1px}
+.af-flow-steplist .copy strong{font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.af-flow-steplist .copy span{font-size:12px;color:var(--af-text-2)}
+.af-flow-steplist .tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:999px;background:var(--af-warn-soft);color:var(--af-warn);font-size:12px;white-space:nowrap}
+.af-flow-manager-warn{font-size:12px;color:var(--af-text-2);line-height:1.5;margin:0}
+.af-flow-manager-mask{position:fixed;inset:0;z-index:125;background:var(--af-mask);display:flex;align-items:center;justify-content:center}
+.af-flow-manager-panel{width:460px;max-width:94%;max-height:82vh;box-sizing:border-box;padding:14px;display:flex;flex-direction:column;gap:10px;background:var(--af-surface);color:var(--af-text);border:1px solid var(--af-border);border-radius:10px;box-shadow:var(--af-shadow-soft)}
+.af-flow-manager-panel>strong{font-size:13px}
+.af-flow-manager-list{display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
+.af-flow-manager-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--af-border-soft);border-radius:8px;padding:7px 9px;background:var(--af-surface-2);font-size:12px}
+.af-flow-manager-row .copy{flex:1;min-width:120px;display:flex;flex-direction:column;gap:1px}
+.af-flow-manager-row .copy strong{font-size:12.5px;overflow-wrap:anywhere}
+.af-flow-manager-row .copy span{color:var(--af-text-2);font-size:12px;overflow-wrap:anywhere}
+@container (max-width:760px){
+  .af-flow-head{padding:9px 10px 7px}
+  .af-flow-head-actions{width:100%;margin-left:0}
+  .af-flow-head-actions .af-flow-btn{flex:1 1 auto;justify-content:center}
+  .af-flow-canvas{display:none}
+  .af-flow-steplist{display:block}
+  .af-flow-inspector,.af-flow-sheet{display:none}
+  .af-flow-emptycard{padding:24px 16px;border-radius:14px}
+  .af-flow-emptycard h3{font-size:17px}
+  .af-flow-empty-actions{width:100%;flex-direction:column;align-items:stretch}
+  .af-flow-empty-actions .af-flow-btn{width:100%}
+  .af-flow-illus{max-width:230px}
+  .af-flow-saved,.af-flow-rev-inline{display:none}
+}
 @keyframes affNodeIn{from{opacity:0;transform:translateY(10px) scale(.975)}to{opacity:1;transform:none}}
 @keyframes affEdgeIn{from{opacity:0}to{opacity:1}}
 @keyframes affLabelIn{from{opacity:0;transform:translate(-50%,-50%) translateY(4px)}to{opacity:1;transform:translate(-50%,-50%)}}
 @keyframes affSheetIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 @keyframes affCalloutIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+@keyframes affSpin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.af-flow *{animation-duration:.001ms!important;animation-delay:0ms!important;transition-duration:.001ms!important}}
 `
 
@@ -258,6 +346,34 @@ function edgeGeometry(e: WorkflowEdge, pos: Record<string, NodePos>, index: numb
   }
 }
 
+/** 保存后的内联反馈（不弹窗、不 toast 承载必须读的信息）。 */
+type SaveBanner =
+  | { kind: 'protected'; message: string; title?: string; count?: number; ticketId?: string; stepId?: string; acceptance?: boolean }
+  | { kind: 'quota'; message: string }
+  | { kind: 'error'; message: string }
+
+/** 409 乐观锁冲突：保留本地操作（基于旧版本），重新应用时只把这些操作应用到最新版本。 */
+interface RevisionConflict {
+  fromRev: number
+  toRev: number | null
+  base: WorkflowDef
+  localOps: WorkflowOperation[]
+  showDiff: boolean
+  error?: string
+}
+
+/** #161 流程页页头：标题 + 作用域 pill + 右侧动作（零模板 / 待选 / 就绪共用）。 */
+function FlowHead(props: { project?: FlowTemplateScope; children?: React.ReactNode }) {
+  const { project, children } = props
+  return (
+    <div className="af-flow-head">
+      <h2>流程</h2>
+      <ScopePill project={project} />
+      {children ? <div className="af-flow-head-actions">{children}</div> : null}
+    </div>
+  )
+}
+
 export function WorkflowEditor({
   workflows,
   roles = [],
@@ -265,7 +381,16 @@ export function WorkflowEditor({
   onError,
   workflowId,
   project,
+  workspaceId,
   actorSessionId,
+  aiIntervention,
+  tickets = [],
+  loading = false,
+  onAskAi,
+  aiError,
+  onRetryAi,
+  onImportTemplate,
+  onOpenTicket,
 }: {
   workflows: WorkflowDef[]
   roles?: RoleDef[]
@@ -275,12 +400,35 @@ export function WorkflowEditor({
   workflowId?: string
   /** 当前项目：切换器按它分组（登记的流程在前），新建模板时用它登记 / 设默认。 */
   project?: FlowTemplateScope
+  /** #161：当前打开的工作区 id（没有项目时的模板作用域；workflow.* 命令都必须带作用域，不能落无归属模板）。 */
+  workspaceId?: string
   /** 界面当前会话 id：workflow.edit 要带调用方做归属校验（与 alflow_edit_workflow 同一口径）。 */
   actorSessionId?: string
+  /** #155：全局 AI 介入频率（WorkbenchSettings.aiIntervention）；由面板的状态传给工具栏入口。 */
+  aiIntervention?: unknown
+  /** #161：本项目的任务（只读），用于保存成功 / 受保护节点的内联摘要；最终以服务端为准。 */
+  tickets?: Ticket[]
+  /** #161：切换工作区 / 项目后、state 回来之前的读取态——不提前闪空态或其它作用域的模板。 */
+  loading?: boolean
+  /** #161：流程页的 AI 入口（design = 设计流程，choose = 帮我选流程，adjust = 运行中调整）。 */
+  onAskAi?: (
+    mode: 'design' | 'choose' | 'adjust',
+    ctx?: { templateName?: string; templateId?: string; revision?: number },
+  ) => void
+  /** #161：流程页 AI 入口真实失败时的内联提示（可重试；不把错误吞掉）。 */
+  aiError?: string
+  onRetryAi?: () => void
+  /** #161：空态「导入模板 JSON」复用面板既有导入弹窗。 */
+  onImportTemplate?: () => void
+  /** #161：受保护节点内联提示的「查看任务」。 */
+  onOpenTicket?: (ticketId: string) => void
 }) {
   const [templateId, setTemplateId] = useState(workflowId ?? workflows[0]?.templateId ?? '')
   const current = workflows.find((w) => w.templateId === templateId) ?? workflows[0]
   const groups = useMemo(() => flowTemplateGroups(project, workflows), [project, workflows])
+  // #161：作用域 / 页面状态（零模板 → 候选 → 就绪）；纯派生，不触发副作用。
+  const mode = flowPageMode(project, workflows)
+  const scopeInfo = workflowScopeInfo(project)
   const [draft, setDraft] = useState<WorkflowDef | null>(null)
   const [selection, setSelection] = useState<Selection>(null)
   const [dirty, setDirty] = useState(false)
@@ -295,6 +443,24 @@ export function WorkflowEditor({
   const [layoutAnim, setLayoutAnim] = useState(false)
   const [panning, setPanning] = useState(false)
   const [presenting, setPresenting] = useState(false)
+  // #161：运行中调整的内联反馈 / 冲突 / 配额 / 候选选择。
+  const [saveBanner, setSaveBanner] = useState<SaveBanner | null>(null)
+  const [conflict, setConflict] = useState<RevisionConflict | null>(null)
+  const [showSavedTickets, setShowSavedTickets] = useState(false)
+  const [savedSummary, setSavedSummary] = useState<{ refreshed: Ticket[]; kept: Ticket[]; workflowId: string } | null>(null)
+  const [candidatePicking, setCandidatePicking] = useState(false)
+  const [managerOpen, setManagerOpen] = useState(false)
+  const [managerError, setManagerError] = useState<string | null>(null)
+  const candidateFirstRef = useRef<HTMLButtonElement>(null)
+  const candidateList = useRef<HTMLDivElement>(null)
+  const holdDraftRef = useRef(false)
+  // 当前草稿是基于哪个模板版本改的：保存时的 expectedRevision 必须用它，而不是 current（轮询可能已先更新到新版本）。
+  const draftBaseRef = useRef<{ templateId: string; base: WorkflowDef; revision: number } | null>(null)
+  /** 自己保存成功触发的 reload：本次 revision 变化应直接重置草稿，不算他人的更新。 */
+  const ownSaveRef = useRef(false)
+  // #161：切换模板不再弹「未保存的修改会丢弃」确认——把未保存草稿暂存在本页内存里，切回即可继续。
+  const [parkedNames, setParkedNames] = useState<Record<string, string>>({})
+  const parkedRef = useRef(new Map<string, { base: WorkflowDef; draft: WorkflowDef; localOps: WorkflowOperation[] }>())
   const canvasRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef(view)
   const draftRef = useRef(draft)
@@ -309,8 +475,61 @@ export function WorkflowEditor({
 
   useEffect(() => {
     if (!current) return
-    setDraft(structuredClone(current))
-    setDirty(false)
+    const parked = parkedRef.current.get(current.templateId)
+    if (parked) {
+      // 切回之前暂存的模板：恢复草稿；若期间被别的会话更新，走同一套「冲突 → 重新应用」流程。
+      parkedRef.current.delete(current.templateId)
+      setParkedNames((names) => {
+        if (!(current.templateId in names)) return names
+        const next = { ...names }
+        delete next[current.templateId]
+        return next
+      })
+      draftBaseRef.current = {
+        templateId: current.templateId,
+        base: parked.base,
+        revision: parked.base.revision ?? 1,
+      }
+      setDraft(structuredClone(parked.draft))
+      setDirty(true)
+      if ((current.revision ?? 1) !== (parked.base.revision ?? 1)) {
+        setConflict({
+          fromRev: parked.base.revision ?? 1,
+          toRev: current.revision ?? 1,
+          base: parked.base,
+          localOps: diffToOperations(parked.base, parked.draft),
+          showDiff: false,
+        })
+      }
+    } else if (holdDraftRef.current) {
+      // #161 409：最新版本已载入时保留本地草稿，由冲突条上的「重新应用修改」把本地操作应用到最新版本。
+      holdDraftRef.current = false
+    } else if (ownSaveRef.current) {
+      ownSaveRef.current = false
+      draftBaseRef.current = { templateId: current.templateId, base: structuredClone(current), revision: current.revision ?? 1 }
+      setDraft(structuredClone(current))
+      setDirty(false)
+    } else if (
+      dirty
+      && draft
+      && draftBaseRef.current
+      && draftBaseRef.current.templateId === current.templateId
+      && draftBaseRef.current.revision !== (current.revision ?? 1)
+    ) {
+      // 别的会话 / 其它设备更新了模板，而本地还有未保存修改：不静默丢弃，也不把旧草稿当新版本去覆盖。
+      // 与保存时 409 走同一套「保留本地操作 → 重新应用到最新版本」。
+      setConflict({
+        fromRev: draftBaseRef.current.revision,
+        toRev: current.revision ?? 1,
+        base: draftBaseRef.current.base,
+        localOps: diffToOperations(draftBaseRef.current.base, draft),
+        showDiff: false,
+      })
+    } else {
+      draftBaseRef.current = { templateId: current.templateId, base: structuredClone(current), revision: current.revision ?? 1 }
+      setDraft(structuredClone(current))
+      setDirty(false)
+    }
     setSelection((s) => {
       if (!s) return null
       if (s.kind === 'step') return current.steps.some((x) => stepIdOf(x) === s.id) ? s : null
@@ -320,6 +539,42 @@ export function WorkflowEditor({
     interacted.current = false
     requestAnimationFrame(() => requestAnimationFrame(() => fitRef.current(false)))
   }, [templateId, current?.templateId, current?.revision])
+
+  // 暂存草稿所属模板被删除 / 换了作用域后，清掉对应暂存，避免「切回」指向不存在的模板。
+  useEffect(() => {
+    const known = new Set(workflows.map((w) => w.templateId))
+    let removed = false
+    for (const id of [...parkedRef.current.keys()]) {
+      if (!known.has(id)) {
+        parkedRef.current.delete(id)
+        removed = true
+      }
+    }
+    if (!removed) return
+    setParkedNames((names) => {
+      const next = { ...names }
+      for (const id of Object.keys(next)) if (!known.has(id)) delete next[id]
+      return next
+    })
+  }, [workflows])
+
+  // 409 后重新读取到最新版本：补全冲突条上的 rev，草稿仍保留（由 holdDraftRef 挡掉上面的重置）。
+  // 注意：conflict 刚设置时 current 还是旧版本（与 fromRev 相同），要等它真的变成新版本才算「最新版本已载入」。
+  useEffect(() => {
+    if (!conflict || conflict.toRev !== null) return
+    const rev = current?.revision ?? 1
+    if (rev === conflict.fromRev) return
+    setConflict((item) => (item && item.toRev === null ? { ...item, toRev: rev } : item))
+  }, [conflict, current?.revision])
+
+  // 冲突未解决时继续编辑：本地操作以当时载入的旧版本 base 为基准重新计算，查看差异 / 重新应用都跟着更新。
+  useEffect(() => {
+    if (!conflict || !draft) return
+    const localOps = diffToOperations(conflict.base, draft)
+    if (JSON.stringify(localOps) === JSON.stringify(conflict.localOps)) return
+    setConflict((item) => (item ? { ...item, localOps, error: undefined } : item))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft])
 
   // 切项目 / 切工作区后，流程页跟着当前项目的流程走；同一个项目里不再覆盖用户在本页选中的模板。
   const scopeRef = useRef(project?.id ?? '')
@@ -333,13 +588,29 @@ export function WorkflowEditor({
     if (workflowId && workflowId !== templateId) setTemplateId(workflowId)
   }, [project?.id, workflowId])
 
+  // #161：从零模板 / 待选进入就绪（例如 AI 建好并设为默认，或用户从候选里选了一套）时，
+  // 页面要落在新的默认流程上；同一项目里用户主动切换的模板选择仍然保留。
+  const readyNow = mode === 'ready'
+  const wasReadyRef = useRef(readyNow)
+  useEffect(() => {
+    if (readyNow && !wasReadyRef.current) {
+      setPickerPinned(false)
+      if (workflowId) setTemplateId(workflowId)
+    }
+    wasReadyRef.current = readyNow
+  }, [readyNow, workflowId])
+
   const positions = useMemo(() => (draft ? layoutSteps(draft) : {}), [draft])
   const renderPos = useMemo(() => {
     const m = { ...positions }
     if (drag) m[drag.id] = { x: drag.x, y: drag.y }
     return m
   }, [positions, drag])
-  const ops = useMemo(() => (draft && current ? diffToOperations(current, draft) : []), [draft, current])
+  // 本地操作始终相对「草稿基于的版本」计算；current 可能已被轮询更新到新版本，不能拿它当 diff 的基准。
+  const draftBase = draftBaseRef.current && draft && draftBaseRef.current.templateId === draft.templateId
+    ? draftBaseRef.current.base
+    : current
+  const ops = useMemo(() => (draft && draftBase ? diffToOperations(draftBase, draft) : []), [draft, draftBase])
   const validation = useMemo(() => (draft ? validateWorkflow(draft) : null), [draft])
 
   useEffect(() => {
@@ -401,7 +672,212 @@ export function WorkflowEditor({
     return () => window.removeEventListener('keydown', onKey)
   }, [newOpen])
 
-  if (!draft || !current) return <div className="af-flow-empty">还没有流程模板。</div>
+  // #161：项目还没有可用流程时，新建 / 导入模板默认设为项目默认（默认勾选，不是额外确认）。
+  const preferDefault = !workflowReady(project, workflows)
+
+  // #161 F1：从本工作区候选里选一套 -> 登记并设为项目默认（直接执行，不弹确认）。
+  const setProjectDefaultTemplate = async (w: WorkflowDef) => {
+    if (!project?.id) return
+    const ids = [...new Set([...availableWorkflowIds(project, workflows), w.templateId])]
+    const r = await command({
+      op: 'project.workflows',
+      input: { projectId: project.id, workflowIds: ids, defaultWorkflowId: w.templateId },
+    })
+    if (!r.ok) {
+      onError(r.error?.message ?? '设为默认没有成功')
+      return
+    }
+    await onChanged()
+  }
+
+  const createTemplate = async (input: NewTemplateDraft, choice: TemplateRegisterChoice) => {
+    if (creating) return
+    setCreating(true)
+    try {
+      const r = await command<{ templateId: string; message: string }>({
+        op: 'workflow.import',
+        // #161：模板归属当前项目 / 工作区；服务端按 projectId / workspaceId 解析作用域（不认模板自带归属）。
+        input: {
+          ...newTemplateImportInput(input),
+          ...(project?.id ? { projectId: project.id } : {}),
+          // #161：没有项目时用当前工作区（项目自带的工作区优先，其次面板打开的工作区）。
+          ...(!project?.id && (project?.workspaceId ?? workspaceId) ? { workspaceId: project?.workspaceId ?? workspaceId } : {}),
+        },
+      })
+      if (!r.ok || !r.result) {
+        onError(r.error?.message ?? '新建模板没有成功，请再试一次')
+        return
+      }
+      const created = r.result.templateId
+      const registerInput = projectWorkflowsInput(project, created, choice)
+      let registerError = ''
+      if (registerInput) {
+        const r2 = await command({ op: 'project.workflows', input: registerInput })
+        if (!r2.ok) registerError = r2.error?.message ?? '登记到项目失败'
+      }
+      setNewOpen(false)
+      await onChanged()
+      // 切到新模板前，把当前未保存草稿暂存在本页（新建模板弹窗可能是在有未保存修改时打开的）。
+      if (dirty && current && draft) {
+        parkedRef.current.set(current.templateId, {
+          base: structuredClone(current),
+          draft: structuredClone(draft),
+          localOps: diffToOperations(current, draft),
+        })
+        setParkedNames((names) => ({ ...names, [current.templateId]: current.name || current.templateId }))
+      }
+      setPickerPinned(true)
+      setTemplateId(created)
+      if (registerError) onError(`模板已创建，但登记到项目失败：${registerError}`)
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const newTemplateDialog = newOpen ? (
+    <NewTemplateDialog
+      source={mode === 'ready' ? current : undefined}
+      canRegister={!!project?.id}
+      preferDefault={preferDefault}
+      busy={creating}
+      onCancel={() => setNewOpen(false)}
+      onSubmit={(input, choice) => void createTemplate(input, choice)}
+    />
+  ) : null
+
+  const aiErrorBanner = aiError ? (
+    <div className="af-flow-banner is-danger" role="alert">
+      <span className="af-flow-banner-icon" aria-hidden="true">×</span>
+      <div className="af-flow-banner-copy">
+        <strong>这次没有打开设计会话。</strong>
+        <span>{aiError}</span>
+      </div>
+      <div className="af-flow-banner-actions">
+        <button type="button" className="af-flow-btn" onClick={() => onRetryAi?.()}>
+          重试
+        </button>
+      </div>
+    </div>
+  ) : null
+
+  // #161：读取中不提前渲染空态 / 不拿旧作用域模板填充（设计 36 §4.1）。
+  if (loading) {
+    return (
+      <div className="af-flow">
+        <style>{CSS}</style>
+        <FlowHead project={project} />
+        <div className="af-flow-loading" role="status" aria-live="polite">
+          <span className="af-flow-spinner" aria-hidden="true" />
+          正在读取这个{scopeInfo.where}的流程…
+        </div>
+      </div>
+    )
+  }
+
+  // #161 F0 / F0p：本工作区（或项目独立兜底）零模板——不是 dead-end。
+  if (mode === 'empty' || (!draft && !current)) {
+    return (
+      <div className="af-flow">
+        <style>{CSS}</style>
+        <FlowHead project={project} />
+        {aiErrorBanner}
+        <div className="af-flow-state">
+          <section className="af-flow-emptycard" aria-labelledby="af-flow-empty-title">
+            <FlowEmptyIllustration />
+            <h3 id="af-flow-empty-title">这个{scopeInfo.where}还没有流程模板</h3>
+            <p>
+              让 AI 按你的任务设计一套，或在画布上自己搭。建好后会只属于这个{scopeInfo.where}。
+            </p>
+            <div className="af-flow-empty-actions">
+              <button type="button" className="af-flow-btn is-primary" onClick={() => onAskAi?.('design')}>
+                <SparkIcon size={14} />
+                让 AI 帮我设计流程
+              </button>
+              <button type="button" className="af-flow-btn" onClick={() => setNewOpen(true)}>
+                <Icon d={ICON.plus} />
+                手动新建模板
+              </button>
+              <button type="button" className="af-flow-btn" onClick={() => onImportTemplate?.()}>
+                导入模板 JSON
+              </button>
+            </div>
+            <div className="af-flow-empty-foot">AI 会把流程建好并设为默认，接着就能创建任务。</div>
+          </section>
+        </div>
+        {newTemplateDialog}
+      </div>
+    )
+  }
+
+  // #161 F1：本工作区有模板，但当前项目没有登记任何可用流程——引导选 / 设计，不是报错。
+  if (mode === 'candidates') {
+    const focusFirstCandidate = () => {
+      setCandidatePicking(true)
+      requestAnimationFrame(() => candidateFirstRef.current?.focus())
+    }
+    return (
+      <div className="af-flow">
+        <style>{CSS}</style>
+        <FlowHead project={project} />
+        {aiErrorBanner}
+        <div className="af-flow-state">
+          <section className="af-flow-emptycard" aria-labelledby="af-flow-candidate-title">
+            <FlowEmptyIllustration />
+            <h3 id="af-flow-candidate-title">这个项目还没选好流程</h3>
+            <p>
+              这个{scopeInfo.kind === 'project' ? '项目' : '工作区'}已有 {workflows.length} 套模板可用。可以从里面选一套，或让 AI 按你的任务来定。
+            </p>
+            <div className="af-flow-empty-actions">
+              <button type="button" className="af-flow-btn is-primary" onClick={() => onAskAi?.('choose')}>
+                <SparkIcon size={14} />
+                让 AI 帮我选择流程
+              </button>
+              <button type="button" className="af-flow-btn" onClick={focusFirstCandidate}>
+                从已有模板选择
+              </button>
+            </div>
+          </section>
+          <div className="af-flow-candidates" ref={candidateList} aria-label={`这个${scopeInfo.where}可用模板`}>
+            {workflows.map((w) => (
+              <div key={w.templateId} className={`af-flow-candidate${candidatePicking ? ' is-picking' : ''}`}>
+                <span className="af-flow-candidate-tag" aria-hidden="true"><Icon d={ICON.template} /></span>
+                <div className="af-flow-candidate-copy">
+                  <strong title={w.name}>{w.name || w.templateId}</strong>
+                  <span>
+                    {w.steps.length} 个步骤 · rev {w.revision ?? 1}
+                    {w.description ? ` · ${w.description}` : ''}
+                  </span>
+                </div>
+                <span className="af-flow-candidate-tag">{scopeInfo.kind === 'project' ? '仅本项目' : '本工作区'}</span>
+                <button
+                  type="button"
+                  ref={w.templateId === workflows[0]?.templateId ? candidateFirstRef : undefined}
+                  className="af-flow-btn"
+                  onClick={() => void setProjectDefaultTemplate(w)}
+                >
+                  设为默认
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+        {newTemplateDialog}
+      </div>
+    )
+  }
+
+  if (!draft || !current) {
+    return (
+      <div className="af-flow">
+        <style>{CSS}</style>
+        <FlowHead project={project} />
+        <div className="af-flow-loading" role="status" aria-live="polite">
+          <span className="af-flow-spinner" aria-hidden="true" />
+          正在准备流程编辑器…
+        </div>
+      </div>
+    )
+  }
   const valid = validation?.ok !== false
 
   const posOf = (id: string): NodePos => renderPos[id] ?? { x: 40, y: 40 }
@@ -418,6 +894,10 @@ export function WorkflowEditor({
       return copy
     })
     setDirty(true)
+    // 保存成功后的摘要 / 上一次保存失败提示在继续编辑后不再代表当前草稿。
+    setSavedSummary(null)
+    setShowSavedTickets(false)
+    setSaveBanner((banner) => (banner && banner.kind === 'quota' ? banner : null))
   }
 
   const fit = (animate = false) => {
@@ -495,80 +975,155 @@ export function WorkflowEditor({
     setTimeout(() => fitRef.current(false), 620)
   }
 
-  const save = async () => {
-    if (ops.length === 0) return
-    if (validation && !validation.ok) {
-      onError(`流程图校验未通过：${validation.errors.join('；')}`)
+  const save = async (override?: WorkflowDef) => {
+    const targetDraft = override ?? draft
+    if (!targetDraft || !current) return
+    const draftBaseForSave = draftBaseRef.current && draftBaseRef.current.templateId === targetDraft.templateId
+      ? draftBaseRef.current.base
+      : current
+    const targetOps = diffToOperations(draftBaseForSave, targetDraft)
+    if (targetOps.length === 0) return
+    const targetValidation = override ? validateWorkflow(override) : validation
+    if (targetValidation && !targetValidation.ok) {
+      const message = `流程图校验未通过：${targetValidation.errors.join('；')}`
+      setSaveBanner({ kind: 'error', message })
+      onError(message)
       return
     }
     setSaving(true)
+    setSaveBanner(null)
+    setShowSavedTickets(false)
     // R3-M1：未登记到当前项目的模板先登记再保存——workflow.edit 的归属校验要求模板登记在调用方所属项目
     // （不放宽服务端校验）；登记失败直接报错，不继续保存。
-    const autoRegister = actorSessionId ? templateAutoRegisterInput(project, workflows, draft.templateId) : null
+    const autoRegister = actorSessionId ? templateAutoRegisterInput(project, workflows, targetDraft.templateId) : null
     if (autoRegister) {
       const registered = await command({ op: 'project.workflows', input: autoRegister })
       if (!registered.ok) {
         setSaving(false)
-        onError(registered.error?.message ?? '登记到当前项目失败，无法保存')
+        const message = registered.error?.message ?? '登记到当前项目失败，无法保存'
+        setSaveBanner({ kind: 'error', message })
+        onError(message)
         return
       }
     }
-    const r = await command<{ needsMapping: string[] }>({
-      op: 'workflow.edit',
-      input: { workflowId: draft.templateId, operations: ops, force: false, ...(actorSessionId ? { actorSessionId } : {}) },
-    })
-    setSaving(false)
-    if (!r.ok) {
-      const msg = r.error?.message ?? '保存失败'
-      onError(msg)
-      if (r.error?.code === 'step_in_use' && window.confirm(`${msg}\n\n仍然删除并把任务标为「待映射」？`)) {
-        const r2 = await command({ op: 'workflow.edit', input: { workflowId: draft.templateId, operations: ops, force: true, ...(actorSessionId ? { actorSessionId } : {}) } })
-        if (!r2.ok) return onError(r2.error?.message ?? '保存失败')
-        await onChanged()
-        setDirty(false)
-      }
+    // 乐观锁基于「草稿所基于的版本」；轮询若已把 current 更新到新版本，这里仍会得到 409 而不是静默覆盖。
+    const expectedRevision = draftBaseRef.current && draftBaseRef.current.templateId === targetDraft.templateId
+      ? draftBaseRef.current.revision
+      : current.revision ?? 1
+    const summary = workflowAdjustSummary(tickets, targetDraft.templateId, targetDraft.steps)
+    let r: Awaited<ReturnType<typeof command<{ needsMapping: string[] }>>>
+    try {
+      r = await command<{ needsMapping: string[] }>({
+        op: 'workflow.edit',
+        input: {
+          workflowId: targetDraft.templateId,
+          operations: targetOps,
+          force: false,
+          expectedRevision,
+          ...(actorSessionId ? { actorSessionId } : {}),
+          // #161：面板保存也必须带作用域（项目优先；没有项目时用打开的工作区），服务端按作用域 + 强制 validator 校验。
+          ...(project?.id ? { projectId: project.id } : {}),
+          ...(!project?.id && (project?.workspaceId ?? workspaceId) ? { workspaceId: project?.workspaceId ?? workspaceId } : {}),
+        },
+      })
+    } catch (error) {
+      setSaving(false)
+      const message = (error as Error).message || '保存没有成功，请再试一次'
+      setSaveBanner({ kind: 'error', message })
       return
     }
-    await onChanged()
-    setDirty(false)
-  }
-
-  // 切换器只换本页显示的模板；有未保存修改时先确认，避免静默丢弃。
-  const pickTemplate = (id: string) => {
-    if (!id || id === templateId) return
-    if (dirty && typeof window !== 'undefined' && !window.confirm('当前模板有未保存的修改，切换后会丢弃。继续？')) return
-    setPickerPinned(true)
-    setTemplateId(id)
-  }
-
-  // 新建模板：workflow.import（不传 templateId，服务端生成）→ 可选 project.workflows 登记 / 设默认 → 切到新模板。
-  const createTemplate = async (input: NewTemplateDraft, choice: TemplateRegisterChoice) => {
-    if (creating) return
-    setCreating(true)
-    try {
-      const r = await command<{ templateId: string; message: string }>({
-        op: 'workflow.import',
-        input: newTemplateImportInput(input),
-      })
-      if (!r.ok || !r.result) {
-        onError(r.error?.message ?? '新建模板失败')
+    setSaving(false)
+    if (!r.ok) {
+      const code = r.error?.code
+      const msg = r.error?.message ?? '保存没有成功，请再试一次'
+      // #161 并发安全：409 不静默覆盖。保留本地草稿，载入最新版本，由「重新应用修改」把本地操作应用到最新版本。
+      if (code === 'workflow_revision_conflict') {
+        holdDraftRef.current = true
+        setConflict({
+          fromRev: expectedRevision,
+          toRev: null,
+          base: structuredClone(draftBaseForSave),
+          localOps: targetOps,
+          showDiff: false,
+        })
+        await onChanged()
         return
       }
-      const created = r.result.templateId
-      const registerInput = projectWorkflowsInput(project, created, choice)
-      let registerError = ''
-      if (registerInput) {
-        const r2 = await command({ op: 'project.workflows', input: registerInput })
-        if (!r2.ok) registerError = r2.error?.message ?? '登记到项目失败'
+      // #161 受保护节点：以服务端拒绝为准；本机只用当前草稿与任务状态给出可定位的内联说明，不提供「强制删除」。
+      if (code === 'protected_node_in_use' || code === 'release_approval_pending') {
+        // 以当前草稿的受保护节点 + 在途任务定位（用户验收 / 发版审批 / 待发版 / 部署语义）；只做提示，仍以服务端拒绝为准。
+        const gate = waitingAtProtectedSteps(tickets, targetDraft.templateId, targetDraft.steps)[0]
+        setSaveBanner({
+          kind: 'protected',
+          message: msg,
+          ...(gate ? {
+            title: gate.title,
+            count: gate.tickets.length,
+            ticketId: gate.tickets[0]?.id,
+            stepId: gate.stepId,
+            acceptance: gate.acceptance === true,
+          } : {}),
+        })
+        return
       }
-      setNewOpen(false)
-      await onChanged()
-      setPickerPinned(true)
-      setTemplateId(created)
-      if (registerError) onError(`模板已创建，但登记到项目失败：${registerError}`)
-    } finally {
-      setCreating(false)
+      // #161 配额：内联提示 + 管理模板，不整页禁用；不误伤其它工作区。
+      if (code === 'workflow_too_large' || /上限/.test(msg)) {
+        setSaveBanner({ kind: 'quota', message: msg })
+        return
+      }
+      setSaveBanner({ kind: 'error', message: msg })
+      onError(msg)
+      return
     }
+    ownSaveRef.current = true
+    await onChanged()
+    setDirty(false)
+    setConflict(null)
+    setSavedSummary(summary.refreshed.length || summary.kept.length ? { ...summary, workflowId: targetDraft.templateId } : null)
+  }
+
+  // #161 冲突后：把本地操作重新应用到最新版本（不是拿旧草稿整份覆盖最新版本），成功即保存。
+  const reapplyConflict = async () => {
+    if (!conflict || conflict.toRev === null || !current) return
+    let next: WorkflowDef
+    try {
+      next = applyWorkflowOperations(current, conflict.localOps).def
+    } catch (error) {
+      const message = error instanceof WorkflowEditError
+        ? error.message
+        : (error as Error).message || '无法把本地修改应用到最新版本'
+      setConflict({ ...conflict, error: message })
+      return
+    }
+    // 重新应用后草稿基于最新版本（current），随后保存用它的 revision 做乐观锁。
+    draftBaseRef.current = {
+      templateId: current.templateId,
+      base: structuredClone(current),
+      revision: current.revision ?? 1,
+    }
+    setDraft(next)
+    setDirty(true)
+    setConflict(null)
+    await save(next)
+  }
+
+  // 切换器只换本页显示的模板；未保存的修改暂存在本页内存（不弹确认，也不静默丢弃）。
+  const pickTemplate = (id: string) => {
+    if (!id || id === templateId) return
+    if (dirty && current && draft) {
+      parkedRef.current.set(current.templateId, {
+        base: structuredClone(current),
+        draft: structuredClone(draft),
+        localOps: diffToOperations(current, draft),
+      })
+      setParkedNames((names) => ({ ...names, [current.templateId]: current.name || current.templateId }))
+    }
+    setPickerPinned(true)
+    setTemplateId(id)
+    setConflict(null)
+    setSaveBanner(null)
+    setSavedSummary(null)
+    setShowSavedTickets(false)
   }
 
   const badges = (s: WorkflowStepDef) => (
@@ -828,11 +1383,41 @@ export function WorkflowEditor({
   const editor = (
     <div className={`af-flow${expanded ? ' is-expanded' : ''}${presenting ? ' is-presenting' : ''}`}>
       <style>{CSS}</style>
+      {!expanded && !presenting && (
+        <FlowHead project={project}>
+          <button
+            type="button"
+            className="af-flow-btn is-ai"
+            onClick={() => onAskAi?.('adjust', { templateName: current.name, templateId: current.templateId, revision: current.revision })}
+            title="在项目会话里按你的描述调整这套流程；运行中的任务会同步到新流程"
+          >
+            <SparkIcon size={14} />让 AI 调整流程
+          </button>
+        </FlowHead>
+      )}
+      {aiError && (
+        <div className="af-flow-banner is-danger" role="alert">
+          <span className="af-flow-banner-icon" aria-hidden="true">×</span>
+          <div className="af-flow-banner-copy">
+            <strong>这次没有打开设计会话。</strong>
+            <span>{aiError}</span>
+          </div>
+          <div className="af-flow-banner-actions">
+            <button type="button" className="af-flow-btn" onClick={() => onRetryAi?.()}>
+              重试
+            </button>
+          </div>
+        </div>
+      )}
       <div className="af-flow-toolbar">
         <FlowTemplateField groups={groups} current={current} onChange={pickTemplate} keepPicker={pickerPinned} />
+        <span className="af-flow-rev-inline" title="当前模板版本号；保存时用它做并发校验">
+          rev {current.revision ?? 1}
+        </span>
         <button type="button" className="af-flow-btn" onClick={() => setNewOpen(true)} title="新建一套流程模板：可从零开始，也可复制当前模板">
           <Icon d={ICON.template} />新建模板
         </button>
+        <FlowSettings value={aiIntervention} onChanged={onChanged} onError={onError} />
         <div className="af-flow-tb-div" />
         <button type="button" className="af-flow-btn" onClick={addNode}>
           <Icon d={ICON.plus} />添加节点
@@ -858,13 +1443,199 @@ export function WorkflowEditor({
         <span className="af-flow-counts" style={{ fontSize: 10.5, color: 'var(--af-text-2)', whiteSpace: 'nowrap' }}>
           {draft.steps.length} 节点 · {draft.edges.length} 连线
         </span>
-        <button type="button" className="af-flow-btn" onClick={() => { setDraft(structuredClone(current)); setDirty(false); setSelection(null) }} disabled={!dirty}>
+        {!dirty && !saving && !conflict && (
+          <span className="af-flow-saved" role="status">
+            <Icon d={ICON.check} size={12} />已保存
+          </span>
+        )}
+        <button
+          type="button"
+          className="af-flow-btn"
+          onClick={() => {
+            draftBaseRef.current = { templateId: current.templateId, base: structuredClone(current), revision: current.revision ?? 1 }
+            setDraft(structuredClone(current))
+            setDirty(false)
+            setSelection(null)
+            setConflict(null)
+            setSaveBanner(null)
+            setSavedSummary(null)
+          }}
+          disabled={!dirty}
+        >
           {expanded ? '放弃修改' : '放弃'}
         </button>
-        <button type="button" className="af-flow-btn is-primary" onClick={() => void save()} disabled={!dirty || saving || !valid}>
+        <button
+          type="button"
+          className="af-flow-btn is-primary"
+          onClick={() => void save()}
+          disabled={!dirty || saving || !valid || conflict !== null}
+          title={conflict ? '先处理上方的版本冲突（重新应用修改）再保存' : undefined}
+        >
           <Icon d={ICON.save} />{saving ? '保存中…' : `保存${ops.length ? `（${ops.length}）` : ''}`}
         </button>
       </div>
+      {Object.entries(parkedNames)
+        .filter(([id]) => id !== current.templateId)
+        .map(([id, name]) => (
+          <div key={id} className="af-flow-banner" role="status">
+            <span className="af-flow-banner-icon" aria-hidden="true">↩</span>
+            <div className="af-flow-banner-copy">
+              <strong>「{name}」有未保存的修改，已暂存在本页。</strong>
+              <span>切回去可以继续编辑；不切回也不会丢。</span>
+            </div>
+            <div className="af-flow-banner-actions">
+              <button
+                type="button"
+                className="af-flow-btn"
+                onClick={() => {
+                  setPickerPinned(true)
+                  pickTemplate(id)
+                }}
+              >
+                切回继续编辑
+              </button>
+            </div>
+          </div>
+        ))}
+      {conflict && (
+        <div className="af-flow-banner is-warn" role="alert">
+          <span className="af-flow-banner-icon" aria-hidden="true">!</span>
+          <div className="af-flow-banner-copy">
+            <strong>
+              {conflict.toRev === null
+                ? '流程已被另一个会话更新；正在载入最新版本，你刚才的修改还在本地草稿里。'
+                : `流程已被另一个会话更新（rev ${conflict.fromRev} → ${conflict.toRev}）；最新版本已载入，你刚才的修改还在本地草稿里。`}
+            </strong>
+            <span>不会默默覆盖他人的修改。重新应用后再保存，若冲突节点已被删除会继续提示你。</span>
+            {conflict.error && <span style={{ color: 'var(--af-danger)' }}>{conflict.error}</span>}
+          </div>
+          <div className="af-flow-banner-actions">
+            <button
+              type="button"
+              className="af-flow-btn is-primary"
+              disabled={conflict.toRev === null || saving}
+              onClick={() => void reapplyConflict()}
+            >
+              重新应用修改
+            </button>
+            <button
+              type="button"
+              className="af-flow-btn"
+              aria-expanded={conflict.showDiff}
+              onClick={() => setConflict({ ...conflict, showDiff: !conflict.showDiff })}
+            >
+              查看差异
+            </button>
+          </div>
+          {conflict.showDiff && (
+            <div className="af-flow-banner-detail">
+              <span>本地修改（基于 rev {conflict.fromRev}，将重新应用到最新版本）：</span>
+              {conflict.localOps.length > 0 ? (
+                <ul>
+                  {conflict.localOps.map((op, i) => <li key={`${op.op}-${i}`}>{describeWorkflowOperation(op)}</li>)}
+                </ul>
+              ) : (
+                <span>当前没有可重新应用的操作。</span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {saveBanner && (
+        <div
+          className={`af-flow-banner ${saveBanner.kind === 'quota' ? 'is-warn' : saveBanner.kind === 'error' ? 'is-danger' : 'is-warn'}`}
+          role="alert"
+        >
+          <span className="af-flow-banner-icon" aria-hidden="true">
+            {saveBanner.kind === 'protected' ? '!' : '×'}
+          </span>
+          <div className="af-flow-banner-copy">
+            {saveBanner.kind === 'protected' ? (
+              <>
+                <strong title={saveBanner.message}>
+                  {saveBanner.title && saveBanner.count
+                    ? saveBanner.acceptance
+                      ? `「${saveBanner.title}」还有 ${saveBanner.count} 个任务在等你验收。`
+                      : `「${saveBanner.title}」还有 ${saveBanner.count} 个任务停在这一步。`
+                    : '这次调整涉及还在等待验收或审批的任务。'}
+                </strong>
+                <span>
+                  {saveBanner.acceptance
+                    ? '先完成这个任务里的验收；其他步骤的调整照常可以保存。'
+                    : '先处理这些任务里的验收或审批；其他步骤的调整照常可以保存。'}
+                </span>
+              </>
+            ) : saveBanner.kind === 'quota' ? (
+              <>
+                <strong>{workflows.length >= 100 ? '这个工作区的流程模板已满（100 个）。' : '这个工作区的流程模板空间不够了。'}</strong>
+                <span>可以精简或替换已有模板；其他工作区不受影响。</span>
+                {saveBanner.message && <span title={saveBanner.message}>可精简后重试；上限按本工作区单独计算。</span>}
+              </>
+            ) : (
+              <>
+                <strong>这次调整没有保存。</strong>
+                <span>{saveBanner.message}</span>
+              </>
+            )}
+          </div>
+          <div className="af-flow-banner-actions">
+            {saveBanner.kind === 'protected' && saveBanner.ticketId && onOpenTicket && (
+              <button type="button" className="af-flow-btn" onClick={() => onOpenTicket(saveBanner.ticketId!)}>
+                查看任务
+              </button>
+            )}
+            {saveBanner.kind === 'quota' && (
+              <button type="button" className="af-flow-btn" onClick={() => setManagerOpen(true)}>
+                管理模板
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {savedSummary && (
+        <div className="af-flow-banner is-success" role="status">
+          <span className="af-flow-banner-icon" aria-hidden="true"><Icon d={ICON.check} size={14} /></span>
+          <div className="af-flow-banner-copy">
+            <strong>已保存 · 调整已同步给进行中的任务。</strong>
+            <span>
+              {savedSummary.refreshed.length} 个进行中任务已接到新流程
+              {savedSummary.kept.length > 0 ? `；${savedSummary.kept.length} 个等你验收的任务保持原位` : ''}
+              。历史记录仍然可查。
+            </span>
+          </div>
+          <div className="af-flow-banner-actions">
+            <button
+              type="button"
+              className="af-flow-btn"
+              aria-expanded={showSavedTickets}
+              onClick={() => setShowSavedTickets((v) => !v)}
+            >
+              查看变更
+            </button>
+          </div>
+          {showSavedTickets && (
+            <div className="af-flow-banner-detail">
+              {savedSummary.refreshed.length > 0 && (
+                <div>
+                  <span>已接到新流程：</span>
+                  <ul>
+                    {savedSummary.refreshed.map((t) => <li key={t.id}>#{t.number} {t.title}</li>)}
+                  </ul>
+                </div>
+              )}
+              {savedSummary.kept.length > 0 && (
+                <div>
+                  <span>保持原位（等待验收 / 审批）：</span>
+                  <ul>
+                    {savedSummary.kept.map((t) => <li key={t.id}>#{t.number} {t.title}</li>)}
+                  </ul>
+                </div>
+              )}
+              <span>已归档 / 已完成的记录不会改写；历史节点与活动仍然可查。</span>
+            </div>
+          )}
+        </div>
+      )}
       {!valid && validation && (
         <div className="af-flow-validation" role="alert" title={validation.errors.join('；')}>
           <strong>流程图校验未通过</strong>
@@ -960,11 +1731,12 @@ export function WorkflowEditor({
                 const id = stepIdOf(s)
                 const p = posOf(id)
                 const selected = selection?.kind === 'step' && selection.id === id
+                const warn = saveBanner?.kind === 'protected' && saveBanner.stepId === id
                 return (
                   <div
                     key={id}
                     data-node={id}
-                    className={`af-flow-node${selected ? ' is-selected' : ''}${s.critical ? ' is-critical' : ''}${layoutAnim ? ' is-anim' : ''}`}
+                    className={`af-flow-node${selected ? ' is-selected' : ''}${warn ? ' is-warn' : ''}${s.critical ? ' is-critical' : ''}${layoutAnim ? ' is-anim' : ''}`}
                     style={{
                       left: p.x,
                       top: p.y,
@@ -1046,17 +1818,101 @@ export function WorkflowEditor({
           )}
         </div>
 
+        <div className="af-flow-steplist" aria-label="流程步骤列表">
+          <h3>{draft.name} · {draft.steps.length} 步</h3>
+          <ol>
+            {draft.steps.map((s, i) => {
+              const id = stepIdOf(s)
+              return (
+                <li key={id}>
+                  <span className="num">{i + 1}</span>
+                  <div className="copy">
+                    <strong>{s.title || s.name || id}</strong>
+                    <span>{roleLabel(s.assigneeRole) || '未指定角色'}{s.isStart ? ' · 入口' : ''}</span>
+                  </div>
+                  {s.gate && <span className="tag">gate</span>}
+                </li>
+              )
+            })}
+          </ol>
+        </div>
+
         {!presenting && (expanded || selection) ? inspectorEl : null}
       </div>
 
-      {newOpen && (
-        <NewTemplateDialog
-          source={current}
-          canRegister={!!project?.id}
-          busy={creating}
-          onCancel={() => setNewOpen(false)}
-          onSubmit={(input, choice) => void createTemplate(input, choice)}
-        />
+      {newTemplateDialog}
+      {managerOpen && (
+        <div className="af-flow-manager-mask" role="dialog" aria-modal="true" aria-label="管理模板" onClick={() => setManagerOpen(false)}>
+          <div className="af-flow-manager-panel" onClick={(e) => e.stopPropagation()}>
+            <strong>管理模板</strong>
+            <p className="af-flow-manager-warn">
+              这个{scopeInfo.where}共 {workflows.length} 套模板；上限按工作区单独计算。可以先删掉不再使用的模板腾出名额；仍被项目或进行中任务引用的模板会被安全拒绝并提示先迁移。
+            </p>
+            {managerError && (
+              <p className="af-flow-manager-warn" role="alert" style={{ color: 'var(--af-danger)' }}>{managerError}</p>
+            )}
+            <div className="af-flow-manager-list">
+              {workflows.map((w) => (
+                <div key={w.templateId} className="af-flow-manager-row">
+                  <div className="copy">
+                    <strong title={w.name}>{w.name || w.templateId}</strong>
+                    <span>
+                      {w.steps.length} 节点 · rev {w.revision ?? 1}
+                      {w.templateId === project?.defaultWorkflowId ? ' · 默认' : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="af-flow-btn"
+                    onClick={() => {
+                      // 走同一套切换逻辑：当前草稿未保存时先暂存，不因为从管理弹窗打开就丢失。
+                      setPickerPinned(true)
+                      pickTemplate(w.templateId)
+                      setManagerOpen(false)
+                    }}
+                  >
+                    打开
+                  </button>
+                  <button
+                    type="button"
+                    className="af-flow-btn"
+                    onClick={async () => {
+                      const r = await command({
+                        op: 'workflow.delete',
+                        input: {
+                          workflowId: w.templateId,
+                          ...(project?.id ? { projectId: project.id } : {}),
+                          ...(!project?.id && (project?.workspaceId ?? workspaceId) ? { workspaceId: project?.workspaceId ?? workspaceId } : {}),
+                        },
+                      })
+                      if (!r.ok) {
+                        setManagerError(r.error?.message ?? '删除模板没有成功')
+                        return
+                      }
+                      setManagerError(null)
+                      setManagerOpen(false)
+                      await onChanged()
+                    }}
+                    title="删除这个模板（仍被项目或在途任务引用时会安全拒绝）"
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="af-flow-btn" onClick={() => { setManagerOpen(false); setNewOpen(true) }}>
+                <Icon d={ICON.plus} />新建模板
+              </button>
+              <button type="button" className="af-flow-btn" onClick={() => { setManagerOpen(false); onImportTemplate?.() }}>
+                导入模板 JSON
+              </button>
+              <button type="button" className="af-flow-btn" onClick={() => setManagerOpen(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

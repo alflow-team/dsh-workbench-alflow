@@ -93,6 +93,13 @@ export interface RuntimeEffectIntent {
   /** Remote/ref/deployment target when it can be derived without storing credentials. */
   target?: string
   jobId?: string
+  /** #53：alflow_merge 的合并模式；运行账本 merge 核实器据此选 no-ff / squash 规则。 */
+  mode?: 'no-ff' | 'squash'
+  /**
+   * #53 审查 B-2：alflow_notify_user 的内容摘要 sha256(kind + '\n' + title + '\n' + message)。
+   * notify 自动核实按内容（不是 effectId 存在性）判定；缺失 → unknown（交 #35）。
+   */
+  messageHash?: string
 }
 
 export interface RuntimeEffectResult {
@@ -123,6 +130,8 @@ export interface RuntimeEffect {
      * 宿主确定性自动对账 = host。旧记录没有该字段，按 user 展示。
      */
     decidedBy?: EffectDecidedBy
+    /** #53：宿主自动核实使用的核实器（merge / push / notify / deploy）。 */
+    verifier?: string
   }
   /**
    * #35：宿主已把这条 unknown effect 交给任务 main 会话核实。

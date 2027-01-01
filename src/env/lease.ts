@@ -1,5 +1,5 @@
 // M13 租约的结构收敛：磁盘 / 导入文档里的坏数据变成合法租约，绝不带着坏数据落盘。
-import type { EnvDeviceLease, EnvLease, EnvLeaseStatus, EnvQueueEntry, EnvServiceLease, EnvStep } from '../domain/types'
+import type { EnvDeviceLease, EnvFailureCategory, EnvFailureInfo, EnvLease, EnvLeaseStatus, EnvQueueEntry, EnvRetryState, EnvServiceLease, EnvStep } from '../domain/types'
 import { isUnsafeRepositoryKey } from '../domain/preview-commits'
 
 const STATUSES: EnvLeaseStatus[] = ['waiting', 'provisioning', 'active', 'releasing', 'failed', 'released']
@@ -42,6 +42,35 @@ export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
   if (o.keep === true) lease.keep = true
   const error = text(o.error, 1000)
   if (error) lease.error = error
+  if (o.failure && typeof o.failure === 'object' && !Array.isArray(o.failure)) {
+    const f = o.failure as Record<string, unknown>
+    const categories: EnvFailureCategory[] = ['template_command', 'service_health', 'resource', 'timeout']
+    const step = text(f.step, 120)
+    if (categories.includes(f.category as EnvFailureCategory) && step) {
+      const info: EnvFailureInfo = { category: f.category as EnvFailureCategory, step }
+      const logTail = text(f.logTail, 2000)
+      if (logTail) info.logTail = logTail
+      const summary = text(f.summary, 1000)
+      if (summary) info.summary = summary
+      lease.failure = info
+    }
+  }
+  if (o.retry && typeof o.retry === 'object' && !Array.isArray(o.retry)) {
+    const r = o.retry as Record<string, unknown>
+    const attempts = int(r.attempts)
+    if (attempts !== undefined && attempts >= 0) {
+      const retry: EnvRetryState = { attempts }
+      const nextRetryAt = num(r.nextRetryAt)
+      if (nextRetryAt !== undefined) retry.nextRetryAt = nextRetryAt
+      const brokeAt = num(r.brokeAt)
+      if (brokeAt !== undefined) retry.brokeAt = brokeAt
+      const lastError = text(r.lastError, 1000)
+      if (lastError) retry.lastError = lastError
+      lease.retry = retry
+    }
+  }
+  const requestedBy = text(o.requestedBy, 120)
+  if (requestedBy) lease.requestedBy = requestedBy
   if (o.preview && typeof o.preview === 'object' && !Array.isArray(o.preview)) {
     const p = o.preview as Record<string, unknown>
     const runId = text(p.runId, 120)
@@ -56,6 +85,7 @@ export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
         ...(normalizeRepositoryCommits(p.commits) ? { commits: normalizeRepositoryCommits(p.commits) } : {}),
         startedAt,
         ...(text(p.artifactHash, 128) ? { artifactHash: text(p.artifactHash, 128) } : {}),
+        ...(text(p.basePath, 500) ? { basePath: text(p.basePath, 500) } : {}),
         ...(num(p.readyAt) !== undefined ? { readyAt: num(p.readyAt) } : {}),
       }
     }
@@ -98,6 +128,8 @@ export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
         name,
         ...(text(d.dsn, 500) ? { dsn: text(d.dsn, 500) } : {}),
         ...(text(d.path, 400) ? { path: text(d.path, 400) } : {}),
+        ...(d.orphaned === true ? { orphaned: true } : {}),
+        ...(d.reused === true ? { reused: true } : {}),
       }
     }
   }
@@ -165,7 +197,7 @@ export function normalizeEnvLease(raw: unknown): EnvLease | undefined {
       const name = text(s.name, 80)
       const at = num(s.at)
       if (!name || at === undefined) continue
-      steps.push({ name, at, ok: s.ok === true, ...(text(s.detail, 600) ? { detail: text(s.detail, 600) } : {}) })
+      steps.push({ name, at, ok: s.ok === true, ...(text(s.detail, 2000) ? { detail: text(s.detail, 2000) } : {}) })
     }
     if (steps.length) lease.steps = steps
   }

@@ -161,6 +161,9 @@ function normalizeEffect(value: unknown, fallbackId: string): RuntimeEffect | un
   const branch = optionalString(intentRaw?.branch)
   const target = optionalString(intentRaw?.target)
   const jobId = optionalString(intentRaw?.jobId)
+  const mode = optionalString(intentRaw?.mode)
+  // #53 审查 B-2：notify 自动核实靠 messageHash；落盘读回必须保留，否则重启后核实器只能 unknown。
+  const messageHash = optionalString(intentRaw?.messageHash)
   const intent: RuntimeEffectIntent = {
     kind: kind as RuntimeEffectIntent['kind'],
     toolName,
@@ -171,6 +174,8 @@ function normalizeEffect(value: unknown, fallbackId: string): RuntimeEffect | un
     ...(branch ? { branch } : {}),
     ...(target ? { target } : {}),
     ...(jobId ? { jobId } : {}),
+    ...(mode === 'squash' || mode === 'no-ff' ? { mode } : {}),
+    ...(messageHash ? { messageHash } : {}),
   }
   const resultRaw = recordOf(raw.result)
   const result: RuntimeEffectResult | undefined = resultRaw
@@ -184,6 +189,7 @@ function normalizeEffect(value: unknown, fallbackId: string): RuntimeEffect | un
     : undefined
   const confirmationRaw = recordOf(raw.confirmation)
   const decidedBy = optionalString(confirmationRaw?.decidedBy)
+  const confirmationVerifier = optionalString(confirmationRaw?.verifier)
   const confirmation = confirmationRaw && optionalString(confirmationRaw.outcome)
     && optionalString(confirmationRaw.evidence) && finiteInteger(confirmationRaw.confirmedAt) !== undefined
     ? {
@@ -191,6 +197,7 @@ function normalizeEffect(value: unknown, fallbackId: string): RuntimeEffect | un
         evidence: optionalString(confirmationRaw.evidence)!,
         confirmedAt: finiteInteger(confirmationRaw.confirmedAt)!,
         ...(decidedBy === 'main' || decidedBy === 'user' || decidedBy === 'host' ? { decidedBy: decidedBy as EffectDecidedBy } : {}),
+        ...(confirmationVerifier ? { verifier: confirmationVerifier } : {}),
       }
     : undefined
   const delegationRaw = recordOf(raw.delegation)
@@ -657,7 +664,7 @@ export class RuntimeStore {
 
   async confirmEffect(
     id: string,
-    input: { outcome: 'executed' | 'not_executed'; evidence: string; decidedBy?: EffectDecidedBy; now: number },
+    input: { outcome: 'executed' | 'not_executed'; evidence: string; decidedBy?: EffectDecidedBy; verifier?: string; now: number },
   ): Promise<RuntimeEffect | undefined> {
     return (await this.settleEffect(id, input)).effect
   }
@@ -668,7 +675,7 @@ export class RuntimeStore {
    */
   async settleEffect(
     id: string,
-    input: { outcome: 'executed' | 'not_executed'; evidence: string; decidedBy?: EffectDecidedBy; now: number },
+    input: { outcome: 'executed' | 'not_executed'; evidence: string; decidedBy?: EffectDecidedBy; verifier?: string; now: number },
   ): Promise<{ effect?: RuntimeEffect; alreadySettled: boolean }> {
     return this.update((state) => {
       const effect = state.effects[id]
@@ -685,6 +692,7 @@ export class RuntimeStore {
         evidence: input.evidence,
         confirmedAt: input.now,
         ...(input.decidedBy ? { decidedBy: input.decidedBy } : {}),
+        ...(input.verifier ? { verifier: input.verifier } : {}),
       }
       delete effect.delegation
       effect.updatedAt = input.now

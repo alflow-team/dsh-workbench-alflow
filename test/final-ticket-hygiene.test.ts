@@ -150,7 +150,7 @@ describe('A · superseded 轮次自动结算', () => {
 
     // blocked 带走 open round（此时 review 是当前节点，重新派一轮）
     await dispatch('review', 'child-2')
-    const blocked = await service.moveTicket({ ticketId, to: 'blocked', actor: 'main', reason: '先阻塞' })
+    const blocked = await service.moveTicket({ ticketId, to: 'blocked', blockedReport: { where: '测试阻塞', tried: [{ attempt: '已有尝试', outcome: '未能解决' }], why: '测试原因', whatYouMustDo: '请处理' }, actor: 'main', reason: '先阻塞' })
     const b = blocked.ticket.nodeSessions!.review!
     expect(b.state).toBe('superseded')
     expect(b.finishedAt).toBe(b.supersededAt)

@@ -1,7 +1,17 @@
 // M13 开通 / 拆除：按「库 → 设备 → 线上 → 服务」顺序开通，按「服务 → 设备 → 库」逆序拆除。
 // 每一步都记 EnvStep；失败时 best-effort 回滚已建资源，绝不把半成品留在机器上。
 import { join } from 'node:path'
-import type { EnvDbLease, EnvDeviceDef, EnvDeviceLease, EnvLease, EnvServiceLease, EnvStep, EnvTemplate } from '../domain/types'
+import type {
+  EnvDbLease,
+  EnvDeviceDef,
+  EnvDeviceLease,
+  EnvFailureCategory,
+  EnvFailureInfo,
+  EnvLease,
+  EnvServiceLease,
+  EnvStep,
+  EnvTemplate,
+} from '../domain/types'
 import { redactSecretValues, type EnvRuntime } from './runtime'
 import { envTemplateNeedsWorktree, renderTemplate, type TemplateVars } from './template'
 import {
@@ -39,8 +49,12 @@ export interface ProvisionInput {
   worktreePath?: string
   secrets: Record<string, string>
   baseEnv?: NodeJS.ProcessEnv
+  /** #150 D13：注入服务的 ALFLOW_PREVIEW_BASE_PATH（accountId 为空时缺省 = 不注入）。 */
+  previewBasePath?: string
   device?: EnvDeviceDef
   online?: { name: string; baseUrl?: string }
+  /** #58：上次释放 / 回滚没删掉的同票库；开通前先尝试删除（best-effort）。 */
+  orphanedDb?: EnvDbLease
 }
 
 export interface ProvisionResult {
@@ -51,6 +65,8 @@ export interface ProvisionResult {
   device?: EnvDeviceLease
   online?: { name: string; baseUrl?: string; heldAt: number }
   error?: string
+  /** #58：结构化失败诊断（成功时不存在）。 */
+  failure?: EnvFailureInfo
 }
 
 export interface TeardownInput {
@@ -72,11 +88,54 @@ export interface TeardownResult {
   error?: string
 }
 
+/** #58：按失败 step 名归类（PRD R4）。默认归为资源不可用。 */
+export function classifyEnvFailureStep(name: string): EnvFailureCategory {
+  if (name.startsWith('启动服务 ')) return 'service_health'
+  if (
+    name.startsWith('建库') ||
+    name.startsWith('初始化库') ||
+    name.startsWith('clone') ||
+    name.startsWith('启动 AVD') ||
+    name.startsWith('安装') ||
+    (name.startsWith('启动 ') && !name.startsWith('启动服务 ') && !name.startsWith('启动 iOS 模拟器'))
+  ) return 'template_command'
+  return 'resource'
+}
+
+/**
+ * #58：日志尾部统一格式——脱敏后按行取最后 20 行，单行 ≤300 字，总长 ≤2000 字。
+ * 先脱敏再截断，避免密钥被截成半段仍泄漏。
+ */
+export function redactedLogTail(text: string | undefined, secrets: readonly string[]): string | undefined {
+  if (!text?.trim()) return undefined
+  const redacted = redactSecretValues(text, secrets).replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+  if (!redacted.trim()) return undefined
+  const lines = redacted.split('\n').slice(-20).map((line) => [...line].slice(0, 300).join(''))
+  let tail = lines.join('\n')
+  const chars = [...tail]
+  if (chars.length > 2000) tail = chars.slice(-2000).join('')
+  return tail || undefined
+}
+
 class Steps {
   readonly list: EnvStep[] = []
-  constructor(private readonly rt: EnvRuntime) {}
+  /** #58：第一次失败步骤的结构化诊断（回滚步骤的失败不覆盖）。 */
+  failure?: EnvFailureInfo
+  constructor(
+    private readonly rt: EnvRuntime,
+    /** #58 B1 复审 L3：所有步骤明细统一脱敏（device / online / 模板命令的 stderr 也会落盘、上云）。 */
+    private readonly secrets: readonly string[] = [],
+  ) {}
   add(name: string, ok: boolean, detail?: string): void {
-    this.list.push({ at: this.rt.now(), name, ok, ...(detail ? { detail: detail.slice(0, 600) } : {}) })
+    const clipped = detail ? redactSecretValues(detail, this.secrets).slice(0, 2000) : undefined
+    this.list.push({ at: this.rt.now(), name, ok, ...(clipped ? { detail: clipped } : {}) })
+    if (!ok && !this.failure) {
+      this.failure = {
+        category: classifyEnvFailureStep(name),
+        step: name,
+        ...(clipped ? { summary: clipped.slice(0, 1000) } : {}),
+      }
+    }
   }
   async attempt(name: string, fn: () => Promise<string | void>): Promise<boolean> {
     try {
@@ -110,12 +169,11 @@ function envFor(
 /**
  * #9 P2-3：读服务日志尾部并对已知密钥值脱敏（读取时脱敏——子进程 env 带项目密钥，
  * 任何回显 env 的报错都可能进日志；日志文件本身由 runtime 收紧到 0600 / 目录 0700）。
+ * #58：改为按行取最后 20 行（单行 300、总长 2000）。
  */
 async function readRedactedLogTail(rt: EnvRuntime, logFile: string, secrets: readonly string[]): Promise<string | undefined> {
-  const text = await rt.readText?.(logFile, 4000).catch(() => undefined)
-  if (!text?.trim()) return undefined
-  const redacted = redactSecretValues(text, secrets).trim()
-  return redacted ? redacted.slice(-600) : undefined
+  const text = await rt.readText?.(logFile, 64_000).catch(() => undefined)
+  return redactedLogTail(text, secrets)
 }
 
 async function waitHealthy(
@@ -141,8 +199,16 @@ async function waitHealthy(
 /** 开通：库 → 设备 → 线上 → 服务。任一步失败即回滚已建资源并返回 ok=false。 */
 export async function provisionEnv(input: ProvisionInput): Promise<ProvisionResult> {
   const { runtime: rt, template } = input
-  const steps = new Steps(rt)
-  const result: ProvisionResult = { ok: false, steps: steps.list, services: [] }
+  const secretValues = Object.values(input.secrets ?? {})
+  const steps = new Steps(rt, secretValues)
+  const result: ProvisionResult = {
+    ok: false,
+    steps: steps.list,
+    services: [],
+    get failure() {
+      return steps.failure
+    },
+  }
   const vars: TemplateVars = { ...input.vars, DB_NAME: input.dbName }
   const deviceDef = input.device ?? template.device
   const adb = deviceDef?.adbPath ?? defaultAdbPath()
@@ -157,21 +223,64 @@ export async function provisionEnv(input: ProvisionInput): Promise<ProvisionResu
     return result
   }
 
+  // #58 R1-b：上次释放 / 回滚没删掉的同票库，开通前先清理（best-effort，失败不阻断）。
+  if (template.db && input.orphanedDb && input.orphanedDb.name === input.dbName) {
+    const cleanupSteps = new Steps(rt, secretValues)
+    await dropDb(input, { ...input.orphanedDb, orphaned: true }, cleanupSteps)
+    steps.list.push(...cleanupSteps.list)
+  }
+
   // 1) 库：每票独立库
   if (template.db) {
     const dbDef = template.db
     const lease: EnvDbLease = { kind: dbDef.kind, name: input.dbName }
     if (dbDef.dsnPattern) lease.dsn = renderTemplate(dbDef.dsnPattern, vars)
     if (dbDef.kind === 'command') {
+      let exists = false
+      if (dbDef.exists) {
+        const existsCmd = renderTemplate(dbDef.exists, vars)
+        try {
+          const probe = await rt.shell(existsCmd, { cwd: input.worktreePath, env: envFor(input), timeoutMs: 300_000 })
+          exists = probe.code === 0
+        } catch {
+          exists = false
+        }
+      }
       const create = renderTemplate(dbDef.create ?? '', vars)
-      const ok = await steps.attempt(`建库 ${input.dbName}`, async () => {
-        const r = await rt.shell(create, { cwd: input.worktreePath, env: envFor(input), timeoutMs: 300_000 })
-        if (r.code !== 0) throw new Error(`建库命令退出码 ${r.code}：${(r.stderr || r.stdout).trim()}`)
-        return create.slice(0, 200)
-      })
-      if (!ok) {
-        result.error = steps.list.at(-1)?.detail ?? '建库失败'
-        return result
+      if (exists) {
+        // #58 B1 复审 H2：复用的库不是这次建的，回滚时不能删。
+        lease.reused = true
+        steps.add(`建库 ${input.dbName}`, true, '已存在，复用')
+        result.db = lease
+      } else {
+        let r: { code: number; stdout: string; stderr: string } | undefined
+        let thrown: string | undefined
+        try {
+          r = await rt.shell(create, { cwd: input.worktreePath, env: envFor(input), timeoutMs: 300_000 })
+        } catch (error) {
+          thrown = error instanceof Error ? error.message : String(error)
+        }
+        if (r?.code === 0) {
+          steps.add(`建库 ${input.dbName}`, true, create.slice(0, 200))
+          result.db = lease
+        } else if (r && /already exists/i.test(`${r.stderr}\n${r.stdout}`)) {
+          lease.reused = true
+          steps.add(`建库 ${input.dbName}`, true, '已存在（create 报 already exists，按幂等处理）')
+          result.db = lease
+        } else {
+          const firstLine = ((r?.stderr || r?.stdout) ?? '').trim().split('\n')[0] ?? ''
+          const summary = redactSecretValues(thrown ?? `建库命令退出码 ${r?.code ?? '?'}：${firstLine}`, secretValues).slice(0, 1000)
+          const logTail = thrown ? undefined : redactedLogTail([r?.stdout ?? '', r?.stderr ?? ''].filter((part) => part.trim()).join('\n'), secretValues)
+          const detail = `${summary}${logTail ? `\n日志尾部（已脱敏）：\n${logTail}` : ''}`.slice(0, 2000)
+          steps.add(`建库 ${input.dbName}`, false, detail)
+          if (steps.failure) {
+            steps.failure.summary = summary
+            if (logTail) steps.failure.logTail = logTail
+          }
+          // #58 B1 复审 L2：建库命令本身失败，没有建出库，不做 drop（PG 不可达时 drop 也必然失败，只会多一条 orphaned 假记录）。
+          result.error = detail
+          return result
+        }
       }
     } else {
       const rel = renderTemplate(dbDef.pathPattern ?? '.alflow-env/t${TICKET_NUMBER}.db', vars)
@@ -181,34 +290,49 @@ export async function provisionEnv(input: ProvisionInput): Promise<ProvisionResu
         return result
       }
       const path = join(input.worktreePath, rel)
+      const sqliteExisted = await rt.exists(path).catch(() => false)
       const ok = await steps.attempt(`建库 ${path}`, async () => {
         await rt.mkdir(path.replace(/\/[^/]*$/, ''))
         await rt.touch(path)
         return rel
       })
       if (!ok) {
-        result.error = steps.list.at(-1)?.detail ?? '建库失败'
+        const detail = steps.list.at(-1)?.detail ?? '建库失败'
+        result.error = detail
         return result
       }
       lease.path = path
+      if (sqliteExisted) lease.reused = true
+      result.db = lease
     }
     for (const [i, command] of (dbDef.init ?? []).entries()) {
       const rendered = renderTemplate(command, vars)
+      let initSummary: string | undefined
+      let initTail: string | undefined
       const ok = await steps.attempt(`初始化库 #${i + 1}`, async () => {
         const r = await rt.shell(rendered, { cwd: input.worktreePath, env: envFor(input), timeoutMs: 600_000 })
-        if (r.code !== 0) throw new Error(`初始化命令退出码 ${r.code}：${(r.stderr || r.stdout).trim()}`)
+        if (r.code !== 0) {
+          initSummary = redactSecretValues(
+            `初始化命令退出码 ${r.code}：${(r.stderr || r.stdout).trim().split('\n')[0] ?? ''}`,
+            secretValues,
+          ).slice(0, 1000)
+          initTail = redactedLogTail([r.stdout, r.stderr].filter((part) => part.trim()).join('\n'), secretValues)
+          throw new Error(`${initSummary}${initTail ? `\n日志尾部（已脱敏）：\n${initTail}` : ''}`)
+        }
         return rendered.slice(0, 200)
       })
       if (!ok) {
         // 失败原因要在回滚前取：回滚会往 steps 里追加步骤，最后一条会变成回滚自己的记录。
         const detail = steps.list.at(-1)?.detail ?? '库初始化失败'
-        result.db = lease
+        if (steps.failure) {
+          if (initSummary) steps.failure.summary = initSummary
+          if (initTail) steps.failure.logTail = initTail
+        }
         await rollback(input, result, steps)
         result.error = detail
         return result
       }
     }
-    result.db = lease
   }
 
   // 2) 设备：MuMu 默认复用已注册实例（不 clone）；真机排队独占（只 reverse，不装不卸 App）
@@ -519,23 +643,33 @@ export async function provisionEnv(input: ProvisionInput): Promise<ProvisionResu
     const logFile = join(input.root, 'env', input.ticketId, `service-${def.name}.log`)
     // #9 P2-3：子进程 env 带项目密钥——日志头写入前脱敏，失败时读日志尾部也脱敏。
     const secretValues = Object.values(input.secrets ?? {})
+    let healthSummary: string | undefined
+    let healthTail: string | undefined
     const ok = await steps.attempt(`启动服务 ${def.name}:${port}`, async () => {
       await rt.mkdir(join(input.root, 'env', input.ticketId))
-      const { pid } = await rt.spawnShell(command, { cwd: input.worktreePath, env: envFor(input), logFile, redact: secretValues })
+      const serviceEnv = input.previewBasePath
+        ? envFor(input, { ALFLOW_PREVIEW_BASE_PATH: input.previewBasePath })
+        : envFor(input)
+      const { pid } = await rt.spawnShell(command, { cwd: input.worktreePath, env: serviceEnv, logFile, redact: secretValues })
       // 先记进 result.services：等健康失败时 rollback 才知道要停哪个进程（否则 pid 丢了，进程留在机器上）。
       const lease: EnvServiceLease = { name: def.name, port, pid, healthy: false, url: healthUrl ?? `http://127.0.0.1:${port}` }
       result.services.push(lease)
       try {
         await waitHealthy(rt, { healthUrl, port, timeoutSec: def.healthTimeoutSec ?? 90 })
       } catch (error) {
-        const tail = await readRedactedLogTail(rt, logFile, secretValues)
-        throw new Error(`${error instanceof Error ? error.message : String(error)}${tail ? `；服务日志尾部（已脱敏）：${tail}` : ''}`)
+        healthSummary = redactSecretValues(error instanceof Error ? error.message : String(error), secretValues)
+        healthTail = await readRedactedLogTail(rt, logFile, secretValues)
+        throw new Error(`${healthSummary}${healthTail ? `；服务日志尾部（已脱敏）：\n${healthTail}` : ''}`)
       }
       lease.healthy = true
       return `pid=${pid}${healthUrl ? ` health=${healthUrl}` : ''}`
     })
     if (!ok) {
       const detail = steps.list.at(-1)?.detail ?? `服务 ${def.name} 没有就绪`
+      if (steps.failure) {
+        if (healthSummary) steps.failure.summary = healthSummary.slice(0, 1000)
+        if (healthTail) steps.failure.logTail = healthTail
+      }
       await rollback(input, result, steps)
       result.error = detail
       return result
@@ -608,23 +742,32 @@ async function rollback(input: ProvisionInput, result: ProvisionResult, steps: S
     }
     result.device = undefined
   }
-  if (result.db) await dropDb(input, result.db, steps)
-  result.db = undefined
+  if (result.db) {
+    if (result.db.reused) {
+      // #58 B1 复审 H2：复用的既有库不属于这次开通，回滚不删；留 orphaned 记录供下次开通先清理（幂等建库）。
+      steps.add(`复用已存在的库 ${result.db.name}，回滚保留`, true, '不是这次新建的库，不在回滚时删除')
+      result.db = { ...result.db, orphaned: true }
+    } else {
+      const dropped = await dropDb(input, result.db, steps)
+      if (dropped) result.db = undefined
+      else result.db = { ...result.db, orphaned: true }
+    }
+  }
 }
 
-async function dropDb(input: TeardownInput | ProvisionInput, db: EnvDbLease, steps: Steps): Promise<void> {
+async function dropDb(input: TeardownInput | ProvisionInput, db: EnvDbLease, steps: Steps): Promise<boolean> {
   const { runtime: rt } = input
   if (db.kind === 'sqlite') {
-    if (!db.path) return
+    if (!db.path) return true
     await steps.attempt(`删库 ${db.path}`, async () => {
       await rt.removeFile(db.path!)
     })
-    return
+    return steps.list.at(-1)?.ok === true
   }
   const drop = input.template?.db?.drop
   if (!drop) {
     steps.add(`删库 ${db.name}`, true, '模板没有配 db.drop，保留库。')
-    return
+    return true
   }
   const vars: TemplateVars = { ...input.vars, DB_NAME: db.name }
   const command = renderTemplate(drop, vars)
@@ -633,12 +776,13 @@ async function dropDb(input: TeardownInput | ProvisionInput, db: EnvDbLease, ste
     if (r.code !== 0) throw new Error(`删库命令退出码 ${r.code}：${(r.stderr || r.stdout).trim()}`)
     return command.slice(0, 200)
   })
+  return steps.list.at(-1)?.ok === true
 }
 
 /** 拆除：服务 → 设备 → 库。best-effort，不抛。 */
 export async function teardownEnv(input: TeardownInput): Promise<TeardownResult> {
   const { runtime: rt, lease } = input
-  const steps = new Steps(rt)
+  const steps = new Steps(rt, Object.values(input.secrets ?? {}))
   const deviceDef = input.device ?? input.template?.device
   const adb = deviceDef?.adbPath ?? defaultAdbPath()
   const mumuTool = deviceDef?.mumuTool ?? defaultMumuTool()

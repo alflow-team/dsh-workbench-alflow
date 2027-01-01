@@ -125,6 +125,17 @@ export function createHostRuntimeRecovery(input: {
   onRecoverySummary?: (summary: RecoverySummary) => void | Promise<void>
   /** #35：本机 journal 里未结清的跨设备 sync hold，随确认指令一并交给 main。 */
   listSyncHolds?: (ticketId: string) => Promise<Array<{ targetKey: string; type: string }>>
+  /** #53：宿主按 intent 的只读核实器；能证实则自动结算，unknown 才走 #35。 */
+  verifyEffect?: (effect: RuntimeEffect) => Promise<{
+    outcome: 'executed' | 'not_executed' | 'unknown'
+    evidence: string
+    verifier?: string
+  }>
+  /** #53：自动核实结算后写活动流（actor=host，带证据）。 */
+  onAutoVerified?: (
+    effect: RuntimeEffect,
+    verdict: { outcome: 'executed' | 'not_executed'; evidence: string; verifier?: string },
+  ) => Promise<void>
   /**
    * #157：宿主内存调节器。critical 时整波推迟 —— 恢复波次要冷恢复 main / 子代理树 root，
    * 会把整段会话日志拉进宿主堆，正是 OOM 的放大器。
@@ -453,6 +464,8 @@ export function createHostRuntimeRecovery(input: {
         shouldResumeMain,
         resolveMain,
         ...(input.listSyncHolds ? { listSyncHolds: input.listSyncHolds } : {}),
+        ...(input.verifyEffect ? { verifyEffect: input.verifyEffect } : {}),
+        ...(input.onAutoVerified ? { onAutoVerified: input.onAutoVerified } : {}),
         delegate: async ({ sessionId, control }) => {
           // 与 alflow_reply_ticket 同一通道：运行中 steer / 空闲 queue；sessionController 可加载持久化会话。
           return sendSessionReply({ sessionId, kind: 'ticket', text: control.text, services: replyServices(), requestId: control.operationId })
@@ -700,5 +713,8 @@ export function createHostRuntimeRecovery(input: {
   return recovery
 }
 
-/** #35：运行时 unknown 后，延迟多久再扫一次（模型通常在这之内已按工具返回自行核实）。 */
-const UNKNOWN_EFFECT_WAVE_DELAY_MS = 120_000
+/**
+ * #53：运行时 unknown 后延迟一个心跳周期（15s）再扫一次：宿主先用只读核实器自结算，
+ * 仍 unknown 才走 #35 的 agent 委派（不再是 120s 等人）。
+ */
+const UNKNOWN_EFFECT_WAVE_DELAY_MS = 15_000

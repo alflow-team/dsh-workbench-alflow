@@ -406,5 +406,9 @@ export function sanitizeStoredWorkflow(raw: unknown): WorkflowDef | null {
   if (typeof raw.revision !== 'number' || !Number.isFinite(raw.revision)) delete out.revision
   if (raw.builtin === true) out.builtin = true
   else delete out.builtin
+  // #161：模板作用域（旧档可能缺省，由启动迁移补齐）。只接受非空字符串，控制字符折叠。
+  const workspaceId = typeof raw.workspaceId === 'string' ? foldAuditText(raw.workspaceId).slice(0, MAX_ID).trim() : ''
+  if (workspaceId) out.workspaceId = workspaceId
+  else delete out.workspaceId
   return out as unknown as WorkflowDef
 }

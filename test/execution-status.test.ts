@@ -160,6 +160,24 @@ describe('deriveExecutionStatus（列表 / 看板 / 详情同一份状态）', (
     })
   })
 
+  it('#96：只合并了关联仓（mergedAt / mergedRev 为空、repositoryMerges 非空）→ 等待推进；无任何合并记录 → 待派发', () => {
+    const rounds = [
+      round('code-review', { finishedAt: 2500, verdict: 'pass', summary: '[completed/pass] 复审通过' }),
+    ]
+    const secondaryOnly = ticket({
+      status: 'merge',
+      repositoryMerges: { 'repo-b': { mergedRev: 'abc123', mergedAt: 2600, pushed: true } },
+    })
+    expect(deriveExecutionStatus({ ticket: secondaryOnly, rounds })).toMatchObject({
+      kind: 'waiting_advance',
+      label: '等待推进',
+    })
+    expect(deriveExecutionStatus({ ticket: ticket({ status: 'merge' }), rounds })).toMatchObject({
+      kind: 'not_started',
+      label: '待派发',
+    })
+  })
+
   it('#131：没有未结束轮次时，main-only 的未读 feedback 不再让用户看到待用户反馈；canonical user 待办才算', () => {
     const t = ticket({ status: 'merge' })
     const rounds = [

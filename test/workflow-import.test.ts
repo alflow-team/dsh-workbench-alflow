@@ -61,7 +61,7 @@ beforeEach(async () => {
   await service.importWorkflow(flowA)
   // 工具层调用方归属（M-S2）：main-1 得是某个项目的 main 会话，否则 alflow_import_workflow 按
   // workflow_caller_not_orchestrator 拒绝（工具层测试走的是真实归属校验）。
-  const project = await service.createProject({ name: 'P0', defaultWorkflowId: 't-a' })
+  const project = await service.createProject({ name: 'P0', defaultWorkflowId: 't-a', creatorSessionId: 'main-1' })
   tools = new FakeTools()
   registerAlflowTools(tools, service, new Set(['main-1']))
 })
@@ -81,7 +81,7 @@ describe('导入覆盖保护（M-1）', () => {
     expect(stored.revision).toBeUndefined()
   })
 
-  it('显式 overwrite → revision +1、message 写明 revision 变化、写项目级活动；在途票快照刷新', async () => {
+  it('显式 overwrite → revision +1、message 写明 revision 变化、写项目级活动；#56 不改写在途票快照', async () => {
     const projectId = (await service.createProject({ name: 'P', defaultWorkflowId: 't-a' })).id
     const ticket = await service.createTicket({ creatorSessionId: 'main-1', projectId, title: '旧票' })
 
@@ -95,7 +95,7 @@ describe('导入覆盖保护（M-1）', () => {
       },
       { overwrite: true },
     )
-    expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2, refreshed: 1, needsMapping: [] })
+    expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2, refreshed: 0, needsMapping: [] })
     expect(overwritten.message).toContain('覆盖了模板 t-a（revision 1 → 2）')
 
     const stored = await workflowOf('t-a')
@@ -105,8 +105,8 @@ describe('导入覆盖保护（M-1）', () => {
     expect(state.activities.some((a) => (
       a.projectId === projectId && a.type === 'workflow' && a.text.includes('流程模板导入覆盖：t-a（revision 1 → 2）')
     ))).toBe(true)
-    // #24 FR-2：覆盖导入按 editWorkflow 同口径刷新未归档在途票的流程快照。
-    expect(state.tickets.find((t) => t.id === ticket.id)!.workflowSteps.map((s) => s.id)).toEqual(['spec', 'ship', 'verify'])
+    // #56：覆盖导入只 bump 模板 revision，不改写在途票快照（要统一请显式编辑 / 迁移）。
+    expect(state.tickets.find((t) => t.id === ticket.id)!.workflowSteps.map((s) => s.id)).toEqual(['spec', 'ship'])
 
     // 再覆盖一次：revision 继续 +1；输入里的 revision / builtin 不认。
     const again = await service.importWorkflow(
@@ -119,43 +119,55 @@ describe('导入覆盖保护（M-1）', () => {
     expect(latest.builtin).toBeUndefined()
   })
 
-  it('内置模板一律禁止覆盖（带不带 overwrite 都不行）；启动时给已有内置模板补标', async () => {
+  it('#161 模板不再有内置保护：随包模板可被覆盖（overwrite 放行）；导入 JSON 自带 builtin:true 不算数', async () => {
     await service.seedBuiltinTemplates([builtinFlow])
     expect((await workflowOf('t-builtin')).builtin).toBe(true)
 
-    await expect(service.importWorkflow({ ...builtinFlow, name: '冒充内置' }))
-      .rejects.toMatchObject({ code: 'workflow_builtin_protected' })
-    await expect(service.importWorkflow({ ...builtinFlow, name: '冒充内置' }, { overwrite: true }))
-      .rejects.toMatchObject({ code: 'workflow_builtin_protected' })
-    expect((await workflowOf('t-builtin')).name).toBe('内置流程')
-
-    // 老档里的内置模板没有 builtin 标记：seed（启动时跑）按随包模板 id 补上。
-    await store.update((state) => {
-      state.workflows.push({ ...builtinFlow, templateId: 't-legacy-builtin' })
-    })
-    await service.seedBuiltinTemplates([{ ...builtinFlow, templateId: 't-legacy-builtin' }])
-    expect((await workflowOf('t-legacy-builtin')).builtin).toBe(true)
+    // 模板由用户 / 会话在运行中创建与调整：内置模板同样可直接覆盖（不再 workflow_builtin_protected）。
+    const overwritten = await service.importWorkflow({ ...builtinFlow, name: '改内置' }, { overwrite: true })
+    expect(overwritten).toMatchObject({ templateId: 't-builtin', overwritten: true, revision: 2 })
+    const updated = await workflowOf('t-builtin')
+    expect(updated.name).toBe('改内置')
+    expect(updated.builtin).toBeUndefined()
 
     // 导入的 JSON 自带 builtin: true 不算数（builtin 只能由 seed 打标）。
     await service.importWorkflow({ ...flowA, templateId: 't-fake-builtin', builtin: true } as unknown as WorkflowDef)
     expect((await workflowOf('t-fake-builtin')).builtin).toBeUndefined()
   })
 
-  it('会话工具层 alflow_import_workflow 一律 host_confirmation_required；宿主命令（service.importWorkflow）保持撞 id 拒绝、overwrite 放行、内置保护', async () => {
-    const workflow = { templateId: 't-a', name: '工具覆盖', version: '2', steps: [{ id: 'only', title: '唯一' }], edges: [] }
+  it('#161 alflow_import_workflow 会话直写本工作区（不再 host_confirmation_required）：撞 id 拒绝、overwrite 放行并留 actorSessionId；跨工作区拒绝', async () => {
+    const workflow = {
+      templateId: 't-a',
+      name: '工具覆盖',
+      version: '2',
+      steps: [{ id: 'only', title: '唯一', isStart: true, assigneeRole: 'developer' }],
+      edges: [{ from: 'only', to: 'done' }],
+      completionModes: [{ id: 'done', name: '已完成' }],
+    }
 
-    const denied = await tool('alflow_import_workflow').execute({ workflow }, exec('main-1'))
-    expect(denied).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    // 撞 id（不传 overwrite）→ workflow_exists，零写入；不再 host_confirmation_required。
+    const collide = await tool('alflow_import_workflow').execute({ workflow }, exec('main-1'))
+    expect(collide).toMatchObject({ ok: false, error: { code: 'workflow_exists' } })
     expect((await workflowOf('t-a')).name).toBe('A 流程')
 
-    await expect(service.importWorkflow(workflow)).rejects.toMatchObject({ code: 'workflow_exists' })
-    const overwritten = await service.importWorkflow(workflow, { overwrite: true })
+    // overwrite 放行，成功写库并留 actorSessionId 审计。
+    const overwritten = await tool('alflow_import_workflow').execute({ workflow, overwrite: true }, exec('main-1'))
     expect(overwritten).toMatchObject({ ok: true, templateId: 't-a', overwritten: true, revision: 2 })
     expect(overwritten.message).toContain('覆盖了模板 t-a（revision 1 → 2）')
+    const audit = (await service.read()).state.activities.find((a) => (
+      a.type === 'workflow' && a.text.includes('流程模板导入覆盖：t-a（revision 1 → 2）')
+    ))
+    expect(audit?.actorSessionId).toBe('main-1')
 
-    await service.seedBuiltinTemplates([builtinFlow])
-    await expect(service.importWorkflow({ ...builtinFlow, name: '覆盖内置' }, { overwrite: true }))
-      .rejects.toMatchObject({ code: 'workflow_builtin_protected' })
+    // 跨工作区：ws-b 的模板不能被本工作区会话覆盖（零写入）。
+    await service.importWorkflow({ ...workflow, templateId: 't-b', name: 'B 模板' }, { workspaceId: 'ws-b' })
+    const denied = await tool('alflow_import_workflow').execute(
+      { workflow: { ...workflow, templateId: 't-b', name: '越权覆盖' }, overwrite: true },
+      exec('main-1'),
+    )
+    expect(denied).toMatchObject({ ok: false, error: { code: 'workflow_other_workspace' } })
+    expect((await workflowOf('t-b')).name).toBe('B 模板')
+    expect((await workflowOf('t-b')).workspaceId).toBe('ws-b')
   })
 })
 
@@ -217,7 +229,9 @@ describe('导入边界校验（M-2）', () => {
       { workflow: { name: '脏', steps: [{ id: 'a', title: 42 }] } },
       exec('main-1'),
     )
-    expect(viaTool).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    // #161：会话工具层同样走导入边界，直接返回可定位的 invalid_workflow（不再 host_confirmation_required）。
+    expect(viaTool).toMatchObject({ ok: false, error: { code: 'invalid_workflow' } })
+    expect(String(viaTool.error.message)).toContain('steps[0].title')
     const dirtyDirect = await service.importWorkflow({ name: '脏', steps: [{ id: 'a', title: 42 }] } as unknown as WorkflowDef)
       .catch((e: unknown) => e as { code: string; message: string })
     expect(dirtyDirect).toMatchObject({ code: 'invalid_workflow' })
@@ -372,12 +386,14 @@ describe('导入边界：禁止键（安全审查 L-S1）', () => {
     expect((await workflowOf('t-unknown-ok')).steps[0]).toMatchObject({ legacyField: 1 })
   })
 
-  it('会话工具层 host_confirmation_required；宿主命令（service.importWorkflow）同样拒绝禁止键', async () => {
+  it('#161 会话工具层与宿主命令同样拒绝禁止键（__proto__）', async () => {
     const viaTool = await tool('alflow_import_workflow').execute(
       { workflow: fromJson('{"templateId":"t-proto-tool","name":"x","version":"1","steps":[{"id":"a","__proto__":{"gate":true}}],"edges":[]}') },
       exec('main-1'),
     )
-    expect(viaTool).toMatchObject({ ok: false, error: { code: 'host_confirmation_required' } })
+    expect(viaTool).toMatchObject({ ok: false, error: { code: 'invalid_workflow' } })
+    expect(String(viaTool.error.message)).toContain('steps[0].__proto__')
+    expect((await service.read()).state.workflows.some((w) => w.templateId === 't-proto-tool')).toBe(false)
     const direct = await service.importWorkflow(
       fromJson('{"templateId":"t-proto-tool","name":"x","version":"1","steps":[{"id":"a","__proto__":{"gate":true}}],"edges":[]}') as unknown as WorkflowDef,
     ).catch((e: unknown) => e as { code: string; message: string })

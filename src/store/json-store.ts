@@ -15,8 +15,11 @@ import {
   normalizeOrchestratorOrphanAfterMs,
   normalizeOrchestratorProbeIntervalMs,
   normalizeUnboundRoundExpireMs,
+  normalizeWorktreeRetentionDays,
   type Activity,
   type AgentMessageKind,
+  type DiskUsageCandidate,
+  type DiskUsagePayload,
   type ExecMode,
   type InboxEvent,
   type InboxType,
@@ -30,6 +33,8 @@ import {
   type WorkObligation,
 } from '../domain/types'
 import { normalizeMaxConcurrentDispatches } from '../domain/rate-limit'
+import { remotePreviewIsHttpUrl } from '../domain/remote-preview'
+import { isAiIntervention, type AiDecisionRecord, type BlockedAttempt, type BlockedReport } from '../domain/ai-intervention'
 import { parseEnvTemplate } from '../env/template'
 import { normalizeEnvLease } from '../env/lease'
 import { isReservedRepositoryId, isUnsafeRepositoryKey } from '../domain/preview-commits'
@@ -51,7 +56,7 @@ import {
   normalizeMessageAction,
   trimInboxCapacity,
 } from '../domain/messages'
-import type { MessageAction, MessageRecipient, MessageSource, MessageStatus } from '../domain/types'
+import type { MessageAction, MessageRecipient, MessageSource, MessageStatus, WorkbenchSettings } from '../domain/types'
 
 export const SCHEMA_VERSION = 1 as const
 /** 磁盘布局版本：2 = index + tickets/<id>.json。 */
@@ -91,7 +96,7 @@ export function emptyStore(): Store {
  * 允许出现在任务活动流里的类型。同步引擎按它判断远端事件的 kind 是否该转成活动：
  * inbox / inbox.read / execution.* 等非活动 kind 各自有处理器，未知 kind 忽略。
  */
-export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'main_lease_takeover', 'main_lease_release', 'execution_device_transfer', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error', 'main', 'owner_rebound'] as const
+export const ACTIVITY_TYPES = ['created', 'transition', 'dispatch', 'worktree', 'setup', 'comment', 'result', 'commit', 'assigned', 'merge', 'secret', 'env', 'reply', 'mode', 'deploy', 'delivery', 'acceptance', 'release', 'workflow', 'takeover', 'main_lease_takeover', 'main_lease_release', 'execution_device_transfer', 'stop', 'generation_stale', 'side_effect_blocked', 'side_effect_reconciled', 'error', 'ai_decision', 'main', 'owner_rebound'] as const
 type ActivityType = (typeof ACTIVITY_TYPES)[number]
 
 export function isActivityType(value: unknown): value is ActivityType {
@@ -103,6 +108,51 @@ const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
 const EXEC_MODES: readonly ExecMode[] = ['default', 'plan', 'goal']
+
+/** #155：AI 自主决策审计载荷（活动白名单字段；缺字段不补默认、不猜测）。 */
+export function normalizeAiDecisionRecord(value: unknown): AiDecisionRecord | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const o = value as Record<string, unknown>
+  const source = text(o.source, 120).trim()
+  const request = text(o.request, 4000).trim()
+  const decision = text(o.decision, 4000).trim()
+  const rationale = text(o.rationale, 8000).trim()
+  const tier = isAiIntervention(o.tier) ? o.tier : undefined
+  if (!source && !request && !decision && !rationale && !tier) return undefined
+  return {
+    ...(source ? { source } : {}),
+    ...(request ? { request } : {}),
+    ...(decision ? { decision } : {}),
+    ...(rationale ? { rationale } : {}),
+    ...(tier ? { tier } : {}),
+  }
+}
+
+/** #155：blocked 四要素报告（写入侧校验；持久化只保留合法完整报告）。 */
+function normalizeBlockedReport(value: unknown): BlockedReport | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const o = value as Record<string, unknown>
+  const where = text(o.where, 2000).trim()
+  const why = text(o.why, 4000).trim()
+  const whatYouMustDo = text(o.whatYouMustDo, 2000).trim()
+  const tried: BlockedAttempt[] = []
+  for (const item of list(o.tried)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const raw = item as Record<string, unknown>
+    const attempt = text(raw.attempt, 2000).trim()
+    const outcome = text(raw.outcome, 2000).trim()
+    const evidence = text(raw.evidence, 4000).trim()
+    if (!attempt && !outcome && !evidence) continue
+    tried.push({ attempt: attempt || outcome, ...(outcome ? { outcome } : {}), ...(evidence ? { evidence } : {}) })
+  }
+  if (!where || !why || !whatYouMustDo || tried.length === 0) return undefined
+  return {
+    where, tried, why, whatYouMustDo,
+    ...(text(o.nodeId, 120).trim() ? { nodeId: text(o.nodeId, 120).trim() } : {}),
+    ...(typeof o.round === 'number' && Number.isSafeInteger(o.round) ? { round: o.round } : {}),
+    ...(num(o.at) ? { at: num(o.at) } : {}),
+  }
+}
 
 /**
  * 活动必须在所有写路径上收敛。同步拉取会直接 push 远端事件，不能只依赖
@@ -119,7 +169,9 @@ export function pruneActivities(activities: readonly Activity[]): Activity[] {
       ? `ticket:${activity.ticketId}`
       : activity.projectId
         ? `project:${activity.projectId}`
-        : undefined
+        : activity.workspaceId
+          ? `workspace:${activity.workspaceId}`
+          : undefined
     if (!scope) continue
     const limit = activity.ticketId ? ACTIVITY_PER_TICKET : ACTIVITY_PER_PROJECT
     const count = counts.get(scope) ?? 0
@@ -333,6 +385,7 @@ function normalizePreviewRuns(raw: unknown): Ticket['previewRuns'] {
         ...(normalizeRepositoryCommits(o.commits) ? { commits: normalizeRepositoryCommits(o.commits) } : {}),
         status,
         ...(text(o.artifactHash, 128) ? { artifactHash: text(o.artifactHash, 128) } : {}),
+        ...(text(o.basePath, 500) ? { basePath: text(o.basePath, 500) } : {}),
         ...(Array.isArray(o.services) ? { services: o.services as NonNullable<Ticket['previewRuns']>[number]['services'] } : {}),
         ...(o.db && typeof o.db === 'object' && !Array.isArray(o.db) ? { db: o.db as NonNullable<Ticket['previewRuns']>[number]['db'] } : {}),
         ...(o.device && typeof o.device === 'object' && !Array.isArray(o.device)
@@ -346,6 +399,57 @@ function normalizePreviewRuns(raw: unknown): Ticket['previewRuns'] {
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .slice(-20)
+}
+
+/** #150 S2：远程预览控件状态（ticket.remotePreview）的结构收敛。 */
+export function normalizeRemotePreview(raw: unknown): Ticket['remotePreview'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const o = raw as Record<string, unknown>
+  const states = ['unpaired', 'idle', 'building', 'uploading', 'deploying', 'waiting', 'ready', 'expired', 'limited', 'failed']
+  if (!states.includes(o.state as string)) return undefined
+  const out: NonNullable<Ticket['remotePreview']> = { state: o.state as NonNullable<Ticket['remotePreview']>['state'] }
+  if (o.readyMode === 'remote' || o.readyMode === 'local') out.readyMode = o.readyMode
+  if (o.readyReason === 'storage' || o.readyReason === 'active' || o.readyReason === 'incompatible' || o.readyReason === 'too_large') out.readyReason = o.readyReason
+  if (o.failedReason === 'build' || o.failedReason === 'network' || o.failedReason === 'server' || o.failedReason === 'invalid_query') out.failedReason = o.failedReason
+  // 中-1：归一化也只保留 http(s) 链接，丢同步来的 javascript: / file:。
+  if (typeof o.url === 'string' && remotePreviewIsHttpUrl(o.url.trim())) out.url = o.url.trim().slice(0, 1000)
+  for (const key of ['expiresAt', 'retryCount', 'retryAt', 'max', 'sizeBytes', 'sent', 'total', 'progressAt', 'since', 'queuePosition', 'changedAt'] as const) {
+    if (typeof o[key] === 'number' && Number.isFinite(o[key] as number)) out[key] = o[key] as number
+  }
+  for (const key of ['runId', 'basePath', 'siteKey', 'error'] as const) {
+    const value = text(o[key], key === 'error' ? 500 : 300)
+    if (value) out[key] = value
+  }
+  if (o.phase === 'build' || o.phase === 'serve' || o.phase === 'queue') out.phase = o.phase
+  if (o.waitingFor === 'upload' || o.waitingFor === 'incompatible' || o.waitingFor === 'storage' || o.waitingFor === 'active' || o.waitingFor === 'too_large') out.waitingFor = o.waitingFor
+  if (o.notice && typeof o.notice === 'object' && !Array.isArray(o.notice)) {
+    const n = o.notice as Record<string, unknown>
+    const count = typeof n.count === 'number' && Number.isFinite(n.count) ? Math.max(0, Math.floor(n.count)) : 0
+    const tickets = Array.isArray(n.tickets)
+      ? n.tickets
+          .map((item) => {
+            if (typeof item === 'string') return { ticketId: item.slice(0, 120) }
+            if (!item || typeof item !== 'object') return null
+            const t = item as Record<string, unknown>
+            const ticketId = text(t.ticketId, 120)
+            if (!ticketId) return null
+            const number = typeof t.number === 'number' && Number.isFinite(t.number) ? t.number : undefined
+            return { ticketId, ...(number !== undefined ? { number } : {}) }
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+          .slice(0, 50)
+      : []
+    if (count > 0) out.notice = { count, tickets }
+  }
+  if (o.quota && typeof o.quota === 'object' && !Array.isArray(o.quota)) {
+    const q = o.quota as Record<string, unknown>
+    const quota: NonNullable<Ticket['remotePreview']>['quota'] = {}
+    for (const key of ['used', 'quota', 'max', 'active', 'maxActive'] as const) {
+      if (typeof q[key] === 'number' && Number.isFinite(q[key] as number)) quota[key] = q[key] as number
+    }
+    if (Object.keys(quota).length) out.quota = quota
+  }
+  return out
 }
 
 function normalizeFunctionalTest(raw: unknown): Ticket['functionalTest'] {
@@ -833,6 +937,18 @@ export function sanitizeStore(raw: unknown): Store {
         baseBranch: text(o?.baseBranch, 200) || undefined,
         releaseBranch: text(o?.releaseBranch, 200) || undefined,
         defaultWorkflowId: text(o?.defaultWorkflowId, 120) || undefined,
+        // #161：创建会话 / 首会话引导记录。
+        ...(text(o?.creatorSessionId, 120) ? { creatorSessionId: text(o?.creatorSessionId, 120) } : {}),
+        ...(o?.builderOnboarding && typeof o.builderOnboarding === 'object' && !Array.isArray(o.builderOnboarding)
+          ? {
+              builderOnboarding: {
+                ...(text((o.builderOnboarding as Record<string, unknown>).sessionId, 120)
+                  ? { sessionId: text((o.builderOnboarding as Record<string, unknown>).sessionId, 120) }
+                  : {}),
+                deliveredAt: num((o.builderOnboarding as Record<string, unknown>).deliveredAt) || Date.now(),
+              },
+            }
+          : {}),
         // 项目多流程 / 自动化绑定：白名单漏掉会落盘即丢（#18）。
         ...(normalizeProjectWorkflowIds(o?.workflowIds).length
           ? { workflowIds: normalizeProjectWorkflowIds(o?.workflowIds) }
@@ -849,6 +965,13 @@ export function sanitizeStore(raw: unknown): Store {
         setupCommands: list(o?.setupCommands).map((c) => text(c, 500)).filter(Boolean),
         ...(o?.envTemplate !== undefined ? { envTemplate: normalizeProjectEnvTemplate(o.envTemplate) } : {}),
         ...(o?.delivery !== undefined ? { delivery: o.delivery as Project['delivery'] } : {}),
+        // #59：漏白名单会落盘即丢。非法值按未设置处理（继承全局 / 默认值）。
+        ...(normalizeWorktreeRetentionDays(o?.worktreeRetentionDays) !== undefined
+          ? { worktreeRetentionDays: normalizeWorktreeRetentionDays(o.worktreeRetentionDays) }
+          : {}),
+        ...(normalizeDiskWarnBytes(o?.diskThresholdBytes) !== undefined
+          ? { diskThresholdBytes: normalizeDiskWarnBytes(o.diskThresholdBytes) }
+          : {}),
         createdAt: num(o?.createdAt) || Date.now(),
         archived: o?.archived === true,
       }
@@ -878,6 +1001,17 @@ export function sanitizeStore(raw: unknown): Store {
         assigneeRole: text(o?.assigneeRole, 120) || undefined,
         workflowId: text(o?.workflowId, 120),
         workflowVersion: text(o?.workflowVersion, 40) || undefined,
+        ...(typeof o?.workflowRevision === 'number'
+          && Number.isSafeInteger(o.workflowRevision)
+          && o.workflowRevision >= 1
+          ? { workflowRevision: o.workflowRevision }
+          : {}),
+        ...(typeof o?.workflowMigratedAt === 'number'
+          && Number.isSafeInteger(o.workflowMigratedAt)
+          && o.workflowMigratedAt >= 0
+          ? { workflowMigratedAt: o.workflowMigratedAt }
+          : {}),
+        ...(text(o?.workflowMigratedFrom, 120) ? { workflowMigratedFrom: text(o?.workflowMigratedFrom, 120) } : {}),
         workflowSteps: list(o?.workflowSteps) as Ticket['workflowSteps'],
         workflowEdges: list(o?.workflowEdges) as Ticket['workflowEdges'],
         ...(normalizeCompletionModes(o?.workflowCompletionModes).length
@@ -885,6 +1019,8 @@ export function sanitizeStore(raw: unknown): Store {
           : {}),
         // L-S6：显式发版票标记（只由流程 kind='release' 快照写入）；白名单漏掉会落盘即丢。
         ...(o?.releaseTicket === true ? { releaseTicket: true } : {}),
+        // #158：建发版票时通过版本硬检查的目标版本（共享字段；白名单漏掉会落盘即丢）。
+        ...(text(o?.releaseVersion, 80) ? { releaseVersion: text(o?.releaseVersion, 80) } : {}),
         // #70 v3.5：票级持久化发版审批意图（单调置位，白名单漏掉会落盘 / 重启即丢锚）。
         ...(o?.releaseApprovalRequired === true ? { releaseApprovalRequired: true } : {}),
         // #70 v3.7（M9）：曾在带 release 审批门禁快照里的单调标记（白名单漏掉会落盘 / 重启即丢锚）。
@@ -950,9 +1086,19 @@ export function sanitizeStore(raw: unknown): Store {
           ? { repositoryWorktrees: o.repositoryWorktrees as Ticket['repositoryWorktrees'] }
           : {}),
         ...(normalizeRepositoryMerges(o?.repositoryMerges) ? { repositoryMerges: normalizeRepositoryMerges(o?.repositoryMerges) } : {}),
+        ...(o?.mergeAlreadyContained && typeof o.mergeAlreadyContained === 'object' && !Array.isArray(o.mergeAlreadyContained)
+          && text((o.mergeAlreadyContained as Record<string, unknown>).containedBy, 80)
+          ? {
+              mergeAlreadyContained: {
+                containedBy: text((o.mergeAlreadyContained as Record<string, unknown>).containedBy, 80)!,
+                at: num((o.mergeAlreadyContained as Record<string, unknown>).at) || Date.now(),
+              },
+            }
+          : {}),
         ...(o?.envOverride !== undefined ? { envOverride: parseEnvTemplate(o.envOverride).template } : {}),
         ...(normalizeEnvLease(o?.env) ? { env: normalizeEnvLease(o?.env) } : {}),
         ...(normalizePreviewRuns(o?.previewRuns) ? { previewRuns: normalizePreviewRuns(o?.previewRuns) } : {}),
+        ...(normalizeRemotePreview(o?.remotePreview) ? { remotePreview: normalizeRemotePreview(o?.remotePreview) } : {}),
         ...(normalizeFunctionalTest(o?.functionalTest) ? { functionalTest: normalizeFunctionalTest(o?.functionalTest) } : {}),
         ...(normalizeAcceptance(o?.acceptance) ? { acceptance: normalizeAcceptance(o?.acceptance) } : {}),
         ...(normalizeStagingRegression(o?.stagingRegression)
@@ -978,6 +1124,8 @@ export function sanitizeStore(raw: unknown): Store {
         ...(normalizeAutoAdvance(o?.autoAdvance) ? { autoAdvance: normalizeAutoAdvance(o.autoAdvance)! } : {}),
         ...(o?.delivery !== undefined ? { delivery: o.delivery as Ticket['delivery'] } : {}),
         blockedFrom: text(o?.blockedFrom, 120) || undefined,
+        ...(normalizeBlockedReport(o?.blockedReport) ? { blockedReport: normalizeBlockedReport(o.blockedReport) } : {}),
+        ...(o?.blockedBy === 'env-circuit-break' ? { blockedBy: 'env-circuit-break' as const } : {}),
         waitReason: ['waiting_human', 'waiting_env', 'no_agent', 'agent_died', 'waiting_host'].includes(o?.waitReason as string)
           ? (o!.waitReason as Ticket['waitReason'])
           : undefined,
@@ -1030,11 +1178,14 @@ export function sanitizeStore(raw: unknown): Store {
       const o = a as Record<string, unknown>
       const ticketId = text(o?.ticketId, 120)
       const projectId = text(o?.projectId, 120)
-      if (!ticketId && !projectId) return null
+      // #161：工作区级模板审计活动（无项目的作用域）也保留，不能因为没有 projectId 被丢。
+      const workspaceId = text(o?.workspaceId, 240)
+      if (!ticketId && !projectId && !workspaceId) return null
       return {
         id: text(o?.id, 120) || randomUUID(),
         ticketId: ticketId || undefined,
         projectId: projectId || undefined,
+        ...(workspaceId ? { workspaceId } : {}),
         type: (ACTIVITY_TYPES as readonly string[]).includes(text(o?.type, 40))
           ? (text(o?.type, 40) as ActivityType)
           : 'comment',
@@ -1071,6 +1222,13 @@ export function sanitizeStore(raw: unknown): Store {
         ...(Array.isArray(o?.outputs)
           ? { outputs: (o.outputs as unknown[]).filter((item): item is string => typeof item === 'string').map((item) => text(item, 1024)).filter(Boolean).slice(0, 50) }
           : {}),
+        // #155：AI 自主决策的结构化审计载荷（落盘 / 同步白名单，缺失则前端降级用 text）。
+        ...(normalizeAiDecisionRecord(o?.aiDecision) ? { aiDecision: normalizeAiDecisionRecord(o.aiDecision) } : {}),
+        // #53：副作用活动语义去重键与宿主自动流转幂等键；落盘白名单必须带上，否则重启后丢失。
+        ...(text(o?.effectId, 400) ? { effectId: text(o?.effectId, 400) } : {}),
+        ...(text(o?.transitionKey, 400) ? { transitionKey: text(o?.transitionKey, 400) } : {}),
+        // #53 审查 S-1：本机宿主审计密封只在本机落盘（远端同步的活动不会带这个字段）。
+        ...(o?.hostAudit === true ? { hostAudit: true as const } : {}),
       }
     })
     .filter((a): a is NonNullable<typeof a> => a !== null)
@@ -1118,12 +1276,14 @@ export function sanitizeStore(raw: unknown): Store {
       // M30：title / kind / nodeId 只属于 agent_message；canonical 记录（任意 legacy type）都保留这些字段。
       const isMessage = inboxType === 'agent_message'
       const isAttention = inboxType === 'user_action_required'
+      // #58：env_failed / env_ready 同 dedupeKey 合并计数；dedupeKey / count / lastAt 跨重启保留。
+      const isEnv = inboxType === 'env_failed' || inboxType === 'env_ready'
       const title = registeredQueue || isMessage ? text(o?.title, 80) || undefined : undefined
       const nodeId = registeredQueue || isMessage || isAttention ? text(o?.nodeId, 120) || undefined : undefined
       const round = (registeredQueue || isAttention) && typeof o?.round === 'number' && Number.isSafeInteger(o.round) ? o.round : undefined
       const reason = (registeredQueue || isAttention) ? text(o?.reason, 80) || undefined : undefined
       // #42 D3：host 的 info 收件箱提示（agent_message）也要跨重启保留 dedupeKey 做同票去重。
-      const dedupeKey = registeredQueue || isAttention || isMessage ? text(o?.dedupeKey, 240) || undefined : undefined
+      const dedupeKey = registeredQueue || isAttention || isMessage || isEnv ? text(o?.dedupeKey, 240) || undefined : undefined
       const kindRaw = registeredQueue || isMessage ? text(o?.kind, 40) : ''
       const kind = (AGENT_MESSAGE_KINDS as readonly string[]).includes(kindRaw)
         ? (kindRaw as AgentMessageKind)
@@ -1220,6 +1380,10 @@ export function sanitizeStore(raw: unknown): Store {
       const effectiveType = degradedMessageType && inboxType === 'task_stuck' ? 'task_stuck' as InboxType : inboxType
       const detailMax = canonicalRecipient ? (canonicalRecipient === 'user' ? 1000 : 2000) : (isMessage ? 2000 : 1000)
       const emitKind = registeredQueue ? (kind ?? registeredQueue.legacyKind) : isMessage ? (kind ?? ('info' as AgentMessageKind)) : undefined
+      const count = isEnv && typeof o?.count === 'number' && Number.isSafeInteger(o.count) && o.count >= 1 ? o.count : undefined
+      const lastAt = isEnv && typeof o?.lastAt === 'number' && Number.isSafeInteger(o.lastAt) && o.lastAt >= 0 ? o.lastAt : undefined
+      // #59：只有 disk_usage 携带结构化清单；其它类型即使档里有 payload 也剔除。
+      const payload = inboxType === 'disk_usage' ? normalizeDiskUsagePayload(o?.payload) : undefined
       return {
         id: text(o?.id, 120) || randomUUID(),
         type: effectiveType,
@@ -1260,6 +1424,21 @@ export function sanitizeStore(raw: unknown): Store {
         ...(legacyMigratedAtRaw ? { legacyMigratedAt: legacyMigratedAtRaw } : {}),
         ...(migratedFrom ? { migratedFrom } : {}),
         ...(degradedMessageType ? { degradedMessageType } : {}),
+        ...(text(o?.effectId, 200) ? { effectId: text(o?.effectId, 200) } : {}),
+        // #53 审查 B-2：notify 内容核实的 messageHash 与写入会话必须随收件箱落盘，否则重启后核实器判不出。
+        ...(Array.isArray(o?.messageHashes)
+          ? {
+              messageHashes: (o.messageHashes as unknown[])
+                .filter((item): item is string => typeof item === 'string')
+                .map((item) => text(item, 100))
+                .filter(Boolean)
+                .slice(-20),
+            }
+          : {}),
+        ...(text(o?.actorSessionId, 200) ? { actorSessionId: text(o?.actorSessionId, 200) } : {}),
+        ...(count !== undefined ? { count } : {}),
+        ...(lastAt !== undefined ? { lastAt } : {}),
+        ...(payload ? { payload } : {}),
       } satisfies InboxEvent
     })
     .filter((e): e is InboxEvent => e !== null)
@@ -1291,6 +1470,8 @@ export function sanitizeStore(raw: unknown): Store {
   const maxConcurrentDispatches = normalizeMaxConcurrentDispatches(settingsRaw?.maxConcurrentDispatches)
   // #112 R2：held 超时阈值（毫秒）；非法值按未设置处理（回退默认 10 分钟）。
   const heldReleaseMs = normalizeHeldReleaseMs(settingsRaw?.heldReleaseMs)
+  // #155：AI 介入频率（三档枚举；非法值按未设置处理 = 有疑必问）。
+  const aiIntervention = isAiIntervention(settingsRaw?.aiIntervention) ? settingsRaw.aiIntervention : undefined
   const tombstones = list(r.tombstones)
     .map((item): SyncTombstone | null => {
       const o = (item ?? {}) as Record<string, unknown>
@@ -1338,7 +1519,9 @@ export function sanitizeStore(raw: unknown): Store {
     obligations,
     ...(diskWarnBytes || cleanupAfterDays || syncEnabled || syncServerUrl || syncProjectIds !== undefined
       || unboundRoundExpireMs || envReconcileMode
-      || orchestratorOrphanAfterMs || orchestratorProbeIntervalMs || dispatchQueueAlertAfterMs || implicitOrchestratorInherit === false || maxConcurrentDispatches || heldReleaseMs
+      || orchestratorOrphanAfterMs || orchestratorProbeIntervalMs || dispatchQueueAlertAfterMs || implicitOrchestratorInherit === false || maxConcurrentDispatches || heldReleaseMs || aiIntervention
+      || (r as { settings?: { workflowWorkspaceMigrationVersion?: unknown } }).settings?.workflowWorkspaceMigrationVersion !== undefined
+      || (r as { settings?: { workflowWorkspaceMigrationReport?: unknown } }).settings?.workflowWorkspaceMigrationReport !== undefined
       ? {
           settings: {
             ...(diskWarnBytes ? { diskWarnBytes } : {}),
@@ -1354,9 +1537,85 @@ export function sanitizeStore(raw: unknown): Store {
             ...(implicitOrchestratorInherit === false ? { implicitOrchestratorInherit: false } : {}),
             ...(maxConcurrentDispatches ? { maxConcurrentDispatches } : {}),
             ...(heldReleaseMs ? { heldReleaseMs } : {}),
+            ...(aiIntervention ? { aiIntervention } : {}),
+            ...(typeof (r as { settings?: { workflowWorkspaceMigrationVersion?: unknown } }).settings?.workflowWorkspaceMigrationVersion === 'number'
+              ? { workflowWorkspaceMigrationVersion: (r as { settings: { workflowWorkspaceMigrationVersion: number } }).settings.workflowWorkspaceMigrationVersion }
+              : {}),
+            ...((r as { settings?: { workflowWorkspaceMigrationReport?: unknown } }).settings?.workflowWorkspaceMigrationReport
+              ? { workflowWorkspaceMigrationReport: (r as { settings: { workflowWorkspaceMigrationReport: unknown } }).settings.workflowWorkspaceMigrationReport as WorkbenchSettings['workflowWorkspaceMigrationReport'] }
+              : {}),
           },
         }
       : {}),
+  }
+}
+
+/** #59：disk_usage 事件 payload 的白名单重建（只保留结构 / 数值 / 枚举，防旧档脏字段流进 UI / 工具返回）。 */
+function normalizeDiskUsagePayload(raw: unknown): DiskUsagePayload | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const o = raw as Record<string, unknown>
+  const merged = (value: unknown): 'merged' | 'unmerged' | 'unknown' =>
+    value === 'merged' || value === 'unmerged' ? value : 'unknown'
+  const size = (value: unknown): number => {
+    const n = num(value)
+    return n > 0 ? Math.floor(n) : 0
+  }
+  const candidates: DiskUsageCandidate[] = []
+  for (const item of list(o.candidates).slice(0, 50)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const c = item as Record<string, unknown>
+    const ticketId = text(c.ticketId, 120)
+    if (!ticketId) continue
+    const repositories = []
+    for (const repo of list(c.repositories).slice(0, 50)) {
+      if (!repo || typeof repo !== 'object' || Array.isArray(repo)) continue
+      const r = repo as Record<string, unknown>
+      const id = text(r.id, 120)
+      if (!id) continue
+      repositories.push({
+        id,
+        path: text(r.path, 1024),
+        sizeBytes: size(r.sizeBytes),
+        dirty: r.dirty === true,
+        ignored: r.ignored === true,
+        merged: merged(r.merged),
+      })
+    }
+    candidates.push({
+      ticketId,
+      number: num(c.number),
+      status: text(c.status, 120),
+      archived: c.archived === true,
+      path: text(c.path, 1024),
+      sizeBytes: size(c.sizeBytes),
+      idleDays: Math.max(0, Math.floor(num(c.idleDays))),
+      dirty: c.dirty === true,
+      ignored: c.ignored === true,
+      merged: merged(c.merged),
+      pastRetention: c.pastRetention === true,
+      repositories,
+    })
+  }
+  const orphans = list(o.orphans)
+    .slice(0, 50)
+    .map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+      const entry = item as Record<string, unknown>
+      const path = text(entry.path, 1024)
+      return path ? { path, bytes: size(entry.bytes) } : null
+    })
+    .filter((item): item is { path: string; bytes: number } => item !== null)
+  return {
+    scannedAt: num(o.scannedAt),
+    totalBytes: size(o.totalBytes),
+    thresholdBytes: size(o.thresholdBytes),
+    rule: o.rule === 'project' ? 'project' : 'total',
+    projectBytes: size(o.projectBytes),
+    retentionDays: Math.max(0, Math.floor(num(o.retentionDays))),
+    candidates,
+    totalCandidates: Math.max(0, Math.floor(num(o.totalCandidates))),
+    candidatesBytes: size(o.candidatesBytes),
+    orphans,
   }
 }
 

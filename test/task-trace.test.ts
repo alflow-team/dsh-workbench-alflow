@@ -166,13 +166,16 @@ describe('任务轨迹分组', () => {
 
   it('详情页使用单一时间流，不再聚合 main 或节点分支', () => {
     const source = readFileSync(new URL('../client/detail.tsx', import.meta.url), 'utf8')
-    expect(source).toContain('任务轨迹')
+    // #156：用户可见名改为「过程记录」，旧名「任务轨迹」不再出现在界面源码里。
+    expect(source).toContain('过程记录')
+    expect(source).not.toContain('任务轨迹')
     expect(source).toContain('ExecutionRecordCard')
     expect(source).toContain('buildTaskTimeline')
-    // 长票按页渲染：时间流仍由 traceTimeline 生成，只把当前页交给渲染。
-    expect(source).toContain('visibleTraceTimeline.map')
+    // 长票按页渲染：时间流仍由 traceTimeline 生成，只把当前页交给渲染（#156 再按日期 / 事件组聚合）。
+    expect(source).toContain('visibleTraceTimeline')
+    expect(source).toContain('tracePageEntries.map')
     expect(source).toContain('tracePage(')
-    expect(source).toContain('所有角色的执行内容、main 和用户互动按时间倒序混排')
+    expect(source).toContain('按时间倒序 · 只读')
     expect(source).toContain('processStepItems')
     expect(source).not.toContain('根分支')
     expect(source).not.toContain('节点分支')

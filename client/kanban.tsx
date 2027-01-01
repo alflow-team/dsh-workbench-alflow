@@ -6,6 +6,8 @@ import { CompletionTag } from './completion-tag'
 import { StatusBadge, statusOpenLabel } from './status-badge'
 import { tooltipChildren } from './status-tooltip'
 import { isChildAwaitingUserReply, pendingMessagesFor, pendingReplyFullText, pendingReplySummaryLabel } from './pending-replies'
+import { FlowEmptyIllustration } from './workflow-empty'
+import { workflowReady } from './workflow-scope'
 
 export function Kanban(props: {
   tickets: Ticket[]
@@ -39,8 +41,10 @@ export function Kanban(props: {
   showSubtasks?: boolean
   /** 搜索中临时显示子任务（搜到可打开详情），不改偏好。 */
   revealSubtasks?: boolean
+  /** #161：零流程时 AI 设计会话真实失败，空看板提示改为可操作的「重试 / 修改描述」。 */
+  designFailed?: boolean
 }) {
-  const { tickets, allTickets = tickets, workflows, project, selectedId, onSelect, onMove, unreadByTicket = {}, unreadInbox = [], roleLabel = {}, live, onOpenSession, executionStatuses, deviceNames = {}, highlight, viewRequest, showSubtasks = false, revealSubtasks = false } = props
+  const { tickets, allTickets = tickets, workflows, project, selectedId, onSelect, onMove, unreadByTicket = {}, unreadInbox = [], roleLabel = {}, live, onOpenSession, executionStatuses, deviceNames = {}, highlight, viewRequest, showSubtasks = false, revealSubtasks = false, designFailed = false } = props
   // #16 open_board(子任务) 定位到被隐藏的子任务：本次会话临时展开（不写偏好）。
   const [forcedIds, setForcedIds] = useState<ReadonlySet<string>>(() => new Set())
   const highlightId = highlight?.id
@@ -55,6 +59,8 @@ export function Kanban(props: {
     () => boardVisibleTickets(tickets, { showSubtasks, reveal: revealSubtasks, forcedIds }),
     [tickets, showSubtasks, revealSubtasks, forcedIds],
   )
+  // #161：项目没有可用流程且还没有任何任务 -> 空看板引导（不把无流程显示成报错 / 禁用）。
+  const zeroFlow = !workflowReady(project, workflows) && visible.length === 0
   const workflowNames = useMemo(() => new Map(workflows.map((w) => [w.templateId, w.name])), [workflows])
   // 看板按流程切换（#18）：列和票都只来自所选流程，不同流程的列不混在一起；选择按项目记在本地。
   const workflowOptions = useMemo(() => projectWorkflowIds(project, workflows), [project, workflows])
@@ -421,7 +427,33 @@ export function Kanban(props: {
           ))}
         </div>
       </div>
-      {view === 'list' ? (
+      {zeroFlow ? (
+        <section
+          aria-label="空看板"
+          style={{
+            flex: 1,
+            minHeight: 270,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            textAlign: 'center',
+            gap: 8,
+            padding: '26px 18px',
+            border: '1px dashed var(--af-border-soft)',
+            borderRadius: 12,
+            background: 'var(--af-canvas, var(--af-surface-2))',
+          }}
+        >
+          <FlowEmptyIllustration />
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>还没有任务</h2>
+          <p style={{ margin: 0, maxWidth: 520, color: 'var(--af-text-2)', fontSize: 12.5, lineHeight: 1.6 }}>
+            {designFailed
+              ? '点「重试」或修改描述后，任务会自动出现在这里。'
+              : '在上方说说你想完成的事。AI 会先设计一套流程，等流程建好，任务会自动出现在这里并开始推进。'}
+          </p>
+        </section>
+      ) : view === 'list' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minHeight: 0, overflow: 'auto' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
             <select

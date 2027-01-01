@@ -5,13 +5,16 @@
 // - error_blocked（异常阻塞）：turn/end error、goal failed/blocked、ALFLOW_RESULT failed/blocked（无 questions）、
 //   setupFailed、票 status=blocked、stuck、或 bindPending 未绑定；
 // - stopped（已停止）：DSH 重启/进程退出导致中断、手动中断、暂停、或正常结束但无结果且无报错。
-import type { InboxEvent, Ticket, TicketExecutionKind } from '../domain/types'
+import type { InboxEvent, Ticket, TicketExecutionKind, WorkObligation } from '../domain/types'
 import type { NodeRoundView } from './rounds'
 import { stepIdOf } from '../domain/workflow'
+import { isHumanWorkflowGate } from '../domain/route'
+import { decisionKindOf } from '../domain/orchestrator'
 import { isRenderableUserTodo } from '../domain/user-message'
 import { childBucket, parentDeliveryBadge } from '../domain/subtask'
 import { deriveRoundOutcome, lastGoal, lastTurnEnd, stuckReasonOf, type RoundEvent } from './round-outcome'
 import { sessionFinished } from './settlement'
+import { ticketMerged } from './local-docs'
 
 export type StopStatusKind = 'waiting_feedback' | 'waiting_env' | 'error_blocked' | 'stopped'
 
@@ -100,10 +103,12 @@ export function classifyStopStatus(input: {
   rounds: NodeRoundView[]
   eventsBySession?: Record<string, RoundEvent[] | undefined>
   unreadInbox?: InboxEvent[]
+  /** #155：本票工作项。用于识别「节点 questions → decisionKind='user'」的待用户回复（S2 不写 ticket.openQuestions）。 */
+  obligations?: WorkObligation[]
   now?: number
   stuckMs?: number
 }): StopStatus | undefined {
-  const { ticket, rounds, eventsBySession = {}, unreadInbox = [], now = Date.now(), stuckMs = 15 * 60_000 } = input
+  const { ticket, rounds, eventsBySession = {}, unreadInbox = [], obligations = [], now = Date.now(), stuckMs = 15 * 60_000 } = input
   if (ticket.status === 'done' || ticket.status === 'cancelled') return undefined
 
   const ref = pickTargetRound(ticket, rounds)
@@ -147,13 +152,27 @@ export function classifyStopStatus(input: {
     const pendingQuestion = ticket.openQuestions
       ?.filter((question) => !question.resolvedAt && !question.repliedAt)
       .find((question) => !question.nodeId || question.nodeId === (ref?.nodeId ?? ticket.status))
-    return {
-      kind: 'waiting_feedback',
-      label: STOP_STATUS_LABEL.waiting_feedback,
-      detail: '任务正在等待你的确认或回复',
-      ...targetMeta,
-      canContinue: !!ref,
-      ...(pendingQuestion ? { feedbackTitle: pendingQuestion.question.slice(0, 80) } : {}),
+    const step = ticket.workflowSteps.find((s) => s.id === ticket.status)
+    const isHumanGate = isHumanWorkflowGate(ticket, step)
+    // #155：waiting_human 被宿主 decisionKind='orchestration'（等待编排会话处理）复用时不等于「待用户反馈」。
+    // 只有真有未决用户问题 / 人工确认 gate / 活跃的 decisionKind='user' 决策义务才显示等待用户；
+    // 无这两类依据的等待不再误判成用户待办。S2 节点 questions 不写 ticket.openQuestions，
+    // 它等的是 decision obligation（key_only 命中 K1–K4 / 有疑必问），必须算进来（审查 B1）。
+    const userDecisionPending = obligations.some((item) =>
+      item.ticketId === ticket.id
+      && item.nodeId === ticket.status
+      && item.kind === 'decision'
+      && (item.state === 'pending' || item.state === 'leased' || item.state === 'waiting_user')
+      && decisionKindOf(item) === 'user')
+    if (pendingQuestion || isHumanGate || userDecisionPending) {
+      return {
+        kind: 'waiting_feedback',
+        label: STOP_STATUS_LABEL.waiting_feedback,
+        detail: '任务正在等待你的确认或回复',
+        ...targetMeta,
+        canContinue: !!ref,
+        ...(pendingQuestion ? { feedbackTitle: pendingQuestion.question.slice(0, 80) } : {}),
+      }
     }
   }
   const outcome = events ? deriveRoundOutcome(events) : undefined
@@ -467,12 +486,14 @@ export function deriveExecutionStatus(input: {
   rounds: NodeRoundView[]
   eventsBySession?: Record<string, RoundEvent[] | undefined>
   unreadInbox?: InboxEvent[]
+  /** #155：本票工作项（传给 classifyStopStatus 的同一口径）。 */
+  obligations?: WorkObligation[]
   now?: number
   stuckMs?: number
   /** 未完成的子任务；父任务依赖子任务时显示「等待子任务完成」，不能显示「待派发」。 */
   children?: Ticket[]
 }): TicketExecutionStatus | undefined {
-  const { ticket, rounds, eventsBySession = {}, unreadInbox = [], now = Date.now(), stuckMs = 15 * 60_000, children = [] } = input
+  const { ticket, rounds, eventsBySession = {}, unreadInbox = [], obligations, now = Date.now(), stuckMs = 15 * 60_000, children = [] } = input
   if (ticket.status === 'done' || ticket.status === 'cancelled') return undefined
   const openChildren = children.filter((child) => !child.archived && child.status !== 'done' && child.status !== 'cancelled')
 
@@ -481,7 +502,7 @@ export function deriveExecutionStatus(input: {
     .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
   const latest = current[0]
   const currentStep = ticket.workflowSteps.find((s) => stepIdOf(s) === ticket.status)
-  const isUserGate = currentStep?.approvalBy === 'user' || (currentStep?.gate === true && !currentStep.assigneeRole)
+  const isUserGate = isHumanWorkflowGate(ticket, currentStep)
 
   // Plan 模式是平台限制，不是用户没回话：子代理交了计划却退不出 plan，
   // 需要切回默认模式重新派发（#87 就是这一类）。放在 classifyStopStatus 之前，
@@ -499,7 +520,7 @@ export function deriveExecutionStatus(input: {
     }
   }
 
-  const stop = classifyStopStatus({ ticket, rounds, eventsBySession, unreadInbox, now, stuckMs })
+  const stop = classifyStopStatus({ ticket, rounds, eventsBySession, unreadInbox, obligations, now, stuckMs })
   if (stop) {
     if (stop.kind === 'waiting_feedback') return { kind: 'waiting_feedback', label: '等待回复', detail: stop.detail }
     if (stop.kind === 'waiting_env') return { kind: 'waiting_env', label: '等待环境', detail: stop.detail }
@@ -528,7 +549,8 @@ export function deriveExecutionStatus(input: {
     if (
       currentStep
       && (currentStep.opens_pr === true || currentStep.evidence === 'merge' || currentStep.requiresAcceptedCommit === true)
-      && (ticket.mergedAt || ticket.mergedRev)
+      // #96 B6：与 docs 的 ticketMerged 同口径（含只合并关联仓的 repositoryMerges）。
+      && ticketMerged(ticket)
     ) {
       return { kind: 'waiting_advance', label: '等待推进', detail: `「${nodeLabel(ticket, ticket.status)}」已完成，等待流转到下一节点` }
     }

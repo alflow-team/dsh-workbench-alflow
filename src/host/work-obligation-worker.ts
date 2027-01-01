@@ -2,7 +2,7 @@
 // 不再依赖 main 在某个聊天 turn 里「记得」调用工具。所有状态先落 Store，
 // 进程重启后从 pending / 过期 leased 工作项继续。
 import { randomUUID } from 'node:crypto'
-import { ServiceError, type WorkbenchService } from '../domain/service'
+import { ServiceError, isMergeStep, type WorkbenchService } from '../domain/service'
 import {
   ALTERNATIVE_EVIDENCE_DECISION_SUFFIX,
   ORPHAN_INBOX_DEDUPE_PREFIX,
@@ -29,13 +29,14 @@ import {
   type WorkObligation,
   type WorkObligationKind,
 } from '../domain/types'
-import { findStep } from '../domain/workflow'
+import { findStep, outgoingEdges } from '../domain/workflow'
 import type { AgentsLike, SessionControllerLike, SubagentsLike } from './platform-services'
 import { agentIsRunning } from './platform-services'
 import { startNodeSubagent } from './subagent-dispatch'
 import { repairUnboundCurrentRounds } from './unbound-repair'
 import { readServiceSnapshot, type ReadableWorkbenchService } from './read-service'
 import { isRateLimitedRound, type RoundEvent } from './round-outcome'
+import { redactCommand } from '../runtime/effects'
 
 /** 宿主推进遇到这些结构化业务门禁时转成决策/等待，不用错误文案正则猜状态。 */
 const WAITING_GATE_CODES = new Set([
@@ -45,6 +46,12 @@ const WAITING_GATE_CODES = new Set([
   'record_merge_required',
   'merge_not_on_main',
   'merge_record_mismatch',
+  // #54 R2.7：宿主自动合并前置不满足 / 集成未就绪一律转等待，不自动重试。
+  'merge_precondition',
+  'merge_warnings',
+  'integration_conflict',
+  'integration_not_ready',
+  'already_merged',
   'release_plan_missing',
   'staging_regression_required',
   'release_approval_required',
@@ -102,6 +109,9 @@ export function createWorkObligationWorker(deps: {
     | 'prepareWorktree'
     | 'deployPreview'
     | 'moveTicket'
+    | 'merge'
+    | 'mergeCoverage'
+    | 'recordHostMergeFailure'
     | 'notifyResultMissing'
     | 'setWaitReason'
     | 'markNodeEndedNoResult'
@@ -115,6 +125,15 @@ export function createWorkObligationWorker(deps: {
     | 'recordResult'
     | 'settleRoundFromSessionIfPossible'
     > & Partial<Pick<WorkbenchService, 'comment'>>
+  /**
+   * #54 R2.4 / AC-M11：宿主合并的同步账本封装（dsh/server.ts 注入 runMergeWithJournal，与 alflow_merge 工具共用）。
+   * 缺省（纯本地模式 / 单测）直接调 service.merge，不产生账本调用。
+   */
+  mergeJournal?: (input: {
+    ticketId: string
+    mode?: 'no-ff' | 'squash'
+    hostAuto?: { nodeId?: string; round?: number }
+  }) => Promise<Awaited<ReturnType<WorkbenchService['merge']>>>
   getAgents: () => AgentsLike | undefined
   getSessionController: () => SessionControllerLike | undefined
   getSubagents: () => SubagentsLike | undefined
@@ -312,7 +331,7 @@ export function createWorkObligationWorker(deps: {
     }
   }
 
-  const execute = async (item: WorkObligation): Promise<'done' | 'waiting' | 'waiting-env'> => {
+  const execute = async (item: WorkObligation): Promise<'done' | 'waiting' | 'waiting-env' | 'waiting-manual'> => {
     decisionKindForWait = undefined
     holdReasonForWait = undefined
     closedReasonForDone = undefined
@@ -394,12 +413,76 @@ export function createWorkObligationWorker(deps: {
         log(`子任务收口：#${ticket.number} ${item.nodeId} → done（随父任务统一交付）`)
         return 'done'
       }
+      // #54 R2 + 安全审查 SR-2：合并节点 + verdict=pass + 正向边 → 宿主先合并（严格 ok，不 force / 不 override），成功后再推进。
+      // 守卫看「所有参与仓库的合并记录」（mergeCoverage），不是只看主仓库 mergedAt：
+      //   全部已有记录 → 只推进不重合（AC-M6）；只有一部分（多仓库 partial）→ 不推进，等 main 补齐；都没有 → 宿主合并。
+      // fail 的打回路径不合并。
+      const sourceStep = findStep(ticket.workflowSteps, item.nodeId)
+      const forwardEdge = outgoingEdges(item.nodeId, ticket.workflowEdges).find((edge) => edge.to === item.targetNodeId)
+      const isHostMergeAdvance = isMergeStep(sourceStep) && item.verdict === 'pass' && !!forwardEdge && forwardEdge.kind !== 'reject'
+      const round = sourceRef?.round
+      const failHostMerge = async (detail: string): Promise<'waiting-manual'> => {
+        await deps.service.recordHostMergeFailure(item.ticketId, {
+          nodeId: item.nodeId,
+          ...(round !== undefined ? { round } : {}),
+          text: `宿主合并失败：${detail}`,
+        }).catch(() => undefined)
+        await deps.service.notifyResultMissing(item.ticketId, item.nodeId, sourceRef?.agentName, {
+          ...(round !== undefined ? { round } : {}),
+          reason: 'decision_required',
+          // 「等待用户决策：」前缀让 merge 节点的周期对账跳过这张票，双重保证不自动重试。
+          detail: `等待用户决策：宿主自动合并失败：${detail}`,
+        })
+        await deps.service.setWaitReason(
+          item.ticketId,
+          'waiting_human',
+          `宿主自动合并失败，需要处理：${detail}`,
+          'host',
+          { dedupeExisting: true },
+        )
+        warn(`宿主合并失败：#${ticket.number} ${item.nodeId}：${detail}`)
+        return 'waiting-manual'
+      }
+      if (isHostMergeAdvance) {
+        const coverage = await deps.service.mergeCoverage(item.ticketId)
+        if (coverage.allMerged) {
+          // 所有参与仓库都已有合并记录（手工合并 / 上一次宿主合并完成）：只推进不重合。
+        } else if (coverage.anyMerged) {
+          // 多仓库 partial：主仓库已合并、关联仓库未记录。再调 service.merge 必然 merge_precondition / already_merged，
+          // 本轮不自动续合并（另开跟进票），写可执行的等待文案让 main 补齐后 move_ticket。
+          const missing = coverage.repositories.filter((repo) => !repo.merged)
+          return await failHostMerge(
+            `多仓库只完成了部分合并：${missing.map((repo) => `${repo.name}（repositoryId=${repo.repositoryId}）`).join('、')} 还没有合并记录。` +
+              '请在对应仓库手工合并后调用 alflow_record_merge(repositoryId=<id>) 补录，再调用 alflow_move_ticket 推进' +
+              '（或重新派发合并节点让子代理重新回写 verdict=pass）；也可以调用 alflow_merge_abort 回滚后重做。',
+          )
+        } else {
+          const hostAuto = { nodeId: item.nodeId, ...(round !== undefined ? { round } : {}) }
+          try {
+            const merged = deps.mergeJournal
+              ? await deps.mergeJournal({ ticketId: item.ticketId, mode: 'no-ff', hostAuto })
+              : await deps.service.merge(item.ticketId, 'no-ff', { hostAuto })
+            if (!merged.merged || !merged.allMerged) {
+              const unfinished = merged.repositories.filter((repo) => !repo.merged)
+              return await failHostMerge(
+                // 安全审查 SR-3：每仓库的 git 摘要可能带 remote URL 凭据，逐个过 redactCommand 再拼文案。
+                unfinished.map((repo) => `${repo.name}：${redactCommand(repo.summary)}`).join('；') || '合并未完成',
+              )
+            }
+            log(`宿主合并：#${ticket.number} ${item.nodeId} → ${merged.ticket.mergedRev?.slice(0, 12) ?? '未知'} 并推进`)
+          } catch (error) {
+            // 安全审查 SR-3：git stderr / remote URL 可能带凭据，写入活动、收件箱与等待文案前先脱敏。
+            return await failHostMerge(redactCommand(error instanceof Error ? error.message : String(error)))
+          }
+        }
+      }
       const move = () => deps.service.moveTicket({
         ticketId: item.ticketId,
         to: item.targetNodeId!,
         actor: 'host',
         reason: item.reason,
         ...(item.verdict ? { verdict: item.verdict } : {}),
+        transitionKey: `advance:${item.ticketId}:${ticket.status}:${item.targetNodeId}:${sourceRef?.round ?? 0}:${item.verdict ?? ''}`,
       })
       try {
         await move()
@@ -721,7 +804,8 @@ export function createWorkObligationWorker(deps: {
             await deps.service.completeWorkObligation(item.id, now(), closedReasonForDone ? { closedReason: closedReasonForDone } : {})
           }
           else await deps.service.waitWorkObligation(item.id, now(), {
-            manualOnly: outcome === 'waiting-env',
+            // #54 D3：宿主合并失败转等待后不自动重试（manualOnly，周期对账不会把它重新激活）。
+            manualOnly: outcome === 'waiting-env' || outcome === 'waiting-manual',
             ...(decisionKindForWait ? { decisionKind: decisionKindForWait } : {}),
             ...(holdReasonForWait ? { holdReason: holdReasonForWait } : {}),
           })

@@ -1,8 +1,8 @@
 // 任务详情：占满整个工作台面板（不再是看板旁边的窄抽屉）。
 // 顶栏：返回 / 编号 / 当前节点 / 优先级 / 归档 / 删除；正文两列：
-//   主列 = 标题描述 +「任务轨迹」时间流（所有角色、main 和用户互动混排）；侧列 = 流转 + 环境 + 合并。
+//   主列 = 标题描述 +「过程记录」时间流（轮次 / 对话 / 系统事件三层，按时间倒序）；侧列 = 流转 + 环境 + 合并。
 // 节点轮次来自 ticket.nodeRounds：历史轮次 + 最新一轮，老票缺的轮次由 host 第一次打开时按活动流找回。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { Activity, ExecutionRecord, NodeRoundView, Project, RuntimeView, StopStatus, StopStatusKind, Ticket, TicketExecutionKind, TicketExecutionStatus, Transcript, TranscriptItem, WorkflowDef } from './api'
 import { CHILD_BUCKET_LABEL, INTEGRATION_SKIP_CONTAINED, MODE_LABEL, PRIORITY_LABEL, SYSTEM_LABEL, childDeliveryLabel, childProgress, columnLabel, command, conversationToolLabel, executionDeviceLabel, gateTargets, isGateStep, isUserGateTicket, keyOutputItems, legalTargets, newestFirst, processStepItems, processStepSummary, remainingSteps, roundStatusColor, waitReasonOf } from './api'
 import { sortSubtasks, subtaskNodeLabel, subtaskRunBadge } from './subtask-list'
@@ -16,11 +16,15 @@ import { DeliverySection, SubtaskDelivery } from './delivery'
 import { CompletionTag } from './completion-tag'
 import { localPathForFile, openDocHref, setDocNotice as installDocNoticeSink, setDocTarget, type DocNotice, type OpenDocOutcome } from './open'
 import { clearReplyDraft, isEmptyReplyDraft, loadReplyDraft, saveReplyDraft } from './reply-draft'
-import { buildTaskTimeline, buildTaskTrace } from './task-trace'
+import { buildTaskTimeline, buildTaskTrace, type TaskTraceTimelineItem } from './task-trace'
+import { AiDecisionRow } from './ai-decision'
+import { BlockedReportCard } from './blocked-report'
 import { TRANSCRIPT_CONCURRENCY, createTranscriptScheduler, isReadableRound, visibleTranscriptSignature, type TranscriptScheduler } from './transcript-queue'
 import { TRACE_PAGE_SIZE, traceLimitForIndex, tracePage } from './trace-paging'
+import { TRACE_CLAMP_LINES, groupProcessTimeline, isAiDecisionActivity, likelyTraceClamped, processEventLabel, processEventTone, summarizeProcessTimeline, traceClockText, traceDateKey, traceDayLabel, traceDurationText, traceFullTime, type ProcessTimelineEntry } from './process-log'
 import { sessionBridgePolicy } from '../src/domain/session-bridge'
 import { envTemplateIsNoPreview } from '../src/env/template'
+import { envTemplateHasStaticDir } from '../src/domain/remote-preview'
 import { repositoryDisplayName } from '../src/domain/preview-commits'
 import { navigateFromUi, showTicketSessionGuarded } from './navigation'
 import { useEnterSubmit } from './enter-submit'
@@ -256,42 +260,45 @@ function StepDisclosure(props: {
   children: React.ReactNode
 }) {
   const { title, summary, open, onToggle, children } = props
+  const bodyId = useId()
   return (
     <div>
       <button
         type="button"
         aria-expanded={open}
+        aria-controls={bodyId}
         onClick={onToggle}
         style={{
           width: '100%',
-          minHeight: 26,
+          minHeight: 28,
           display: 'flex',
           alignItems: 'center',
           gap: 6,
-          padding: '3px 2px',
+          padding: '0 4px',
           border: 'none',
           background: 'transparent',
           color: 'inherit',
           cursor: 'pointer',
           textAlign: 'left',
           fontFamily: 'inherit',
+          borderRadius: 8,
         }}
       >
-        <span aria-hidden="true" style={{ width: 12, flexShrink: 0, fontSize: 10, opacity: 0.55, textAlign: 'center' }}>
+        <span aria-hidden="true" style={{ width: 12, flexShrink: 0, fontSize: 12, color: 'var(--af-text-2)', textAlign: 'center' }}>
           {open ? '▾' : '▸'}
         </span>
         <span style={{ flexShrink: 0, fontSize: 12, fontWeight: 600, color: 'var(--af-text-2)' }}>{title}</span>
         {summary && (
           <span
             title={summary}
-            style={{ minWidth: 0, fontSize: 11.5, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            style={{ minWidth: 0, fontSize: 12, color: 'var(--af-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
           >
             {summary}
           </span>
         )}
       </button>
       {open && (
-        <div style={{ marginLeft: 18, marginTop: 2, marginBottom: 4, paddingLeft: 10, borderLeft: '1px solid var(--af-border-soft)' }}>
+        <div id={bodyId} style={{ marginLeft: 18, marginTop: 2, marginBottom: 4, paddingLeft: 10, borderLeft: '2px solid var(--af-border-soft)' }}>
           {children}
         </div>
       )}
@@ -303,8 +310,8 @@ function ReasoningStepRow({ item, ticketId }: { item: TranscriptItem; ticketId: 
   const [open, setOpen] = useState(false)
   return (
     <StepDisclosure title="思考" summary={summaryLine(item.text)} open={open} onToggle={() => setOpen((value) => !value)}>
-      <div style={{ opacity: 0.82, paddingBottom: 4 }}>
-        <RichText text={item.text} ticketId={ticketId} style={{ fontSize: 12.5, lineHeight: 1.55 }} />
+      <div style={{ paddingBottom: 4, color: 'var(--af-text-2)' }}>
+        <RichText text={item.text} ticketId={ticketId} style={{ fontSize: 12, lineHeight: 1.55 }} />
       </div>
     </StepDisclosure>
   )
@@ -326,7 +333,7 @@ function ResultStepRow({ item }: { item: TranscriptItem }) {
           borderRadius: 6,
           background: item.isError ? 'rgba(192,57,43,0.08)' : 'rgba(127,127,127,0.07)',
           color: item.isError ? 'var(--af-danger)' : undefined,
-          fontSize: 11.5,
+          fontSize: 12,
           lineHeight: 1.5,
           whiteSpace: 'pre-wrap',
           overflowWrap: 'anywhere',
@@ -352,85 +359,184 @@ function ProcessItemRow({ item, ticketId }: { item: TranscriptItem; ticketId: st
       title={item.kind === 'task' ? item.text : summary}
       style={{ minHeight: 26, display: 'flex', alignItems: 'center', gap: 6, padding: '3px 2px', fontSize: 12 }}
     >
-      <span aria-hidden="true" style={{ width: 12, flexShrink: 0, textAlign: 'center', opacity: 0.4 }}>•</span>
+      <span aria-hidden="true" style={{ width: 12, flexShrink: 0, textAlign: 'center', color: 'var(--af-text-2)' }}>•</span>
       <span style={{ flexShrink: 0, fontWeight: 600, color: 'var(--af-text-2)' }}>{title}</span>
-      <span style={{ minWidth: 0, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>
+      <span style={{ minWidth: 0, color: 'var(--af-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>
     </div>
   )
 }
 
-const ACTOR_LABEL: Record<string, string> = { user: '你', host: '系统', main: 'main' }
+// #156 过程记录：所有元信息 12px 实色（--af-text-2），不再用 opacity 承载信息。
+const traceSegmentBtn: React.CSSProperties = { height: 28, padding: '0 10px', border: 0, borderRadius: 0, background: 'var(--af-surface)', color: 'var(--af-text-2)', fontSize: 12, lineHeight: '18px', cursor: 'pointer' }
+const traceSegmentActive: React.CSSProperties = { background: 'var(--af-accent-soft)', color: 'var(--af-accent)', fontWeight: 600 }
+const traceChipStyle: React.CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  height: 20,
+  padding: '0 7px',
+  border: '1px solid var(--af-border-soft)',
+  borderRadius: 999,
+  background: 'var(--af-surface-2)',
+  color: 'var(--af-text-2)',
+  fontSize: 12,
+  lineHeight: 1,
+  whiteSpace: 'nowrap',
+  maxWidth: '100%',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+}
+const traceActionBtn: React.CSSProperties = { ...btn, minHeight: 28, padding: '0 10px', fontSize: 12, lineHeight: '18px', borderRadius: 8, border: '1px solid var(--af-border)' }
+const traceLinkBtn: React.CSSProperties = { minHeight: 28, padding: '0 6px', border: 0, background: 'transparent', color: 'var(--af-accent)', fontSize: 12, lineHeight: '18px', cursor: 'pointer', borderRadius: 8 }
+const traceTalkGrid: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'auto auto 1fr', gap: '6px 8px', alignItems: 'start', padding: '6px 10px', borderLeft: '2px solid var(--af-border-soft)', borderRadius: '0 8px 8px 0', minWidth: 0 }
 
-/** 活动记录一行：时间 + 操作者 + 富文本正文；超长内容（如 main 的回话）默认折叠，可展开。 */
-function ActivityRow({ activity, ticketId }: { activity: Activity; ticketId: string }) {
-  const [expanded, setExpanded] = useState(false)
-  const text = activity.text || ''
-  const long = text.length > 420
-  const actor = ACTOR_LABEL[activity.actor] ?? activity.actor
-  const isReply = activity.type === 'reply'
-  const isError = activity.type === 'error'
-  const accent = isError ? 'var(--af-danger)' : isReply ? 'var(--af-accent)' : activity.type === 'result' ? 'var(--af-ok)' : 'var(--af-border)'
+/** #156：轮次展示状态推导（与旧渲染逻辑一致，仅抽成纯函数供默认折叠策略复用）。 */
+function traceRoundFlags(r: NodeRoundView) {
+  const isRemote = r.remote === true
+  const isRecordOnly = !isRemote && !r.sessionId && !r.bindPending
+  const isSuperseded = !!r.supersededAt
+  const isInterrupted = !!r.interruptedAt
+  const isStuck = r.state === 'stuck'
+  const isUnbound = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && (r.bindPending || !r.sessionId)
+  const isRunning = !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && !isStuck && (isRemote ? r.live === true : r.live !== false)
+  const isStopped = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && r.live === false
+  return { isRemote, isRecordOnly, isSuperseded, isInterrupted, isStuck, isUnbound, isRunning, isStopped }
+}
+
+function TraceTime({ at, now, note }: { at: number; now: number; note?: string }) {
+  const full = traceFullTime(at)
+  return (
+    <time
+      dateTime={new Date(at).toISOString()}
+      title={note ? `${full} · ${note}` : full}
+      aria-label={note ? `${full}（${note}）` : full}
+      style={{ fontSize: 12, lineHeight: '18px', color: 'var(--af-text-2)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+    >
+      {traceClockText(at, now)}
+    </time>
+  )
+}
+
+/** #156 长文折叠：默认最多 4 行，只有真的被截断才出现「展开全文（N 字）」。 */
+function TraceClampText(props: {
+  clampKey: string
+  text: string
+  ticketId: string
+  expanded: boolean
+  onToggle: () => void
+  fontSize?: number
+  lineHeight?: number
+}) {
+  const { clampKey, text, ticketId, expanded, onToggle, fontSize = 14, lineHeight = 1.65 } = props
+  const textId = `af-clamp-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
+  const ref = useRef<HTMLDivElement | null>(null)
+  const [measured, setMeasured] = useState<boolean | null>(null)
+  useEffect(() => {
+    // 展开态是全文：此时不能重新测量（否则会把「曾被截断」误判成 false，收起按钮消失）。
+    if (expanded) return
+    const el = ref.current
+    if (!el) return
+    const measure = () => {
+      const style = window.getComputedStyle(el)
+      const lineHeightPx = Number.parseFloat(style.lineHeight)
+      const max = Number.isFinite(lineHeightPx) && lineHeightPx > 0
+        ? lineHeightPx * TRACE_CLAMP_LINES
+        : fontSize * lineHeight * TRACE_CLAMP_LINES
+      setMeasured(el.scrollHeight > max + 1)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [text, expanded, fontSize, lineHeight])
+  const truncated = measured ?? likelyTraceClamped(text)
+  const clampStyle: React.CSSProperties = expanded ? {} : {
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: TRACE_CLAMP_LINES,
+    overflow: 'hidden',
+    maxHeight: `${lineHeight * TRACE_CLAMP_LINES}em`,
+  }
+  return (
+    <div data-trace-clamp={clampKey} style={{ minWidth: 0 }}>
+      <div
+        id={textId}
+        ref={ref}
+        style={{ maxWidth: 960, fontSize, lineHeight, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap', ...clampStyle }}
+      >
+        <RichText text={text} ticketId={ticketId} style={{ fontSize, lineHeight }} />
+      </div>
+      {truncated && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={textId}
+          onClick={onToggle}
+          style={{ ...traceLinkBtn, marginLeft: -6 }}
+        >
+          {expanded ? '收起' : `展开全文（${text.length} 字）`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** 对话（次层）：角色 chip + 时间 + 正文。一行只保留一个角色概念（不渲染旧 actor pill）。 */
+function TraceTalkRow(props: {
+  activity: Activity
+  ticketId: string
+  nodeText?: string
+  now: number
+  expanded: boolean
+  onToggle: () => void
+}) {
+  const { activity, ticketId, nodeText, now, expanded, onToggle } = props
+  const actor = activity.actor === 'user' ? '你' : activity.actor === 'main' ? 'main' : '系统'
+  const chip = nodeText ? `${actor} · ${nodeText}` : actor
+  const isUser = activity.actor === 'user' || activity.type === 'reply'
   return (
     <div
-      style={{
-        display: 'flex',
-        gap: 8,
-        padding: '7px 9px',
-        borderRadius: 8,
-        background: isReply ? 'var(--af-accent-soft)' : isError ? 'var(--af-danger-soft)' : 'transparent',
-        borderLeft: `2px solid ${accent}`,
-      }}
+      className="af-trace-talk"
+      style={{ ...traceTalkGrid, ...(isUser ? { borderLeftColor: 'var(--af-accent)', background: 'var(--af-accent-soft)' } : null) }}
     >
-      <span style={{ fontSize: 11, opacity: 0.55, fontVariantNumeric: 'tabular-nums', flexShrink: 0, paddingTop: 2 }}>
-        {new Date(activity.at).toLocaleTimeString('zh-CN', { hour12: false })}
-      </span>
       <span
-        title={activity.actor}
-        style={{
-          fontSize: 11,
-          flexShrink: 0,
-          padding: '1px 6px',
-          borderRadius: 999,
-          border: '1px solid var(--af-border-soft)',
-          background: 'var(--af-surface-2)',
-          color: isReply ? 'var(--af-accent)' : 'var(--af-text-2)',
-          maxHeight: 18,
-          lineHeight: '14px',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          maxWidth: 110,
-          whiteSpace: 'nowrap',
-        }}
+        title={chip}
+        style={{ ...traceChipStyle, ...(isUser ? { color: 'var(--af-accent)', borderColor: 'color-mix(in srgb, var(--af-accent) 30%, transparent)' } : null) }}
       >
-        {actor}
+        {chip}
       </span>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={long && !expanded ? { maxHeight: 132, overflow: 'hidden', position: 'relative' } : undefined}>
-          <RichText text={text} ticketId={ticketId} />
-          {long && !expanded && (
-            <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 36, background: 'linear-gradient(transparent, var(--af-surface, transparent))' }} />
-          )}
-        </div>
-        {long && (
-          <button
-            type="button"
-            style={{ ...btn, padding: '2px 6px', fontSize: 11, marginTop: 4, background: 'transparent', color: 'var(--af-accent)' }}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? '收起' : `展开全文（${text.length} 字）`}
-          </button>
-        )}
+      <TraceTime at={activity.at} now={now} />
+      <div className="af-trace-talk-body" style={{ minWidth: 0 }}>
+        {activity.text ? (
+          <TraceClampText
+            clampKey={`interaction:${activity.id}`}
+            text={activity.text}
+            ticketId={ticketId}
+            expanded={expanded}
+            onToggle={onToggle}
+            fontSize={13}
+            lineHeight={1.6}
+          />
+        ) : null}
       </div>
     </div>
   )
 }
 
+/** 执行记录（主层轻量）：chip「执行记录 · <角色>」+ 时间 + 正文。 */
 function ExecutionRecordCard(props: {
   record: ExecutionRecord
   ticketId: string
   deviceNames?: Record<string, string>
+  role: string
+  now: number
+  expanded: boolean
+  onToggle: () => void
 }) {
-  const { record, ticketId, deviceNames } = props
+  const { record, ticketId, deviceNames, role, now, expanded, onToggle } = props
   if (record.kind === 'reasoning') {
     return (
       <div style={{ borderLeft: '2px solid var(--af-border-soft)', padding: '3px 0 3px 8px' }}>
@@ -440,15 +546,103 @@ function ExecutionRecordCard(props: {
   }
   let device: string | undefined
   return (
-    <div style={{ borderLeft: '2px solid var(--af-accent)', padding: '5px 0 5px 9px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 3 }}>
-        <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--af-accent)' }}>执行记录</span>
-        <span style={{ fontSize: 11, opacity: 0.5 }}>
-          {new Date(record.at).toLocaleString('zh-CN', { hour12: false })}
+    <div className="af-trace-talk" style={{ ...traceTalkGrid, borderLeftColor: 'var(--af-accent)' }}>
+      <span style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
+        <span style={{ ...traceChipStyle, color: 'var(--af-accent)', borderColor: 'color-mix(in srgb, var(--af-accent) 30%, transparent)' }}>
+          执行记录 · {role}
         </span>
-        {device && <span style={{ fontSize: 11, opacity: 0.5 }}>来自「{device}」</span>}
+        {device && <span style={{ fontSize: 12, color: 'var(--af-text-2)' }}>来自「{device}」</span>}
+      </span>
+      <TraceTime at={record.at} now={now} />
+      <div className="af-trace-talk-body" style={{ minWidth: 0 }}>
+        <TraceClampText
+          clampKey={`record:${record.id}`}
+          text={record.text}
+          ticketId={ticketId}
+          expanded={expanded}
+          onToggle={onToggle}
+          fontSize={13}
+          lineHeight={1.6}
+        />
       </div>
-      <RichText text={record.text} ticketId={ticketId} style={{ fontSize: 14 }} />
+    </div>
+  )
+}
+
+/** 关键事件（永不折叠）：类型文字标签 + 时间 + 原文。 */
+function TraceKeyEventRow({ activity, ticketId, now }: { activity: Activity; ticketId: string; now: number }) {
+  const tone = processEventTone(activity.type as string)
+  const color = tone === 'ok' ? 'var(--af-ok)' : tone === 'danger' ? 'var(--af-danger)' : tone === 'warn' ? 'var(--af-warn)' : 'var(--af-text-2)'
+  return (
+    <div
+      className="af-trace-talk"
+      style={{ ...traceTalkGrid, borderLeftColor: color, ...(tone === 'danger' ? { background: 'var(--af-danger-soft)' } : null) }}
+    >
+      <span style={{ fontSize: 12, fontWeight: 600, lineHeight: '18px', color, whiteSpace: 'nowrap' }}>
+        {processEventLabel(activity.type as string)}
+      </span>
+      <TraceTime at={activity.at} now={now} />
+      <div className="af-trace-talk-body" style={{ minWidth: 0 }}>
+        <RichText text={activity.text || ''} ticketId={ticketId} style={{ fontSize: 12, lineHeight: 1.5 }} />
+      </div>
+    </div>
+  )
+}
+
+/** 一般系统事件组（默认折叠）：组头显示条数与时间范围，展开后逐条可读。 */
+function TraceEventGroupRow(props: {
+  group: Extract<ProcessTimelineEntry, { kind: 'event-group' }>
+  ticketId: string
+  now: number
+  open: boolean
+  onToggle: () => void
+}) {
+  const { group, ticketId, now, open, onToggle } = props
+  const listId = `af-trace-evg-${group.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+  const newest = group.items[0]!
+  const oldest = group.items[group.items.length - 1]!
+  const range = group.items.length > 1
+    ? `${traceClockText(oldest.at, now)} – ${traceClockText(newest.at, now)}`
+    : traceClockText(newest.at, now)
+  const rangeTitle = group.items.length > 1
+    ? `${traceFullTime(oldest.at)} – ${traceFullTime(newest.at)}`
+    : traceFullTime(newest.at)
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={onToggle}
+        style={{
+          display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, width: '100%', minHeight: 28,
+          padding: '0 8px', border: 0, background: 'transparent', color: 'var(--af-text-2)',
+          fontSize: 12, cursor: 'pointer', textAlign: 'left', borderRadius: 8,
+        }}
+      >
+        <span aria-hidden="true" style={{ fontSize: 12, lineHeight: '18px' }}>{open ? '▾' : '▸'}</span>
+        <span>流程变化 <b style={{ fontWeight: 600, color: 'var(--af-text)' }}>{group.items.length}</b> 条</span>
+        <span title={rangeTitle} style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{range}</span>
+      </button>
+      {open && (
+        <ul id={listId} style={{ margin: '4px 0 0', padding: '0 0 0 8px', listStyle: 'none', borderLeft: '2px solid var(--af-border-soft)' }}>
+          {group.items.map((item) => (
+            <li
+              key={item.id}
+              className="af-trace-talk"
+              style={{ ...traceTalkGrid, padding: '4px 8px', borderLeft: 'none', borderRadius: 0 }}
+            >
+              <TraceTime at={item.at} now={now} />
+              <span style={{ fontSize: 12, fontWeight: 600, lineHeight: '18px', color: 'var(--af-text-2)', whiteSpace: 'nowrap' }}>
+                {processEventLabel(item.activity.type as string)}
+              </span>
+              <div className="af-trace-talk-body" style={{ minWidth: 0 }}>
+                <RichText text={item.activity.text || ''} ticketId={ticketId} style={{ fontSize: 12, lineHeight: 1.5 }} />
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   )
 }
@@ -471,6 +665,8 @@ export function Detail(props: {
   onOpenTicket?: (id: string) => void
   /** #131：父任务“去收件箱处理”入口：切到收件箱并落到「待你回复」筛选。 */
   onOpenPendingReplies?: () => void
+  /** #150：远程预览 unpaired「登录后可用」→ 切到既有「多设备共享」页面。 */
+  onOpenSharing?: () => void
   deviceNames?: Record<string, string>
   localDeviceId?: string
   /** #16 open_round：展开并滚到该轮卡片（seq 变化即触发；ticketId 防止换票后误滚同名轮次）。 */
@@ -482,7 +678,7 @@ export function Detail(props: {
   /** 副作用确认成功后刷新运行账本与任务状态。 */
   onRuntimeChanged?: () => void
 }) {
-  const { ticket, project, workflows = [], roleLabel = {}, userTodos = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, onOpenPendingReplies, deviceNames = {}, localDeviceId, roundFocus, focusRequest = null, runtime = null, onRuntimeChanged } = props
+  const { ticket, project, workflows = [], roleLabel = {}, userTodos = [], activities, service, onChanged, onClose, onError, relatedTickets = [], onOpenTicket, onOpenPendingReplies, deviceNames = {}, localDeviceId, roundFocus, focusRequest = null, runtime = null, onRuntimeChanged, onOpenSharing } = props
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState(ticket.title)
   const [description, setDescription] = useState(ticket.description)
@@ -530,14 +726,27 @@ export function Detail(props: {
 
   // 长票的执行记录 / 轮次可能有几百条：默认只渲染最近一页，更早的按需加载。
   const [traceLimit, setTraceLimit] = useState(TRACE_PAGE_SIZE)
+  // #155 · P2：只看 AI 自决（默认关闭）；开启时同一容器只留 ai_decision 行，不改行样式 / 排序。
+  const [aiOnly, setAiOnly] = useState(false)
+  const aiDecisionCount = useMemo(
+    () => traceTimeline.filter((row) => row.kind === 'event' && row.activity.type === 'ai_decision').length,
+    [traceTimeline],
+  )
+  const traceTimelineView = useMemo(
+    () => (aiOnly ? traceTimeline.filter((row) => row.kind === 'event' && row.activity.type === 'ai_decision') : traceTimeline),
+    [traceTimeline, aiOnly],
+  )
+  useEffect(() => {
+    if (aiDecisionCount === 0) setAiOnly(false)
+  }, [aiDecisionCount])
   const focusedTraceIndex = roundFocus && (!roundFocus.ticketId || roundFocus.ticketId === ticket.id)
     ? traceTimeline.findIndex((row) => (
         row.kind === 'round' && row.round.nodeId === roundFocus.node && row.round.round === roundFocus.round
       ))
     : -1
   const tracePageView = useMemo(
-    () => tracePage(traceTimeline, traceLimitForIndex(focusedTraceIndex, traceLimit)),
-    [traceTimeline, focusedTraceIndex, traceLimit],
+    () => tracePage(traceTimelineView, traceLimitForIndex(focusedTraceIndex, traceLimit)),
+    [traceTimelineView, focusedTraceIndex, traceLimit],
   )
   const visibleTraceTimeline = tracePageView.visible
   const visibleRoundViews = useMemo(
@@ -549,24 +758,44 @@ export function Detail(props: {
     () => visibleTranscriptSignature(visibleRoundViews),
     [visibleRoundViews],
   )
-  const traceMessages = useMemo(
-    () => traceTimeline.flatMap((item) => item.kind === 'message' ? [item.message] : []),
+  // #156 过程记录：日期分隔 + 一般事件相邻分组（只做呈现层聚合，不改分页语义）。
+  const tracePageEntries = useMemo(() => groupProcessTimeline(visibleTraceTimeline), [visibleTraceTimeline])
+  const traceCounts = useMemo(() => summarizeProcessTimeline(traceTimeline), [traceTimeline])
+  const traceRoundRows = useMemo(
+    () => traceTimeline.filter((row): row is Extract<TaskTraceTimelineItem, { kind: 'round' }> => row.kind === 'round'),
     [traceTimeline],
   )
-  const traceExecutionCount = useMemo(
-    () => traceTimeline.filter((item) => item.kind === 'round' || item.kind === 'record').length,
-    [traceTimeline],
-  )
-  const traceInteractionCount = useMemo(
-    () => traceTimeline.filter((item) => item.kind === 'message' || item.kind === 'interaction').length,
-    [traceTimeline],
-  )
+  const newestRoundRow = traceRoundRows[0]
+  const latestRoundKey = newestRoundRow ? roundKey(newestRoundRow.round.nodeId, newestRoundRow.round.round) : null
   // 每一轮的工作步骤默认折叠；回复正文直接展示，符合 DSH 会话的阅读顺序。
   const [stepsOpen, setStepsOpen] = useState<Record<string, boolean>>({})
   const [sessionIds, setSessionIds] = useState<Record<string, string>>({})
   const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [folded, setFolded] = useState<Record<string, boolean>>({})
-  // #16 open_round：轮次卡片默认展开，导航打开 = folded=false + 滚到卡片。
+  // #156：长文折叠 / 一般事件组各自独立——「全部展开 / 全部收起」只动轮次折叠。
+  const [clampOpen, setClampOpen] = useState<Record<string, boolean>>({})
+  const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({})
+  // #156 默认折叠策略：最新一轮 + 运行中 / 卡住的轮次默认展开；其它已结束轮次默认收起。
+  // folded[key] 只在用户手动操作或 open_round 深链后写入；undefined = 走默认策略（2s 轮询不会覆盖用户状态）。
+  const roundDefaultExpanded = (r: NodeRoundView) => {
+    const flags = traceRoundFlags(r)
+    return roundKey(r.nodeId, r.round) === latestRoundKey || flags.isRunning || flags.isStuck
+  }
+  const roundHidden = (r: NodeRoundView) => {
+    const key = roundKey(r.nodeId, r.round)
+    return folded[key] ?? !roundDefaultExpanded(r)
+  }
+  const allRoundsExpanded = traceRoundRows.length > 0 && traceRoundRows.every((row) => !roundHidden(row.round))
+  const allRoundsCollapsed = traceRoundRows.length > 0 && traceRoundRows.every((row) => roundHidden(row.round))
+  const setAllRoundsHidden = (hidden: boolean) => {
+    setFolded((m) => {
+      const next = { ...m }
+      for (const row of traceRoundRows) next[roundKey(row.round.nodeId, row.round.round)] = hidden
+      return next
+    })
+  }
+  const toggleClamp = (key: string) => setClampOpen((m) => ({ ...m, [key]: !m[key] }))
+  const toggleGroup = (key: string) => setGroupOpen((m) => ({ ...m, [key]: !m[key] }))
   const scrolledRoundSeqRef = useRef(-1)
   useEffect(() => {
     if (!roundFocus || (roundFocus.ticketId && roundFocus.ticketId !== ticket.id)) return
@@ -583,7 +812,11 @@ export function Detail(props: {
     const frame = requestAnimationFrame(() => {
       const card = Array.from(document.querySelectorAll<HTMLElement>('[data-round-key]'))
         .find((node) => node.dataset.roundKey === key)
-      card?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      if (!card) return
+      const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      card.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' })
+      // #156：open_round 深链命中的轮次强制定位后，沿用宿主 1.6s 高亮语义。
+      highlightAnchor(card)
     })
     return () => cancelAnimationFrame(frame)
   }, [roundFocus?.seq, rounds])
@@ -743,6 +976,12 @@ export function Detail(props: {
       ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) }
       : undefined,
   )
+  // #150 §2.3：只有声明 staticDir 的静态票才给「部署当前分支预览」加 hover 提示（非静态票逐字不变）。
+  const hasStaticPreview = envTemplateHasStaticDir(
+    project?.envTemplate || ticket.envOverride
+      ? { ...(project?.envTemplate ?? {}), ...(ticket.envOverride ?? {}) }
+      : undefined,
+  )
   const [verdict, setVerdict] = useState<'pass' | 'fail'>('pass')
   const [acceptanceNote, setAcceptanceNote] = useState('')
   const [recoveryAction, setRecoveryAction] = useState<'merge-revert' | 'release-rollback' | null>(null)
@@ -861,6 +1100,14 @@ export function Detail(props: {
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ticket.id, visibleTranscriptKey, transcriptRetryVersion])
+
+  // #156 读取失败行「重试」：用户明确点击时跳过 60s 冷却，立刻重排一次该轮读取；
+  // 自动重试仍按 transcriptRetryRef 的冷却节奏（沿用原逻辑）。
+  const retryTranscriptRead = (view: NodeRoundView) => {
+    const key = roundKey(view.nodeId, view.round)
+    transcriptRetryRef.current.delete(key)
+    transcriptSchedulerRef.current?.enqueue([{ key: `${ticket.id}:${key}`, view }])
+  }
 
   const interrupt = async (nodeId: string) => {
     const r = await command({ op: 'ticket.interruptNode', input: { ticketId: ticket.id, nodeId } })
@@ -1208,6 +1455,8 @@ export function Detail(props: {
     setSessionIds({})
     setReadErrors({})
     setFolded({})
+    setClampOpen({})
+    setGroupOpen({})
     setStepsOpen({})
     setNodeReply(null)
     setNodeReplyText('')
@@ -1274,12 +1523,11 @@ export function Detail(props: {
   const [remapTo, setRemapTo] = useState('')
 
   const prepareEnv = async () => {
-    const cmds = project?.setupCommands ?? []
-    if (cmds.length && !window.confirm(`将在任务工作区里依次执行以下 ${cmds.length} 条命令：\n\n${cmds.join('\n')}\n\n确认执行？`)) return
+    // #161 D6：本工作区 setup 命令属于环境操作，直接执行并留痕；不再让用户为它二次确认。
     setEnvBusy(true)
     const r = await command<{ setup?: { ok: boolean; skipped: boolean } }>({
       op: 'ticket.prepareWorktree',
-      input: { ticketId: ticket.id, confirmSetup: true },
+      input: { ticketId: ticket.id },
     })
     setEnvBusy(false)
     if (!r.ok) return onError(r.error?.message ?? '准备环境失败')
@@ -1534,15 +1782,334 @@ export function Detail(props: {
     : stoppedCount
       ? sessionBridge.readOnly
         ? '有轮次的会话已经结束但还没有提交结果；当前任务仅支持查看和回复'
-        : '有轮次的会话已经结束但还没有提交结果，可在「任务轨迹」里标记结束'
+        : '有轮次的会话已经结束但还没有提交结果，可在「过程记录」里标记结束'
       : ticket.autoAdvance
         ? '当前节点通过后已进入下一节点，等待 main 安排执行；超时只标记不通知'
         : exec.text === '等待流转'
           ? '这一轮已完成，任务还停在当前节点；可以由 main 流转，也可以在详情里手动操作'
           : '当前没有子代理在运行'
+  const traceNow = Date.now()
+  const traceEntryAt = (entry: ProcessTimelineEntry) => entry.kind === 'item' ? entry.item.at : entry.items[0]!.at
+
+  const renderTraceRow = (row: TaskTraceTimelineItem) => {
+    if (row.kind === 'message') return null
+    if (row.kind === 'record') {
+      return (
+        <ExecutionRecordCard
+          record={row.record}
+          ticketId={ticket.id}
+          deviceNames={deviceNames}
+          role={row.main ? 'main' : nodeLabel(row.nodeId ?? '')}
+          now={traceNow}
+          expanded={clampOpen['record:' + row.record.id] === true}
+          onToggle={() => toggleClamp('record:' + row.record.id)}
+        />
+      )
+    }
+    if (row.kind === 'interaction') {
+      return (
+        <TraceTalkRow
+          activity={row.activity}
+          ticketId={ticket.id}
+          nodeText={row.nodeId ? nodeLabel(row.nodeId) : undefined}
+          now={traceNow}
+          expanded={clampOpen['interaction:' + row.activity.id] === true}
+          onToggle={() => toggleClamp('interaction:' + row.activity.id)}
+        />
+      )
+    }
+    if (row.kind === 'event') {
+      if (isAiDecisionActivity(row.activity)) {
+        return <AiDecisionRow activity={row.activity} nodeLabel={nodeLabel} />
+      }
+      return <TraceKeyEventRow activity={row.activity} ticketId={ticket.id} now={traceNow} />
+    }
+
+    const r = row.round
+    const key = roundKey(r.nodeId, r.round)
+    const tr = transcripts[key]
+    const stored = newestFirst((executionRecords ?? [])
+      .filter((record) => (
+        (record.nodeId ?? ticket.status) === r.nodeId &&
+        (record.round === undefined || record.round === r.round)
+      )))
+    const digestBody: TranscriptItem[] = stored.map((record) => ({
+      kind: record.kind,
+      at: record.at,
+      text: record.text,
+    }))
+    const flags = traceRoundFlags(r)
+    const isRemote = flags.isRemote
+    const { isRecordOnly, isSuperseded, isInterrupted, isStuck, isUnbound, isRunning, isStopped } = flags
+    let roundDeviceName: string | undefined
+    // 本机会话在就展示完整会话（含工具过程）；其它设备只拿得到轻量执行记录。
+    const orderedItems = !isRemote && tr?.items.length ? newestFirst(tr.items) : digestBody
+    const body = keyOutputItems(orderedItems)
+    const processBody = processStepItems(orderedItems)
+    const loadingSession = !isRemote && !!r.sessionId && !tr && digestBody.length === 0 && !readErrors[key]
+    const stepsVisible = stepsOpen[key] === true
+    const stepsSummary = processBody.length
+      ? isRunning
+        ? runningStepText(processBody[0])
+        : [processStepSummary(processBody), tr?.errors ? tr.errors + ' 个错误' : ''].filter(Boolean).join(' · ')
+      : ''
+    const statusLabel = isSuperseded
+      ? '已取代'
+      : isInterrupted
+        ? '已中断'
+        : isStuck
+          ? '卡住'
+          : isRecordOnly
+            ? (r.finishedAt ? '已完成' : '历史记录')
+          : isRemote
+            ? isRunning
+              ? '运行中'
+              : r.finishedAt
+                ? '已完成'
+                : '历史记录'
+            : isUnbound
+              ? '正在启动'
+              : isRunning
+                ? '运行中'
+                : isStopped
+                  ? '已停止'
+                  : '已完成'
+    const statusColor = roundStatusColor({
+      ticketStatus: ticket.status,
+      isStuck,
+      isSuperseded,
+      isInterrupted,
+      isStopped,
+      isRunning,
+      isUnbound,
+      isRecordOnly,
+    })
+    const hidden = roundHidden(r)
+    const usageText = usageLine(r.usage)
+    const durationText = traceDurationText(r.startedAt, r.finishedAt)
+    const bodyId = 'af-round-body-' + key.replace(/[^a-zA-Z0-9_-]/g, '-')
+    const summaryClampKey = 'round:' + key + ':summary'
+    const replyOpen = nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round
+    return (
+      <article
+        data-round-key={key}
+        style={{ border: '1px solid var(--af-border)', borderLeft: '3px solid ' + statusColor, borderRadius: 8, padding: '10px 12px', background: 'var(--af-surface)', minWidth: 0 }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 8px', minHeight: 28 }}>
+          <button
+            type="button"
+            aria-expanded={!hidden}
+            aria-controls={bodyId}
+            title="点击收起 / 展开这一轮"
+            onClick={() => {
+              // #16 F2：展开态点击本地收起；折叠态走 ui.navigate(open_round) 展开（契约动作）。
+              if (!hidden) {
+                setFolded((m) => ({ ...m, [key]: true }))
+                return
+              }
+              void navigateFromUi({ action: 'open_round', ticket: ticket.id, node: r.nodeId, round: r.round })
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 28, minWidth: 0, padding: '0 4px', marginLeft: -4, border: 0, background: 'transparent', color: 'inherit', fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left', borderRadius: 8 }}
+          >
+            <span aria-hidden="true" style={{ width: 12, flexShrink: 0, fontSize: 12, lineHeight: '18px', color: 'var(--af-text-2)', textAlign: 'center' }}>{hidden ? '▸' : '▾'}</span>
+            {/* 状态放最前面：节点名可能是「进行中」，不加标识会被读成「还在跑」。 */}
+            <span
+              style={{ display: 'inline-flex', alignItems: 'center', height: 20, padding: '0 6px', fontSize: 12, fontWeight: 600, lineHeight: 1, whiteSpace: 'nowrap', color: statusColor, border: '1px solid currentColor', borderRadius: 4 }}
+              title={
+                isStuck
+                  ? sessionBridge.readOnly
+                    ? '子代理卡住：' + (r.stuckReason ?? '长时间没有进展') + '；当前任务仅支持查看和回复'
+                    : '子代理卡住：' + (r.stuckReason ?? '长时间没有进展') + '；可以中断或查看会话后决定'
+                  : isRecordOnly
+                    ? '这一轮保留了执行记录内容'
+                  : isStopped
+                    ? sessionBridge.readOnly
+                      ? '会话已经结束，但这一轮没有提交结果；当前任务仅支持查看和回复'
+                      : '会话已经结束，但这一轮没有提交结果；标记结束后任务才能继续流转'
+                    : isRunning
+                      ? isRemote
+                        ? '来自「' + roundDeviceName + '」的执行正在进行'
+                        : '子代理正在运行'
+                      : isUnbound
+                        ? '子代理正在启动'
+                        : isSuperseded
+                          ? '这一轮已被新一轮或任务终态取代'
+                          : isInterrupted
+                            ? '这一轮被中断，等待续跑或人工处理'
+                            : isRemote
+                              ? '由「' + roundDeviceName + '」执行'
+                              : '这一轮已完成'
+              }
+            >
+              {statusLabel}
+            </span>
+            {isRunning && <LoadingSpinner label="正在执行" size={12} />}
+            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, fontWeight: 650 }} title="节点是流程位置（看板的列），不是执行状态；执行状态看最前面的徽章">
+              {nodeLabel(r.nodeId)}
+            </span>
+            <span style={{ fontSize: 12, color: 'var(--af-text-2)', whiteSpace: 'nowrap' }}>第 {r.round} 轮</span>
+          </button>
+          {r.latest && r.finishedAt && ticket.status === r.nodeId && ticket.status !== 'done' && ticket.status !== 'cancelled' && (
+            <span
+              style={{ fontSize: 12, color: 'var(--af-text-2)', border: '1px solid var(--af-border-soft)', borderRadius: 4, padding: '0 4px', whiteSpace: 'nowrap' }}
+              title="这一轮已完成，任务还停在这个节点；可以由 main 流转，也可以在详情里手动操作"
+            >
+              待流转
+            </span>
+          )}
+          <span style={{ flex: 1, minWidth: 4 }} />
+          <TraceTime at={row.at} now={traceNow} note="这一轮的最后活动时刻" />
+          <button
+            type="button"
+            style={{ ...traceActionBtn, color: replyOpen ? 'var(--af-accent)' : undefined }}
+            title="针对这个节点回复：消息会发给任务 main，并带上任务 / 节点 / 轮次"
+            onClick={() => {
+              setFolded((m) => (m[key] === false ? m : { ...m, [key]: false }))
+              setNodeReply({ nodeId: r.nodeId, round: r.round })
+              setNodeReplyText('')
+              setNodeReplyError('')
+            }}
+          >
+            回复
+          </button>
+          {(isRunning || isStuck) && r.sessionId && !isRemote && !sessionBridge.readOnly && (
+            <button type="button" style={traceActionBtn} onClick={() => void interrupt(r.nodeId)}>
+              中断
+            </button>
+          )}
+          {isStopped && !sessionBridge.readOnly && (
+            <button
+              type="button"
+              style={traceActionBtn}
+              title="会话已经结束但没有提交结果：标记这一轮结束（不会改任务状态）"
+              onClick={() => void finishRound(r.nodeId)}
+            >
+              标记结束
+            </button>
+          )}
+        </div>
+        {!hidden && (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 10px', marginTop: 4, fontSize: 12, color: 'var(--af-text-2)' }}>
+              {r.agentName && <span title="执行这一轮的子代理">{r.agentName}</span>}
+              {r.reused && <span title={'复用第 ' + (r.reusedFromRound ?? '?') + ' 轮子代理'}>复用第 {r.reusedFromRound ?? '?'} 轮</span>}
+              {isRemote && <span>来自「{roundDeviceName}」</span>}
+              {durationText && <span>用时 {durationText}</span>}
+              {usageText && <span title="本轮 token 用量：输入 / 缓存命中 / 输出">{usageText}</span>}
+            </div>
+            <div id={bodyId} style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {processBody.length > 0 && (
+                <StepDisclosure
+                  title="工作步骤"
+                  summary={stepsSummary}
+                  open={stepsVisible}
+                  onToggle={() => setStepsOpen((m) => ({ ...m, [key]: !stepsVisible }))}
+                >
+                  <div style={{ maxHeight: 320, overflow: 'auto', padding: '1px 0 3px' }}>
+                    {processBody.map((it, i) => (
+                      <ProcessItemRow key={i} item={it} ticketId={ticket.id} />
+                    ))}
+                    {tr?.dropped ? (
+                      <div style={{ fontSize: 12, color: 'var(--af-text-2)', padding: '4px 2px' }}>较早的步骤已省略</div>
+                    ) : null}
+                  </div>
+                </StepDisclosure>
+              )}
+              {r.summary && (
+                <TraceClampText
+                  clampKey={summaryClampKey}
+                  text={r.summary}
+                  ticketId={ticket.id}
+                  expanded={clampOpen[summaryClampKey] === true}
+                  onToggle={() => toggleClamp(summaryClampKey)}
+                  fontSize={14}
+                  lineHeight={1.65}
+                />
+              )}
+              {body.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: 960 }}>
+                  {body.map((it, i) => {
+                    const bodyKey = 'round:' + key + ':body:' + i
+                    return (
+                      <TraceClampText
+                        key={i}
+                        clampKey={bodyKey}
+                        text={it.text}
+                        ticketId={ticket.id}
+                        expanded={clampOpen[bodyKey] === true}
+                        onToggle={() => toggleClamp(bodyKey)}
+                        fontSize={14}
+                        lineHeight={1.65}
+                      />
+                    )
+                  })}
+                </div>
+              )}
+              {loadingSession && (
+                <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>
+                  <LoadingSpinner label="正在载入会话…" />
+                </div>
+              )}
+              {!loadingSession && body.length === 0 && !r.summary && (
+                isRunning ? (
+                  <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>
+                    <LoadingSpinner label={isRemote ? '正在等待「' + roundDeviceName + '」的输出…' : '正在等待回复…'} />
+                  </div>
+                ) : isRemote && processBody.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>还没有收到这一轮的会话内容。</div>
+                ) : processBody.length > 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>这一轮没有文字回复。</div>
+                ) : (!!tr || digestBody.length > 0) ? (
+                  <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>本轮没有可显示的回复。</div>
+                ) : null
+              )}
+              {!r.sessionId && !isRemote && digestBody.length === 0 && !r.summary && (
+                <div style={{ fontSize: 12, color: 'var(--af-text-2)' }}>这一轮没有可查看的会话内容。</div>
+              )}
+              {readErrors[key] && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 8px', padding: '6px 10px', borderLeft: '2px solid var(--af-danger)', borderRadius: '0 8px 8px 0', background: 'var(--af-danger-soft)', color: 'var(--af-danger)', fontSize: 12 }}>
+                  <span style={{ fontWeight: 600 }}>错误 ·</span>
+                  <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{readErrors[key]}</span>
+                  <button type="button" style={{ ...traceActionBtn, color: 'var(--af-danger)' }} onClick={() => retryTranscriptRead(r)}>
+                    重试
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+        {hidden && (
+          <div style={{ marginTop: 4, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', fontSize: 13, lineHeight: 1.5, color: 'var(--af-text-2)' }}>
+            {r.summary ? summaryLine(r.summary, 400) || '（这一轮没有文字回复）' : '（这一轮没有文字回复）'}
+          </div>
+        )}
+        {replyOpen && (
+          <div style={{ marginTop: 8, display: 'flex', gap: 6, alignItems: 'flex-start', borderTop: '1px dashed var(--af-border)', paddingTop: 8 }}>
+            <textarea
+              value={nodeReplyText}
+              rows={2}
+              placeholder={'回复「' + nodeLabel(r.nodeId) + '」第 ' + r.round + ' 轮…'}
+              onChange={(e) => setNodeReplyText(e.target.value)}
+              {...nodeReplyEnter}
+              style={{ flex: 1, fontSize: 14, lineHeight: 1.55, padding: '8px 10px', borderRadius: 10, boxSizing: 'border-box', resize: 'vertical', minHeight: 48 }}
+            />
+            <button type="button" style={{ ...traceActionBtn, alignSelf: 'flex-end' }} disabled={nodeReplyBusy || !nodeReplyText.trim()} onClick={() => void sendNodeReply()}>
+              {nodeReplyBusy ? '发送中…' : '发送'}
+            </button>
+          </div>
+        )}
+        {replyOpen && nodeReplyError && (
+          <div style={{ color: 'var(--af-danger)', fontSize: 12, marginTop: 4 }}>{nodeReplyError}</div>
+        )}
+      </article>
+    )
+  }
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', containerType: 'inline-size' }}>
-      <style>{`@container (max-width: 880px){.af-detail-grid{grid-template-columns:minmax(0,1fr) !important}.af-detail-side{order:-1}}`}</style>
+      <style>{`@container (max-width: 880px){.af-detail-grid{grid-template-columns:minmax(0,1fr) !important}.af-detail-side{order:-1}}
+        @container (max-width: 560px){.af-trace-talk{grid-template-columns:auto 1fr !important}.af-trace-talk>.af-trace-talk-body{grid-column:1 / -1}.af-trace-head{align-items:center}}
+        .af-trace button:focus-visible, .af-trace textarea:focus-visible{outline:2px solid var(--af-accent);outline-offset:2px}`}</style>
       <style>{`
         @keyframes af-rec-spin { to { transform: rotate(360deg) } }
         .af-rec-spinner { animation: af-rec-spin .75s linear infinite; box-sizing: border-box }
@@ -1858,6 +2425,18 @@ export function Detail(props: {
             </div>
           )}
         </div>
+        {/* #155：blocked 四要素卡（详情顶部、过程记录上方）；旧 blocked 数据走回退文案。 */}
+        {ticket.status === 'blocked' && (
+          <BlockedReportCard
+            ticket={ticket}
+            activities={shownActivities}
+            nodeLabel={nodeLabel}
+            onReply={() => replyRef.current?.focus()}
+            onViewTrace={() => {
+              document.getElementById('af-detail-task-trace')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+            }}
+          />
+        )}
         {/* #131：本票的用户待办摘要（canonical whatUserMustDo / detail 各展示一次）；操作仍落在下方既有处理控件。 */}
         {ticketUserTodos.length > 0 && (
           <div data-testid="user-todo-summary" style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
@@ -2038,358 +2617,121 @@ export function Detail(props: {
               )}
             </div>
 
-            <section style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 12 }}>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 10 }}>
-                <strong style={{ fontSize: 14 }}>任务轨迹</strong>
-                <span style={{ fontSize: 11, color: 'var(--af-text-2)' }}>
-                  所有角色的执行内容、main 和用户互动按时间倒序混排。
+            <section className="af-trace" style={{ borderTop: '1px solid var(--af-border-soft)', paddingTop: 10, marginTop: 12 }}>
+              <div className="af-trace-head" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '6px 8px', marginBottom: 10 }}>
+                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650, lineHeight: 1.4 }}>过程记录</h2>
+                <span style={{ fontSize: 12, color: 'var(--af-text-2)' }}>按时间倒序 · 只读</span>
+                <span style={{ flex: 1, minWidth: 8 }} />
+                <div role="group" aria-label="折叠控制" style={{ display: 'inline-flex', border: '1px solid var(--af-border)', borderRadius: 8, overflow: 'hidden' }}>
+                  <button
+                    type="button"
+                    aria-pressed={allRoundsExpanded}
+                    onClick={() => setAllRoundsHidden(false)}
+                    style={{ ...traceSegmentBtn, ...(allRoundsExpanded ? traceSegmentActive : null) }}
+                  >
+                    全部展开
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={allRoundsCollapsed}
+                    onClick={() => setAllRoundsHidden(true)}
+                    style={{ ...traceSegmentBtn, borderLeft: '1px solid var(--af-border)', ...(allRoundsCollapsed ? traceSegmentActive : null) }}
+                  >
+                    全部收起
+                  </button>
+                </div>
+                <span title={traceCounts.detail} style={{ fontSize: 12, color: 'var(--af-text-2)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }} {...(aiDecisionCount > 0 ? { 'data-testid': 'ai-decision-count' } : {})}>
+                  共 {traceCounts.total} 条{aiDecisionCount > 0 ? ` · ${aiDecisionCount} 条 AI 自决` : ''}
                 </span>
-                <span style={{ flex: 1 }} />
-                <span style={{ fontSize: 10, opacity: 0.55 }}>
-                  {traceExecutionCount} 条执行 · {traceInteractionCount} 条互动
-                </span>
+                {aiDecisionCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="ai-decision-filter"
+                    aria-pressed={aiOnly}
+                    onClick={() => setAiOnly((value) => !value)}
+                    style={{
+                      border: 0,
+                      background: 'transparent',
+                      color: aiOnly ? 'var(--af-accent)' : 'var(--af-text-2)',
+                      fontSize: 10,
+                      padding: '2px 4px',
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    只看 AI 自决
+                  </button>
+                )}
               </div>
-              <div id="af-detail-task-trace" role="region" aria-label="任务轨迹">
+              <div id="af-detail-task-trace" role="region" aria-label="过程记录">
+              {aiOnly && (
+                <div role="status" style={{ fontSize: 11, color: 'var(--af-text-2)', marginBottom: 6 }}>
+                  只看 AI 自决 · 显示 {aiDecisionCount} / {traceTimeline.length} 条{' '}
+                  <button
+                    type="button"
+                    onClick={() => setAiOnly(false)}
+                    style={{ border: 0, background: 'transparent', color: 'var(--af-accent)', fontSize: 11, cursor: 'pointer', padding: '2px 4px' }}
+                  >
+                    恢复全部
+                  </button>
+                </div>
+              )}
               {(ticket.skippedSteps ?? []).length > 0 && (
                 <div style={{ background: 'var(--af-warn-soft)', color: 'var(--af-warn)', borderRadius: 4, padding: 6, fontSize: 12, marginBottom: 8 }}>
                   跳过：{(ticket.skippedSteps ?? []).map((s) => s.title).join('、')}
-                  {ticket.skippedSteps?.at(-1)?.reason ? `（原因：${ticket.skippedSteps.at(-1)?.reason}）` : ''}
+                  {ticket.skippedSteps?.at(-1)?.reason ? '（原因：' + ticket.skippedSteps.at(-1)?.reason + '）' : ''}
                 </div>
               )}
               {ticket.deployedAt && (
                 <div style={{ color: 'var(--af-ok)', fontSize: 12, marginBottom: 6 }}>
                   部署 · {new Date(ticket.deployedAt).toLocaleString('zh-CN', { hour12: false })}
-                  {shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text ? ` · ${shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text}` : ''}
+                  {shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text ? ' · ' + shownActivities.filter((a) => a.type === 'deploy').at(-1)?.text : ''}
                 </div>
               )}
+              {traceTimeline.length === 0 ? (
+                <div style={{ border: '1px dashed var(--af-border)', borderRadius: 8, padding: '24px 12px', textAlign: 'center', color: 'var(--af-text-2)', fontSize: 12 }}>
+                  <strong style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--af-text)' }}>还没有过程记录</strong>
+                  <span style={{ display: 'block', marginTop: 4 }}>任务开始执行后，这里会按时间倒序显示每一轮的结果、对话和流程变化。</span>
+                </div>
+              ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {visibleTraceTimeline.map((row) => {
-                const rolePill = (label: string) => (
-                  <span style={{ fontSize: 10, opacity: 0.65, border: '1px solid var(--af-border-soft)', borderRadius: 999, padding: '1px 6px', whiteSpace: 'nowrap' }}>
-                    {label}
-                  </span>
-                )
-                if (row.kind === 'record') {
-                  const role = row.main ? 'main' : nodeLabel(row.nodeId ?? '')
-                  return (
-                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
-                      {rolePill(role)}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <ExecutionRecordCard record={row.record} ticketId={ticket.id} deviceNames={deviceNames} />
-                      </div>
-                    </div>
-                  )
-                }
-                if (row.kind === 'message') {
-                  // #131：过程记录只从活动 + 执行记录构建（buildTaskTrace messages=[]），不对用户重放 inbox 留言。
-                  return null
-                }
-                if (row.kind === 'interaction' || row.kind === 'event') {
-                  const role = row.nodeId
-                    ? nodeLabel(row.nodeId)
-                    : row.kind === 'interaction' && row.activity.actor === 'user'
-                      ? '用户'
-                      : row.main
-                        ? 'main'
-                        : '任务'
-                  return (
-                    <div key={row.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
-                      {rolePill(role)}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <ActivityRow activity={row.activity} ticketId={ticket.id} />
-                      </div>
-                    </div>
-                  )
-                }
-                const r = row.round
-                const key = roundKey(r.nodeId, r.round)
-                const tr = transcripts[key]
-                const stored = newestFirst((executionRecords ?? [])
-                  .filter((record) => (
-                    (record.nodeId ?? ticket.status) === r.nodeId &&
-                    (record.round === undefined || record.round === r.round)
-                  )))
-                const digestBody: TranscriptItem[] = stored.map((record) => ({
-                  kind: record.kind,
-                  at: record.at,
-                  text: record.text,
-                }))
-                let isRemote = false
-                const isRecordOnly = !isRemote && !r.sessionId && !r.bindPending
-                let roundDeviceName: string | undefined
-                // 没回写结果不等于还在跑：live=false 说明会话已经不在宿主里了。
-                const isSuperseded = !!r.supersededAt
-                const isInterrupted = !!r.interruptedAt
-                const isStuck = r.state === 'stuck'
-                const isUnbound = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && (r.bindPending || !r.sessionId)
-                const isRunning = !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && !isStuck && (
-                  isRemote ? r.live === true : r.live !== false
-                )
-                const isStopped = !isRemote && !isRecordOnly && !r.finishedAt && !isSuperseded && !isInterrupted && r.live === false
-                // 本机会话在就展示完整会话（含工具过程）；其它设备只拿得到轻量执行记录。
-                const orderedItems = !isRemote && tr?.items.length ? newestFirst(tr.items) : digestBody
-                const body = keyOutputItems(orderedItems)
-                const processBody = processStepItems(orderedItems)
-                const loadingSession = !isRemote && !!r.sessionId && !tr && digestBody.length === 0 && !readErrors[key]
-                const stepsVisible = stepsOpen[key] === true
-                const stepsSummary = processBody.length
-                  ? isRunning
-                    ? runningStepText(processBody[0])
-                    : [processStepSummary(processBody), tr?.errors ? `${tr.errors} 个错误` : ''].filter(Boolean).join(' · ')
-                  : ''
-                const statusLabel = isSuperseded
-                  ? '已取代'
-                  : isInterrupted
-                    ? '已中断'
-                    : isStuck
-                      ? '卡住'
-                      : isRecordOnly
-                        ? (r.finishedAt ? '已完成' : '历史记录')
-                      : isRemote
-                        ? isRunning
-                          ? '运行中'
-                          : r.finishedAt
-                            ? '已完成'
-                            : '历史记录'
-                        : isUnbound
-                          ? '正在启动'
-                          : isRunning
-                            ? '运行中'
-                            : isStopped
-                              ? '已停止'
-                              : '已完成'
-                const statusColor = roundStatusColor({
-                  ticketStatus: ticket.status,
-                  isStuck,
-                  isSuperseded,
-                  isInterrupted,
-                  isStopped,
-                  isRunning,
-                  isUnbound,
-                  isRecordOnly,
-                })
-                const hidden = folded[key] === true
-                const when = row.at ? new Date(row.at).toLocaleTimeString() : ''
-                const usageText = usageLine(r.usage)
+              {tracePageEntries.map((entry, entryIndex) => {
+                const anchorAt = traceEntryAt(entry)
+                const previous = entryIndex > 0 ? tracePageEntries[entryIndex - 1] : undefined
+                const showDay = !previous || traceDateKey(anchorAt) !== traceDateKey(traceEntryAt(previous))
+                const entryKey = entry.kind === 'item' ? entry.item.id : entry.id
                 return (
-                  <div key={key} data-round-key={key} style={{ border: '1px solid rgba(127,127,127,0.25)', borderRadius: 4, padding: '8px 10px' }}>
-                    <div
-                      style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}
-                      title="点击收起 / 展开这一轮"
-                      onClick={() => {
-                        // #16 复审 F2：展开态点击本地收起（不是契约动作）；折叠态才走 ui.navigate(open_round) 展开。
-                        if (!hidden) {
-                          setFolded((m) => ({ ...m, [key]: true }))
-                          return
-                        }
-                        void navigateFromUi({ action: 'open_round', ticket: ticket.id, node: r.nodeId, round: r.round })
-                      }}
-                    >
-                      <span style={{ fontSize: 10, opacity: 0.5, width: 10, flexShrink: 0 }}>{hidden ? '▸' : '▾'}</span>
-                      {/* 状态放最前面：节点名可能是「进行中」，不加标识会被读成「还在跑」。 */}
-                      <span
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 600,
-                          whiteSpace: 'nowrap',
-                          color: statusColor,
-                          border: '1px solid currentColor',
-                          borderRadius: 3,
-                          padding: '0 5px',
-                        }}
-                        title={
-                          isStuck
-                            ? sessionBridge.readOnly
-                              ? `子代理卡住：${r.stuckReason ?? '长时间没有进展'}；当前任务仅支持查看和回复`
-                              : `子代理卡住：${r.stuckReason ?? '长时间没有进展'}；可以中断或查看会话后决定`
-                            : isRecordOnly
-                              ? '这一轮保留了执行记录内容'
-                            : isStopped
-                              ? sessionBridge.readOnly
-                                ? '会话已经结束，但这一轮没有提交结果；当前任务仅支持查看和回复'
-                                : '会话已经结束，但这一轮没有提交结果；标记结束后任务才能继续流转'
-                              : isRunning
-                                ? isRemote
-                                  ? `来自「${roundDeviceName}」的执行正在进行`
-                                  : '子代理正在运行'
-                                : isUnbound
-                                  ? '子代理正在启动'
-                                  : isSuperseded
-                                    ? '这一轮已被新一轮或任务终态取代'
-                                    : isInterrupted
-                                      ? '这一轮被中断，等待续跑或人工处理'
-                                      : isRemote
-                                        ? `由「${roundDeviceName}」执行`
-                                        : '这一轮已完成'
-                        }
-                      >
-                        {statusLabel}
-                      </span>
-                      {isRunning && <LoadingSpinner label="正在执行" size={12} />}
-                      <span style={{ fontSize: 12, opacity: 0.55 }}>节点</span>
-                      <strong style={{ fontSize: 13 }} title="节点是流程位置（看板的列），不是执行状态；执行状态看最前面的徽章">
-                        「{nodeLabel(r.nodeId)}」
-                      </strong>
-                      {r.latest && r.finishedAt && ticket.status === r.nodeId && ticket.status !== 'done' && ticket.status !== 'cancelled' && (
-                        <span
-                          style={{ fontSize: 10, opacity: 0.75, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', whiteSpace: 'nowrap' }}
-                          title="这一轮已完成，任务还停在这个节点；可以由 main 流转，也可以在详情里手动操作"
-                        >
-                          待流转
-                        </span>
-                      )}
-                      <span style={{ fontSize: 12, opacity: 0.6 }}>第 {r.round} 轮</span>
-                      {r.reused && (
-                        <span
-                          style={{ fontSize: 10, color: 'var(--af-accent)', border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', whiteSpace: 'nowrap' }}
-                          title={`复用第 ${r.reusedFromRound ?? '?'} 轮子代理`}
-                        >
-                          复用
-                        </span>
-                      )}
-                      <span style={{ fontSize: 11, ...mono, opacity: 0.5 }}>{r.agentName}</span>
-                      {isRemote && (
-                        <span style={{ fontSize: 11, opacity: 0.55, whiteSpace: 'nowrap' }}>
-                          来自「{roundDeviceName}」
-                        </span>
-                      )}
-                      <span style={{ flex: 1 }} />
-                      <span
-                        style={{ fontSize: 12, whiteSpace: 'nowrap', opacity: 0.6 }}
-                      >
-                        {when}
-                      </span>
-                      {usageText && (
-                        <span style={{ fontSize: 11, ...mono, opacity: 0.5, whiteSpace: 'nowrap' }} title="本轮 token 用量：输入 / 缓存命中 / 输出">
-                          {usageText}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        style={{ ...btn, color: nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round ? 'var(--af-accent)' : undefined }}
-                        title="针对这个节点回复：消息会发给任务 main，并带上任务 / 节点 / 轮次"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setNodeReply({ nodeId: r.nodeId, round: r.round })
-                          setNodeReplyText('')
-                          setNodeReplyError('')
-                        }}
-                      >
-                        回复
-                      </button>
-                      {(isRunning || isStuck) && r.sessionId && !isRemote && !sessionBridge.readOnly && (
-                        <button
-                          type="button"
-                          style={btn}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void interrupt(r.nodeId)
-                          }}
-                        >
-                          中断
-                        </button>
-                      )}
-                      {isStopped && !sessionBridge.readOnly && (
-                        <button
-                          type="button"
-                          style={btn}
-                          title="会话已经结束但没有提交结果：标记这一轮结束（不会改任务状态）"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void finishRound(r.nodeId)
-                          }}
-                        >
-                          标记结束
-                        </button>
-                      )}
-                    </div>
-                    {!hidden && (
-                      <>
-                        {processBody.length > 0 && (
-                          <div style={{ marginTop: 6 }}>
-                            <StepDisclosure
-                              title="工作步骤"
-                              summary={stepsSummary}
-                              open={stepsVisible}
-                              onToggle={() => setStepsOpen((m) => ({ ...m, [key]: !stepsVisible }))}
-                            >
-                              <div style={{ maxHeight: 320, overflow: 'auto', padding: '1px 0 3px' }}>
-                                {processBody.map((it, i) => (
-                                  <ProcessItemRow key={i} item={it} ticketId={ticket.id} />
-                                ))}
-                                {tr?.dropped ? (
-                                  <div style={{ fontSize: 11, opacity: 0.48, padding: '4px 2px' }}>较早的步骤已省略</div>
-                                ) : null}
-                              </div>
-                            </StepDisclosure>
-                          </div>
-                        )}
-                        {r.summary && (
-                          <div style={{ opacity: 0.92, marginTop: 6, maxWidth: 960 }}>
-                            <RichText text={r.summary} ticketId={ticket.id} style={{ fontSize: 14 }} />
-                          </div>
-                        )}
-                        {body.length > 0 && (
-                          <div style={{ marginTop: r.summary ? 4 : 6, maxWidth: 960, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                            {body.map((it, i) => (
-                              <RichText key={i} text={it.text} ticketId={ticket.id} style={{ fontSize: 14 }} />
-                            ))}
-                          </div>
-                        )}
-                        {loadingSession && (
-                          <div style={{ fontSize: 12, opacity: 0.6, marginTop: 6 }}>
-                            <LoadingSpinner label="正在载入会话…" />
-                          </div>
-                        )}
-                        {!loadingSession && body.length === 0 && !r.summary && (
-                          isRunning ? (
-                            <div style={{ fontSize: 12, opacity: 0.6, marginTop: 6 }}>
-                              <LoadingSpinner label={isRemote ? `正在等待「${roundDeviceName}」的输出…` : '正在等待回复…'} />
-                            </div>
-                          ) : isRemote && processBody.length === 0 ? (
-                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>还没有收到这一轮的会话内容。</div>
-                          ) : processBody.length > 0 ? (
-                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>这一轮没有文字回复。</div>
-                          ) : (!!tr || digestBody.length > 0) ? (
-                            <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>本轮没有可显示的回复。</div>
-                          ) : null
-                        )}
-                        {!r.sessionId && !isRemote && digestBody.length === 0 && !r.summary && (
-                          <div style={{ fontSize: 12, opacity: 0.5, marginTop: 6 }}>这一轮没有可查看的会话内容。</div>
-                        )}
-                        {readErrors[key] && <div style={{ color: 'var(--af-danger)', marginTop: 4 }}>{readErrors[key]}</div>}
-                      </>
-                    )}
-                    {nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round && (
+                  <Fragment key={entryKey}>
+                    {showDay && (
                       <div
-                        style={{ marginTop: 8, display: 'flex', gap: 6, alignItems: 'flex-start', borderTop: '1px dashed var(--af-border)', paddingTop: 8 }}
-                        onClick={(e) => e.stopPropagation()}
+                        role="separator"
+                        aria-label={traceDayLabel(anchorAt, traceNow)}
+                        style={{ display: 'flex', alignItems: 'center', gap: 8, height: 24, margin: '4px 0 0', position: 'sticky', top: 0, zIndex: 5, background: 'var(--af-surface)', fontSize: 12, fontWeight: 600, lineHeight: '24px', color: 'var(--af-text-2)' }}
                       >
-                        <textarea
-                          value={nodeReplyText}
-                          rows={2}
-                          placeholder={`回复「${nodeLabel(r.nodeId)}」第 ${r.round} 轮…`}
-                          onChange={(e) => setNodeReplyText(e.target.value)}
-                          {...nodeReplyEnter}
-                          style={{ flex: 1, fontSize: 14, lineHeight: 1.55, padding: '8px 10px', borderRadius: 10, boxSizing: 'border-box', resize: 'vertical', minHeight: 48 }}
-                        />
-                        <button type="button" style={{ ...btn, alignSelf: 'flex-end' }} disabled={nodeReplyBusy || !nodeReplyText.trim()} onClick={() => void sendNodeReply()}>
-                          {nodeReplyBusy ? '发送中…' : '发送'}
-                        </button>
+                        <span>{traceDayLabel(anchorAt, traceNow)}</span>
+                        <span aria-hidden="true" style={{ flex: 1, height: 1, background: 'var(--af-border-soft)' }} />
                       </div>
                     )}
-                    {nodeReply?.nodeId === r.nodeId && nodeReply.round === r.round && nodeReplyError && (
-                      <div style={{ color: 'var(--af-danger)', fontSize: 12, marginTop: 4 }}>{nodeReplyError}</div>
+                    {entry.kind === 'event-group' ? (
+                      <TraceEventGroupRow
+                        group={entry}
+                        ticketId={ticket.id}
+                        now={traceNow}
+                        open={groupOpen[entry.id] === true}
+                        onToggle={() => toggleGroup(entry.id)}
+                      />
+                    ) : (
+                      renderTraceRow(entry.item)
                     )}
-                  </div>
+                  </Fragment>
                 )
               })}
               {tracePageView.hidden > 0 && (
                 <div style={{ display: 'flex', justifyContent: 'center', padding: '2px 0' }}>
                   <button
                     type="button"
-                    style={btn}
-                    title={`默认只渲染最近 ${TRACE_PAGE_SIZE} 条；更早的执行记录和轮次按需加载。`}
+                    style={{ ...traceActionBtn, height: 32 }}
+                    title={'默认只渲染最近 ' + TRACE_PAGE_SIZE + ' 条；更早的执行记录和轮次按需加载。'}
                     onClick={() => setTraceLimit(tracePageView.nextLimit)}
                   >
                     加载更早的 {Math.min(TRACE_PAGE_SIZE, tracePageView.hidden)} 条（还剩 {tracePageView.hidden} 条）
@@ -2397,6 +2739,7 @@ export function Detail(props: {
                 </div>
               )}
               </div>
+              )}
               </div>
             </section>
 
@@ -2447,7 +2790,12 @@ export function Detail(props: {
                 style={{ display: 'flex', gap: 4, flexWrap: 'wrap', fontSize: 12, outline: 'none' }}
               >
                 {previewStep && !noPreviewDeclared && (
-                  <button type="button" style={moveBtn} onClick={() => void deployPreview()}>
+                  <button
+                    type="button"
+                    style={moveBtn}
+                    title={hasStaticPreview ? '本机预览，供 QA / 宿主验收；不会上传' : undefined}
+                    onClick={() => void deployPreview()}
+                  >
                     部署当前分支预览
                   </button>
                 )}
@@ -2750,7 +3098,7 @@ export function Detail(props: {
             </Section>
 
             <Section title="测试环境" collapsible>
-              <TicketEnvSection ticket={ticket} project={project} onChanged={onChanged} activities={shownActivities} />
+              <TicketEnvSection ticket={ticket} project={project} onChanged={onChanged} activities={shownActivities} onOpenSharing={onOpenSharing} />
             </Section>
 
             <Section title="合并到主仓" collapsible>

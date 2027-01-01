@@ -143,8 +143,9 @@ export function docLabelFallback(raw: string): string | undefined {
   const windowsDrive = separator === ':' && /^[A-Za-z]$/.test(label!)
   if (windowsDrive) return undefined
   if (separator === ':' && !label!.includes('/')) return undefined
-  if (separator === ':' && EXT_RE.test(label!)) return undefined
-  if (/^\d+$/.test(rest)) return undefined
+  // #96 B1：label 是文件引用（不论冒号全 / 半角）或 rest 是行号 / 行号区间（12、12-20、12–20、12~20、12-）都不兜底。
+  if (EXT_RE.test(label!)) return undefined
+  if (/^\d+(?:[-–~]\d*)?$/.test(rest)) return undefined
   // 安全审查 S-5（= code-review N2）：行号引用 `docs/a.md:12` 不是「标签：裸文件名」——半角冒号且 label
   // 以文档扩展名结尾、或 rest 是纯数字时不兜底；完整路径未命中就如实显示未定位，不静默改写成裸名 `12`。
   return rest.includes('/') ? undefined : rest

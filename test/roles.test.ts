@@ -51,6 +51,14 @@ describe('RoleRegistry', () => {
     expect(main?.systemPrompt).toContain('alflow_probe_runtime')
     expect(main?.systemPrompt).toContain('alflow_update_task_context.evidence')
     expect(main?.systemPrompt).not.toContain('不要自己写代码、写测试或执行部署')
+    // #162：main systemPrompt 的澄清口径与 alflow-role-main 对齐，去掉「反复和用户澄清」。
+    expect(main?.systemPrompt).toContain('只问没有清晰答案')
+    expect(main?.systemPrompt).toContain('按默认处理并简短说明')
+    expect(main?.systemPrompt).toContain('不逐项确认')
+    expect(main?.systemPrompt).toContain('2～3 句复述')
+    expect(main?.systemPrompt).toContain('用户明确确认前不建票')
+    expect(main?.systemPrompt).toContain('只有必须用户拍板的产品 / 业务取舍才问')
+    expect(main?.systemPrompt).not.toContain('反复和用户澄清')
   })
 
   it('内置角色默认自主推进，不再用“不确定就 blocked”兜底', async () => {
@@ -160,7 +168,7 @@ describe('service + TaskEnvelope', () => {
     expect(a.task.context.rolePrompt).toBe('【覆盖】只保留稳定职责。')
   })
 
-  it('工具 alflow_list_roles 开放且按项目类型筛选；角色写工具会话层一律 host_confirmation_required', async () => {
+  it('工具 alflow_list_roles 开放且按项目类型筛选；角色写工具仍是全局配置门禁（host_confirmation_required）', async () => {
     class FakeTools implements ToolRuntimeLike {
       registered = new Map<string, { name: string; execute(args: any, exec: any): Promise<any> }>()
       guardFn?: (e: any) => string | undefined

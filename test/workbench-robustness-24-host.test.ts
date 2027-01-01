@@ -28,8 +28,13 @@ const flow = {
   templateId: 't-panel-edit',
   name: '面板编辑',
   version: '1',
-  steps: [{ id: 'a', title: '需求' }, { id: 'b', title: '开发' }],
-  edges: [{ from: 'a', to: 'b' }],
+  // #161：面板导入 / 保存现在强制跑 validator（角色绑定、入口、完成方式等）。
+  steps: [
+    { id: 'a', title: '需求', isStart: true, assigneeRole: 'product_manager' },
+    { id: 'b', title: '开发', assigneeRole: 'developer' },
+  ],
+  edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'done' }],
+  completionModes: [{ id: 'done', name: '已完成' }],
 }
 
 beforeEach(async () => {
@@ -66,17 +71,18 @@ describe('#24 第 7 轮：面板 workflow.edit 的调用方归属', () => {
     const created = await command('project.create', { name: '面板编辑项目' })
     const projectId = (created.body.result as { id: string }).id
     expect(created.body.ok).toBe(true)
-    expect((await command('workflow.import', flow)).body.ok).toBe(true)
+    // #161：面板导入 / 编辑必须带作用域（项目或工作区），不再落无归属模板。
+    expect((await command('workflow.import', { ...flow, projectId })).body.ok).toBe(true)
     expect((await command('project.workflows', {
       projectId, workflowIds: ['t-panel-edit'], defaultWorkflowId: 't-panel-edit',
     })).body.ok).toBe(true)
 
     const operations = [{ op: 'rename_workflow', name: '面板编辑 v2' }]
     // 无 actorSessionId / 带任意会话 id 都按宿主用户确认执行（不再查 main / 归属）。
-    const noActor = await command('workflow.edit', { workflowId: 't-panel-edit', operations })
+    const noActor = await command('workflow.edit', { workflowId: 't-panel-edit', operations, projectId })
     expect(noActor.body.ok).toBe(true)
     const allowed = await command('workflow.edit', {
-      workflowId: 't-panel-edit', operations: [{ op: 'rename_workflow', name: '面板编辑 v3' }], actorSessionId: 'not-a-main',
+      workflowId: 't-panel-edit', operations: [{ op: 'rename_workflow', name: '面板编辑 v3' }], actorSessionId: 'not-a-main', projectId,
     })
     expect(allowed.body.ok).toBe(true)
 

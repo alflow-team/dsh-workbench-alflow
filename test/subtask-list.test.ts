@@ -181,7 +181,7 @@ describe('SubtaskList（详情页完整子任务列表，#85）', () => {
     expect(html).toContain('子任务一：完整标题不应被省略')
     expect(html).toContain('前端开发')
     // 新版小节不是折叠的 <details>，默认可见。
-    expect(html.indexOf('data-testid="subtask-list"')).toBeLessThan(html.indexOf('任务轨迹'))
+    expect(html.indexOf('data-testid="subtask-list"')).toBeLessThan(html.indexOf('aria-label="过程记录"'))
 
     const empty = renderToStaticMarkup(createElement(Detail, { ...props, relatedTickets: [parent] }))
     expect(empty).not.toContain('data-testid="subtask-list"')

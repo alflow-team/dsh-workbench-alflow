@@ -499,6 +499,10 @@ export function reconcileMessagesInState(state: Store, options: ReconcileOptions
         case 'user.owner_rebound':
           if (nodeChanged) mark('resolved', 'user_replied')
           break
+        case 'user.blocking_failure':
+          // #155：blocked 四要素上报只在票仍处于 blocked 时有效；离开 blocked 或报告缺失即按条件关闭。
+          if (ticket?.status !== 'blocked' || !ticket.blockedReport) mark('resolved', 'blocking_failure.resolved')
+          break
         case 'user.effect_confirm':
           if (options.generate !== false && options.unknownEffects && !activeKeys.has(e.factKey ?? '')) mark('resolved', 'effect.confirmed')
           break

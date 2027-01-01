@@ -539,6 +539,32 @@ describe('navigateFromUi：ui.navigate → apply → ack', () => {
     expect(runtime.takePending('nav_ui')?.action).toBe('open_inbox')
   })
 
+  it('#164 任务引用入口：跨项目不弹守卫提示，走 tab params 接力（不直接 apply）', async () => {
+    const f = fakeSource()
+    f.setNavigateResult(okResult({ projectId: 'p2', workspaceId: 'w2' }))
+    const openTab = vi.fn()
+    const runtime = makeRuntime(f.source, { openTab })
+    const { target, apply, notice } = applyTarget({ projectId: 'p1', workspaceId: 'w1' })
+    runtime.setTarget(target)
+    const result = await runtime.navigateFromReference({ action: 'open_ticket', ticket: 't1' })
+    expect(result?.ok).toBe(true)
+    expect(apply).not.toHaveBeenCalled()
+    expect(notice).not.toHaveBeenCalledWith('任务 #15 在项目「项目一」里，请切到它所在的工作区')
+    expect(openTab).toHaveBeenCalledTimes(1)
+    expect(runtime.takePending('nav_ui')).toMatchObject({ action: 'open_ticket', projectId: 'p2', workspaceId: 'w2' })
+  })
+
+  it('#164 任务引用入口：同项目直接 apply 并 ack', async () => {
+    const f = fakeSource()
+    const runtime = makeRuntime(f.source)
+    const { target, apply } = applyTarget({ projectId: 'p1', workspaceId: 'w1' })
+    runtime.setTarget(target)
+    const result = await runtime.navigateFromReference({ action: 'open_ticket', ticket: 't1' })
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(f.ackCalls.at(-1)).toMatchObject({ navId: 'nav_ui', ok: true })
+    expect(result?.applied).toBe(true)
+  })
+
   it('apply 抛错 → ack(false) 结算（Host → apply_failed）并 notice', async () => {
     const f = fakeSource()
     f.setAckResult((input) => ({
